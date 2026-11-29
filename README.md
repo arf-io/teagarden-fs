@@ -1,5 +1,7 @@
 # Tea Garden FS
 
+[![ci](https://github.com/arf-io/teagarden-fs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arf-io/teagarden-fs/actions/workflows/ci.yml)
+
 Tea Garden FS is a personal encrypted filesystem that stores its data in your own
 Telegram account. It also provides a separate encrypted block device.
 
@@ -78,3 +80,7 @@ refused with `ENOTSUP` on portable volumes.
 Key-protected volumes support recovery sentences and hardware-factor slots.
 FIDO2 enrollment supports `pin-up` and `up`; FIDO2 hardware testing remains pending.
 See [key slots](docs/USER_GUIDE.md#key-slots) and [documentation](docs/README.md).
+
+## Releases
+
+Every push to `main` reads the version in the workspace `Cargo.toml`; if the tag `v<version>` does not exist yet, the release workflow runs the tests, builds Linux and macOS archives with SHA-256 files plus a source archive, and publishes the tag and a GitHub release with notes from the commit subjects since the previous tag. If the tag exists, nothing happens, so raising the version number cuts a release.
