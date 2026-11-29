@@ -1,13 +1,15 @@
 # Supported platforms
 
-TeaGarden 1.0.0 is built from source (see [GETTING_STARTED.md](GETTING_STARTED.md)).
-It needs Rust 1.89 or newer.
+TeaGarden 1.0.0 has prebuilt archives for Linux x86-64 and macOS Apple silicon on the
+GitHub release. Everything else builds from source (see [GETTING_STARTED.md](GETTING_STARTED.md)).
+It needs Rust 1.89 or newer. The results behind the table are in
+[TEST_REPORT.md](TEST_REPORT.md).
 
 | Platform | Status for 1.0.0 | What was run |
 |---|---|---|
-| Linux on aarch64 | Linux support; release verification pending | See the release test report when available. |
-| Linux on x86-64 | Linux support; release verification pending | CI configuration includes x86-64 Ubuntu. |
-| macOS on Apple silicon (arm64) | Mounting not verified | macFUSE mounting and hardware-specific behavior require verification. |
+| Linux on x86-64 | Verified | A clean Ubuntu 24.04 install from the locked source, real FUSE mounts, live Telegram tests at 1, 10 and 100 MiB, the durability and three-installation tests, and ext4, XFS and Btrfs on the block device. CI runs the test suite with real FUSE on Ubuntu 24.04. |
+| macOS on Apple silicon (arm64) | Mounting not verified | The build, Clippy and the non-mount tests passed (1,414 tests). macFUSE mounting was not tested on this release; it needs macFUSE and an approved kernel extension. |
+| Linux on aarch64 | Not tested | No build or test was run on aarch64 for 1.0.0, and there is no prebuilt archive. |
 | Windows | Not supported | The CLI and mount code assume Unix and FUSE |
 
 ## Linux
