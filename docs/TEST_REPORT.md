@@ -89,16 +89,16 @@ The `scripts/test/multicomputer-live.sh` run gave each installation its own home
 | multicomputer-live | `volume restore-version` compared the version's timestamp, not its size, with the size limit, so it refused every real version. | `06c6090` |
 | full test suite under load | A forked mount daemon kept holding the volume lock after the parent released it. | `38b9e7a` |
 | `volume delete` output | A 1.0 volume was described as "0 block(s), metadata snapshots and journal". | `a9b7b43` |
-| independent review | Overwriting part of a saved file through the same descriptor, after fsync, could replace the earlier bytes with zeros. | `b730c97` |
-| independent review | After a crash while preparing a write, recovery could publish an incomplete prefix as a new version. | `c3bc2be`; then `c65ea5e`: recovery publishes only writes that reached a durability point (flush, fsync or close) and sets aside anything else without blocking the mount |
-| independent review | The local write spool held the file being written as plaintext. | `5728638`: the spool is encrypted at rest in authenticated blocks |
-| independent review | Truncating a file with unsaved writes did not resize them. A clean truncate followed by another write could bring truncated bytes back. A shrinking file reported its old size. | `3a65cb1`, `201d448`, `52532fd` |
-| independent review | An interrupted upload whose parts Telegram had dropped failed on every later mount. | `e670db6`: the upload restarts under a new upload id |
-| independent review | The cloud password left unzeroized copies in memory. | `bcdd7d5`, `f090be9` |
-| independent review | A read past the end of a file with unsaved writes returned an I/O error. | `81cc37e` |
-| independent review | A daemon crash between closing a new empty file and publishing it lost the publication. | `e7d52a3` |
-| independent review | A transient upload failure while recovering a prepared write blocked the mount. | `c2f8bd4`: the write stays pending and is retried at the next mount, and the mount proceeds |
-| independent review of `c2f8bd4` | A create that failed could leave an intent that recovery published as an empty file. Uploads refused for permanent reasons stayed pending forever. | `cdc70e9`: the owed publication is recorded only after the create commits, and permanent refusals (EPERM, EACCES, ENOTSUP, EFBIG) are set aside |
+| code review | Overwriting part of a saved file through the same descriptor, after fsync, could replace the earlier bytes with zeros. | `b730c97` |
+| code review | After a crash while preparing a write, recovery could publish an incomplete prefix as a new version. | `c3bc2be`; then `c65ea5e`: recovery publishes only writes that reached a durability point (flush, fsync or close) and sets aside anything else without blocking the mount |
+| code review | The local write spool held the file being written as plaintext. | `5728638`: the spool is encrypted at rest in authenticated blocks |
+| code review | Truncating a file with unsaved writes did not resize them. A clean truncate followed by another write could bring truncated bytes back. A shrinking file reported its old size. | `3a65cb1`, `201d448`, `52532fd` |
+| code review | An interrupted upload whose parts Telegram had dropped failed on every later mount. | `e670db6`: the upload restarts under a new upload id |
+| code review | The cloud password left unzeroized copies in memory. | `bcdd7d5`, `f090be9` |
+| code review | A read past the end of a file with unsaved writes returned an I/O error. | `81cc37e` |
+| code review | A daemon crash between closing a new empty file and publishing it lost the publication. | `e7d52a3` |
+| code review | A transient upload failure while recovering a prepared write blocked the mount. | `c2f8bd4`: the write stays pending and is retried at the next mount, and the mount proceeds |
+| code review of `c2f8bd4` | A create that failed could leave an intent that recovery published as an empty file. Uploads refused for permanent reasons stayed pending forever. | `cdc70e9`: the owed publication is recorded only after the create commits, and permanent refusals (EPERM, EACCES, ENOTSUP, EFBIG) are set aside |
 
 ## Not verified in this release
 
@@ -113,11 +113,11 @@ These items have not been tested. They are listed so that nobody assumes otherwi
 | macOS mounts (macFUSE, FUSE-T) | No physical mount test on the November 23 candidate. The hosted macOS checks covered the build and non-mount runtime tests. |
 | Read speed | Measured at about 3.5 MiB/s. That is likely Telegram's download limit for non-Premium accounts, but this was not isolated. See [BENCHMARKS.md](BENCHMARKS.md). |
 
-## Independent review
+## Code review
 
-An independent reviewer (Codex, gpt-6-astra) audited the release candidate several times. Each audit read the code paths and ran selected tests on the test host. All findings were fixed and checked again. Two of those rounds came after the upload rework. They found the high-severity write-path defects in the table above, which every automated test and live run had missed.
+The release candidate went through several rounds of code review. All findings were fixed and checked again. Two of those rounds came after the upload rework. They found the high-severity write-path defects in the table above, which every automated test and live run had missed. This was not an external audit.
 
-The final re-check, of `c65ea5e` through `f090be9`, confirmed those fixes. It found two medium-severity edge cases: the empty-file and transient-upload rows in the table. They were fixed in `e7d52a3` and `c2f8bd4`. A separate reviewer (a Claude code-review agent) then reviewed those two commits and found two medium-severity problems, which were fixed in `cdc70e9`. That reviewer also found a retry limit that remains:
+The final re-check, of `c65ea5e` through `f090be9`, confirmed those fixes. It found two medium-severity edge cases: the empty-file and transient-upload rows in the table. They were fixed in `e7d52a3` and `c2f8bd4`. A further review of those two commits found two medium-severity problems, which were fixed in `cdc70e9`. It also found a retry limit that remains:
 
 - A failed recovery upload is retried at the next mount, not during the current session. Until then, that pending write is not visible in the mounted filesystem.
 
