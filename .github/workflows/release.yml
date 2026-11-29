@@ -1,0 +1,288 @@
+name: release
+# Cuts a release when the workspace version in Cargo.toml has no tag yet.
+#
+# On a push to the default branch: if tag v<version> exists, nothing happens.
+# If it does not, the tests run, the packages are built, and the tag and the
+# release are created together with the packages attached.
+#
+# By hand (workflow_dispatch) with dry_run true, the default: everything runs
+# except the tag and the release. The packages are kept as workflow artifacts.
+# This works on any branch and ignores an existing tag, so it can be tried
+# without changing the repository.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and package, but create no tag and no release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Two pushes in quick succession must not race to create the same tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Binary name and archive prefix. The names match the 1.0.0 release assets.
+  PROJECT: teagarden
+  SOURCE_PROJECT: teagarden-fs
+  RELEASE_TITLE: TeaGardenFS
+
+jobs:
+  plan:
+    name: Read version and check tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Decide what this run does
+        id: plan
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          IS_DEFAULT_BRANCH: ${{ github.ref_name == github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # The single source of truth for the version is [workspace.package] in Cargo.toml.
+          version="$(awk -F'"' '/^\[/ { sec = $0 } sec == "[workspace.package]" && /^version[ \t]*=/ { print $2; exit }' Cargo.toml)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'; then
+            echo "::error::Cargo.toml has no usable version (got '$version')"
+            exit 1
+          fi
+          tag="v$version"
+          status=0
+          git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$tag" >/dev/null || status=$?
+          case "$status" in
+            0) tag_exists=true ;;
+            2) tag_exists=false ;;
+            *) echo "::error::could not list tags of $GITHUB_REPOSITORY"; exit 1 ;;
+          esac
+          build=false
+          publish=false
+          if [ "$DRY_RUN" = true ]; then
+            build=true
+            echo "Dry run: version $version, tag $tag exists: $tag_exists. Packages will be built and kept as artifacts; no tag and no release will be created."
+          elif [ "$IS_DEFAULT_BRANCH" != true ]; then
+            echo "::error::a real release can only be cut from the default branch; use dry_run on $GITHUB_REF_NAME"
+            exit 1
+          elif [ "$tag_exists" = true ]; then
+            echo "Tag $tag already exists. Nothing to do."
+          else
+            build=true
+            publish=true
+            echo "Tag $tag does not exist. Version $version will be tested, packaged and released."
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  package:
+    name: Package (${{ matrix.target }})
+    needs: [plan, test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: linux-aarch64 }
+          - { os: macos-latest, target: darwin-arm64 }
+          - { os: macos-15-intel, target: darwin-x86_64 }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Cache cargo registry and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-release-
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential libclang-dev pkg-config fuse3
+      - name: System packages (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkg-config
+          brew install --cask macfuse
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo build --locked --release -p teagarden-cli
+      - name: Package
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$("target/release/$PROJECT" --version)" = "$PROJECT $VERSION"
+          name="$PROJECT-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          install -m 755 "target/release/$PROJECT" "dist/$name/$PROJECT"
+          install -m 644 LICENSE README.md "dist/$name/"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/${name:?}"
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  source:
+    name: Source archive
+    needs: [plan, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Archive the tree at this commit
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="$SOURCE_PROJECT-$VERSION-source"
+          mkdir dist
+          git archive --format=tar --prefix="$SOURCE_PROJECT/" "$GITHUB_SHA" | gzip -n > "dist/$name.tar.gz"
+          cd dist
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-source
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: Verify packages and write release notes
+    needs: [plan, package, source]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+      - name: Verify checksums and write the notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check ./*.sha256)
+          ls -l release
+          # Notes are the commit subjects since the previous release tag, or all
+          # of them when this is the first tag.
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA" 2>/dev/null || true)"
+          {
+            if [ -n "$previous" ]; then
+              echo "Changes since $previous:"
+              range="$previous..$GITHUB_SHA"
+            else
+              echo "Changes in this release:"
+              range="$GITHUB_SHA"
+            fi
+            echo
+            git log --no-merges --format='- %s' "$range"
+            echo
+            echo "Each archive has a matching .sha256 file. Check one with \`sha256sum --check <file>.sha256\` (or \`shasum -a 256 --check\` on macOS)."
+            echo "The source archive is the tree at commit $GITHUB_SHA."
+          } > notes.md
+          cat notes.md
+          cp notes.md release/RELEASE_NOTES.md
+          if [ "$TAG" != "v$VERSION" ]; then echo "::error::tag/version mismatch"; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-files
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Create tag and release
+    needs: [plan, assemble]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mv release/RELEASE_NOTES.md notes.md
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          # The release is created as a draft with every file attached, then
+          # published. Publishing creates the tag at the tested commit, so a failed
+          # upload leaves no tag behind and the next push tries again.
+          gh release create "$TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TITLE $VERSION" \
+            --notes-file notes.md \
+            "${flags[@]}"
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | sort -n | tail -n 1)"
+          test -n "$id"
+          expected="$(find release -type f | wc -l | tr -d ' ')"
+          attached="$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.assets | length')"
+          if [ "$attached" != "$expected" ]; then
+            echo "::error::draft release has $attached assets, expected $expected; leaving it unpublished"
+            exit 1
+          fi
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false
