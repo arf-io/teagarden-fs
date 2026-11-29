@@ -14,8 +14,9 @@ Telegram account, and a separate encrypted block device.
 - `volume history` follows file identity across renames and shows full UUIDs;
   `volume diff` compares content and `volume restore-version` publishes a selected
   version as a new current version. Numeric `volume revert` is legacy-only.
-- `device list` and `device revoke` manage installations. Revoke cuts Telegram
-  access immediately and publishes a signed record. It asks for the existing
+- `device list` and `device revoke` manage installations. Revoke bans the
+  account from the group or ends the session, and publishes a signed record.
+  It has not been run against live Telegram (see docs/TEST_REPORT.md). It asks for the existing
   volume password to open the volume; it does not change the password or key.
   The owner signing key is stored separately and is not protected by that password.
   A removed device obtaining encrypted files elsewhere can still decrypt them

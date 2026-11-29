@@ -24,9 +24,11 @@ Device revoke asks for the existing volume password to open the volume and does
 not change it. The owner signing key is kept separately in `owner-signing.key`
 with mode 0600; the volume password does not protect that file. Without a
 terminal, use `--password-file PATH` or `--recovery-file PATH`. Revoke works while the owner volume is mounted on the
-same computer. Revoke immediately stops the device reaching the volume
-through Telegram by banning its account from the group or ending its specific
-session, and publishes an owner-signed record. The volume key does not change.
+same computer. Revoke is meant to stop the device reaching the volume
+through Telegram, by banning its account from the group or ending its specific
+session, and publishes an owner-signed record. The code and the automated tests
+cover this, but revoke has not been run against live Telegram yet (see the
+[test report](TEST_REPORT.md)). The volume key does not change.
 A removed device that obtains encrypted files another way can still decrypt them with the password it knows. Key rotation is planned for a later
 release. Revocation cannot recall plaintext or ciphertext already copied.
 
