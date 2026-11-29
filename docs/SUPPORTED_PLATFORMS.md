@@ -7,7 +7,7 @@ It needs Rust 1.89 or newer. The results behind the table are in
 
 | Platform | Status for 1.0.0 | What was run |
 |---|---|---|
-| Linux on x86-64 | Verified | A clean Ubuntu 24.04 install from the locked source, real FUSE mounts, live Telegram tests at 1, 10 and 100 MiB, the durability and three-installation tests, and ext4, XFS and Btrfs on the block device. CI runs the test suite with real FUSE on Ubuntu 24.04. |
+| Linux on x86-64 | Tested on the release candidate build | A clean Ubuntu 24.04 install from the locked source, real FUSE mounts, live Telegram tests at 1, 10 and 100 MiB, the durability and three-installation tests, and ext4, XFS and Btrfs on the block device. CI runs the test suite with real FUSE on Ubuntu 24.04. The live Telegram tests ran on the release candidate executable recorded in the test report, not on the published archive. |
 | macOS on Apple silicon (arm64) | Mounting not verified | The build, Clippy and the non-mount tests passed (1,414 tests). macFUSE mounting was not tested on this release; it needs macFUSE and an approved kernel extension. |
 | Linux on aarch64 | Not tested | No build or test was run on aarch64 for 1.0.0, and there is no prebuilt archive. |
 | Windows | Not supported | The CLI and mount code assume Unix and FUSE |
