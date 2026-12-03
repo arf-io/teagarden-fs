@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="" width="88" height="88">
+
 # Tea Garden FS
 
 [![ci](https://github.com/arf-io/teagarden-fs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/arf-io/teagarden-fs/actions/workflows/ci.yml)
