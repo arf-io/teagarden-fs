@@ -133,6 +133,10 @@ carries 2 + 5 x 8 = 42 bits:
   five lists and the fixed words `the` and `in` are pairwise disjoint (tested),
   so every word names one list and index and the sequence of lists names the
   template. Decoding is exact and needs no search.
+- The lists are the format: changing a word makes every description written
+  with the old list unreadable, so they are frozen once a release has used
+  them. Nouns are regular count nouns (no "sheep", "rice" or "mouse"), so the
+  plurals read as English.
 - Payload: `[length byte] ++ data`, most significant bit first, over as many
   sentences as it needs; the unused bits of the last sentence are random filler.
 - Capacity: the encoder promises that any payload fits in 255 characters, so
@@ -147,6 +151,12 @@ carries 2 + 5 x 8 = 42 bits:
   payload is `tag ++ ciphertext`, so the longest description is **18 bytes**
   (30 - 12). A longer one is refused with "the description is N bytes; the
   limit is 18 bytes", before Telegram is contacted.
+- The same note and key give the same payload, so the leading sentences repeat
+  and show that two notes are equal; only the unused bits at the end of the
+  last sentence are random. An 8-byte note fills four sentences exactly, so its
+  text is identical each time: `set_group_about` treats Telegram's
+  `CHAT_ABOUT_NOT_MODIFIED` as success. The number of sentences shows a note's
+  length to within about 5 bytes; descriptions are not padded to one length.
 - No description: the codec carries 13 to 30 random bytes. Reading with the
   key, they fail the tag check, which the CLI reports as "no description is
   set"; the same report covers a wrong key and edited text.

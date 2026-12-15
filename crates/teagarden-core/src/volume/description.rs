@@ -43,9 +43,15 @@
 //! it doubles as the authentication tag, and ChaCha20 under a second subkey
 //! turns the note into a keystream-masked ciphertext. The key is never used
 //! directly: two BLAKE3 `derive_key` contexts give the MAC key and the cipher
-//! key. The same note under the same key always gives the same text, which
-//! leaks only that two notes are equal. The result, `tag ++ ciphertext`, is the
-//! codec's data.
+//! key. The same note under the same key always gives the same `tag ++
+//! ciphertext`, so the leading sentences are the same each time (anyone who
+//! sees two texts can tell that the notes are equal); the codec's random filler
+//! only changes the unused bits at the end of the last sentence. The result,
+//! `tag ++ ciphertext`, is the codec's data.
+//!
+//! The word lists are the format. Changing a word makes every description
+//! written with the old list unreadable, so the lists do not change once a
+//! release has used them.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

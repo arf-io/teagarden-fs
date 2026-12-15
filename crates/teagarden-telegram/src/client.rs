@@ -1017,8 +1017,16 @@ impl TelegramClient {
                 about: about.to_string(),
             })
             .await
-            .map_err(|e| TelegramError::Api(format!("set group description: {e}")))?;
-        Ok(())
+            .map(|_| ())
+            .or_else(|e| {
+                // Setting the text the group already has is not a failure
+                // (a short note makes the same text every time).
+                if is_about_not_modified(&e.to_string()) {
+                    Ok(())
+                } else {
+                    Err(TelegramError::Api(format!("set group description: {e}")))
+                }
+            })
     }
 
     /// Read the shared group's current description.
@@ -2699,6 +2707,12 @@ mod upload_part_tests {
 pub const TOPIC_ICON_COLORS: [i32; 6] =
     [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
 
+/// Whether an RPC error text is Telegram saying the description was already
+/// what was asked for (`CHAT_ABOUT_NOT_MODIFIED`).
+fn is_about_not_modified(error: &str) -> bool {
+    error.contains("CHAT_ABOUT_NOT_MODIFIED")
+}
+
 /// One of [`TOPIC_ICON_COLORS`], chosen at random, so topics do not all carry
 /// the default colour.
 pub fn random_topic_icon_color() -> i32 {
@@ -3061,6 +3075,14 @@ mod group_shape_tests {
             seen.insert(c);
         }
         assert_eq!(seen.len(), 6, "every colour should come up in 2000 draws");
+    }
+
+    #[test]
+    fn an_unchanged_description_is_not_an_error() {
+        assert!(is_about_not_modified(
+            "rpc error 400: CHAT_ABOUT_NOT_MODIFIED"
+        ));
+        assert!(!is_about_not_modified("rpc error 400: CHAT_ABOUT_TOO_LONG"));
     }
 
     #[test]
