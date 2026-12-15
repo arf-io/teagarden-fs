@@ -51,6 +51,18 @@ impl TopicWake {
             .clone()
     }
 
+    /// One wait over every topic of a volume's set: [`SetWatch::notified`]
+    /// returns when a push arrives in any of them. Take it before the first
+    /// read so a push that lands during the read is kept.
+    pub fn watch_set(&self, channel_id: i64, topics: &[i64]) -> SetWatch {
+        SetWatch(
+            topics
+                .iter()
+                .map(|&topic| self.watch(channel_id, topic))
+                .collect(),
+        )
+    }
+
     /// Wake the watcher of `(channel_id, topic_id)`, if there is one.
     pub fn deliver(&self, channel_id: i64, topic_id: i64) {
         let watcher = self
@@ -69,6 +81,21 @@ impl TopicWake {
         if let Some((channel_id, topic_id)) = new_message_topic(update) {
             self.deliver(channel_id, topic_id);
         }
+    }
+}
+
+/// The wakes of every topic of one volume. See [`TopicWake::watch_set`].
+pub struct SetWatch(Vec<Arc<Notify>>);
+
+impl SetWatch {
+    /// Wait until a push arrives in any watched topic. A push delivered while
+    /// nobody waits is kept, one per topic, for the next wait. Pending forever
+    /// for an empty set.
+    pub async fn notified(&self) {
+        if self.0.is_empty() {
+            return std::future::pending().await;
+        }
+        futures::future::select_all(self.0.iter().map(|wake| Box::pin(wake.notified()))).await;
     }
 }
 

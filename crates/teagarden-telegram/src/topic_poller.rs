@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::{
     client::BlockTransport,
     error::{Result, TelegramError},
-    types::DocumentInfo,
+    types::{DocumentInfo, TopicDocumentPage},
 };
 
 /// One fully enumerated topic batch with a stable upper bound.
@@ -17,8 +17,105 @@ pub struct TopicPollBatch {
     pub documents: Vec<DocumentInfo>,
 }
 
-/// Enumerate all raw messages newer than `after_message_id` through one fixed
-/// high-water mark. The API pages newest-first; this returns oldest-first.
+/// Page the union of a volume's topics, newest first, with the semantics of
+/// [`BlockTransport::list_topic_page`] (`min_message_id` and `max_message_id`
+/// exclusive bounds, `offset_id` an exclusive descending cursor).
+///
+/// Message ids are channel-wide and increasing, so merging each topic's page by
+/// id gives the union's true order, and the top `limit` of the union lie within
+/// the top `limit` of each topic. With one topic this is the single call.
+///
+/// The first page of a read (no `offset_id` and no `max_message_id`) is taken in
+/// two passes, so that a message that lands in one topic between the reads of
+/// two topics is not skipped by a cursor taken from the other. Pass 1 asks every
+/// topic for its newest id; M is the largest. Pass 2 reads every topic with
+/// the exclusive bound M + 1. Everything with id <= M was assigned before pass 2
+/// began, so pass 2 sees it; whatever is assigned later has id > M. Later pages
+/// lie below an id already seen, so they need no second pass. See
+/// `docs/design/TDD-traffic-shape.md`, "Several topics per volume".
+pub async fn list_set_page(
+    transport: &dyn BlockTransport,
+    group_id: i64,
+    topics: &[i64],
+    min_message_id: Option<i64>,
+    max_message_id: Option<i64>,
+    offset_id: Option<i64>,
+    limit: usize,
+) -> Result<TopicDocumentPage> {
+    let [first, rest @ ..] = topics else {
+        return Err(TelegramError::Api("a volume has no topics to read".into()));
+    };
+    if rest.is_empty() {
+        return transport
+            .list_topic_page(
+                group_id,
+                *first,
+                min_message_id,
+                max_message_id,
+                offset_id,
+                limit,
+            )
+            .await;
+    }
+    let limit = limit.min(100);
+    if limit == 0 {
+        return Ok(TopicDocumentPage {
+            documents: Vec::new(),
+            raw_message_ids: Vec::new(),
+            exhausted: true,
+        });
+    }
+    let mut bound = max_message_id;
+    if offset_id.is_none() && max_message_id.is_none() {
+        let mut newest: Option<i64> = None;
+        for &topic in topics {
+            let page = transport
+                .list_topic_page(group_id, topic, min_message_id, None, None, 1)
+                .await?;
+            if let Some(&id) = page.raw_message_ids.first() {
+                newest = newest.max(Some(id));
+            }
+        }
+        let Some(newest) = newest else {
+            return Ok(TopicDocumentPage {
+                documents: Vec::new(),
+                raw_message_ids: Vec::new(),
+                exhausted: true,
+            });
+        };
+        bound = Some(
+            newest
+                .checked_add(1)
+                .ok_or_else(|| TelegramError::Api("topic message ID overflow".into()))?,
+        );
+    }
+    let mut raw = Vec::new();
+    let mut documents = Vec::new();
+    let mut every_topic_exhausted = true;
+    for &topic in topics {
+        let page = transport
+            .list_topic_page(group_id, topic, min_message_id, bound, offset_id, limit)
+            .await?;
+        every_topic_exhausted &= page.exhausted;
+        raw.extend(page.raw_message_ids);
+        documents.extend(page.documents);
+    }
+    raw.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+    raw.dedup();
+    let overflow = raw.len() > limit;
+    raw.truncate(limit);
+    let cutoff = raw.last().copied();
+    documents.sort_unstable_by_key(|document| std::cmp::Reverse(document.message_id));
+    documents.dedup_by_key(|document| document.message_id);
+    documents.retain(|document| cutoff.is_some_and(|cutoff| document.message_id >= cutoff));
+    Ok(TopicDocumentPage {
+        documents,
+        raw_message_ids: raw,
+        exhausted: every_topic_exhausted && !overflow,
+    })
+}
+
+/// [`collect_set_batch`] for a volume with one topic.
 pub async fn collect_topic_batch(
     transport: &dyn BlockTransport,
     group_id: i64,
@@ -26,17 +123,39 @@ pub async fn collect_topic_batch(
     after_message_id: i64,
     page_size: usize,
 ) -> Result<TopicPollBatch> {
+    collect_set_batch(
+        transport,
+        group_id,
+        &[topic_id],
+        after_message_id,
+        page_size,
+    )
+    .await
+}
+
+/// Enumerate all raw messages of the `topics` newer than `after_message_id`
+/// through one fixed high-water mark. The API pages newest-first; this returns
+/// oldest-first. With several topics the high-water mark is the newest id of
+/// any of them, observed before any topic is read to it (see
+/// [`list_set_page`]), so one cursor covers the whole set.
+pub async fn collect_set_batch(
+    transport: &dyn BlockTransport,
+    group_id: i64,
+    topics: &[i64],
+    after_message_id: i64,
+    page_size: usize,
+) -> Result<TopicPollBatch> {
     let limit = page_size.clamp(1, 100);
-    let first = transport
-        .list_topic_page(
-            group_id,
-            topic_id,
-            Some(after_message_id),
-            None,
-            None,
-            limit,
-        )
-        .await?;
+    let first = list_set_page(
+        transport,
+        group_id,
+        topics,
+        Some(after_message_id),
+        None,
+        None,
+        limit,
+    )
+    .await?;
     let Some(high_water_id) = first.raw_message_ids.first().copied() else {
         return Ok(TopicPollBatch {
             high_water_id: after_message_id,
@@ -61,16 +180,16 @@ pub async fn collect_topic_batch(
         let page = if offset.is_none() {
             first.clone()
         } else {
-            transport
-                .list_topic_page(
-                    group_id,
-                    topic_id,
-                    Some(after_message_id),
-                    Some(exclusive_max),
-                    offset,
-                    limit,
-                )
-                .await?
+            list_set_page(
+                transport,
+                group_id,
+                topics,
+                Some(after_message_id),
+                Some(exclusive_max),
+                offset,
+                limit,
+            )
+            .await?
         };
         if page.raw_message_ids.is_empty() && !page.exhausted {
             return Err(TelegramError::Api(

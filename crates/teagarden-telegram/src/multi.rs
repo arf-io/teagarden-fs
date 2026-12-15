@@ -89,6 +89,31 @@ impl BlockTransport for MultiTransport {
         Err(last_err.unwrap())
     }
 
+    async fn upload_home(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+        let n = self.transports.len();
+        let start = self.upload_counter.fetch_add(1, Ordering::Relaxed) as usize;
+        let mut last_err: Option<TelegramError> = None;
+        for i in 0..n {
+            let idx = (start + i) % n;
+            match self.transports[idx].upload_home(data, filename).await {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    tracing::warn!(session = idx, error = %e, "home upload failed on session, trying next");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        // Every session posts documents, so every session needs the set.
+        for transport in &self.transports {
+            transport.set_upload_topics(topics.clone())?;
+        }
+        Ok(())
+    }
+
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
         let n = self.transports.len();
         let start = self.download_counter.fetch_add(1, Ordering::Relaxed) as usize;

@@ -59,6 +59,7 @@ use crate::types::{
     AuthState, DocumentInfo, DownloadResult, TelegramConfig, TopicDocumentPage, TransportStats,
     UploadResult,
 };
+use crate::upload_topics::Placement;
 
 /// Trait abstracting Telegram transport operations.
 /// This allows mocking in tests and potentially swapping backends.
@@ -71,6 +72,27 @@ pub trait BlockTransport: Send + Sync {
     /// or `None` for a transport that receives no pushes.
     fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
         None
+    }
+
+    /// Install the topics this volume's uploads are spread over (see
+    /// [`crate::upload_topics`]). Without a call a transport uploads to its one
+    /// selected topic. A transport that cannot spread refuses a set with extra
+    /// topics rather than ignoring them.
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        if topics.extra().is_empty() {
+            Ok(())
+        } else {
+            Err(TelegramError::Upload(
+                "this transport cannot spread uploads over several topics".into(),
+            ))
+        }
+    }
+
+    /// Upload a block into the volume's home topic, whatever topics the volume
+    /// has. For standalone headers: discovery reads them there. Defaults to
+    /// [`Self::upload_block`], right for a transport with no set.
+    async fn upload_home(&self, data: &[u8], label: &str) -> Result<UploadResult> {
+        self.upload_block(data, label).await
     }
 
     /// Upload one complete TGFV file object through the primary user MTProto session.
@@ -345,6 +367,8 @@ pub struct TelegramClient {
     update_drain: std::sync::Mutex<Option<crate::topic_watch::UpdateDrain>>,
     /// Watchers woken by pushed topic messages; survives reconnects.
     topic_wake: crate::topic_watch::TopicWake,
+    /// The volume's topic set, when it has more than one topic.
+    upload_topics: crate::upload_topics::UploadTopics,
     /// Cached password token from sign_in() for 2FA flow.
     password_token: Mutex<Option<PasswordToken>>,
     /// Cached authenticated user (avoids repeated get_me() calls).
@@ -493,6 +517,7 @@ impl TelegramClient {
             _updates: Mutex::new(None),
             update_drain: std::sync::Mutex::new(None),
             topic_wake: crate::topic_watch::TopicWake::new(),
+            upload_topics: crate::upload_topics::UploadTopics::new(),
             password_token: Mutex::new(None),
             me_cache: Mutex::new(None),
             channel_cache: Mutex::new(initial_channel),
@@ -957,6 +982,27 @@ impl TelegramClient {
         })
     }
 
+    /// Where one upload goes: the selected group, and the topic the volume's
+    /// set picks for this `placement` (the selected topic when it has no set).
+    async fn upload_route(&self, placement: Placement) -> Result<(i64, i64, i64)> {
+        let (group, hash, selected) = self.get_channel().await?;
+        Ok((group, hash, self.upload_topics.choose(placement, selected)))
+    }
+
+    async fn upload_block_placed(&self, data: &[u8], placement: Placement) -> Result<UploadResult> {
+        let wire = self.wire.prepare_upload(data)?;
+        let mut result = self
+            .upload_document_limited(
+                &wire,
+                &crate::wire::wire_document_name(),
+                self.config.max_upload_size,
+                placement,
+            )
+            .await?;
+        result.size = data.len();
+        Ok(result)
+    }
+
     /// Build a `PeerRef` for the shared forum supergroup (the peer for all
     /// upload/download/delete ops). The volume's topic is carried separately in the
     /// send's `reply_to.top_msg_id`.
@@ -1333,16 +1379,16 @@ impl BlockTransport for TelegramClient {
     // The caller's `_label` names the upload for logs and tests only; Telegram
     // always receives a fresh random UUID (see `crate::wire`).
     async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
-        let wire = self.wire.prepare_upload(data)?;
-        let mut result = self
-            .upload_document_limited(
-                &wire,
-                &crate::wire::wire_document_name(),
-                self.config.max_upload_size,
-            )
-            .await?;
-        result.size = data.len();
-        Ok(result)
+        self.upload_block_placed(data, Placement::Spread).await
+    }
+
+    async fn upload_home(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        self.upload_block_placed(data, Placement::Home).await
+    }
+
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        self.upload_topics.install(topics);
+        Ok(())
     }
 
     async fn upload_file_object(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
@@ -1351,7 +1397,12 @@ impl BlockTransport for TelegramClient {
         check_file_object_size(wire.len(), premium)?;
         let max_size = file_object_upload_limit(premium);
         let mut result = self
-            .upload_document_limited(&wire, &crate::wire::wire_document_name(), max_size)
+            .upload_document_limited(
+                &wire,
+                &crate::wire::wire_document_name(),
+                max_size,
+                Placement::Spread,
+            )
             .await?;
         result.size = data.len();
         Ok(result)
@@ -1370,6 +1421,7 @@ impl BlockTransport for TelegramClient {
                 wire.as_mut(),
                 &crate::wire::wire_document_name(),
                 part_timeout,
+                Placement::Spread,
             )
             .await?;
         result.size = inner_size;
@@ -1525,7 +1577,14 @@ impl BlockTransport for TelegramClient {
             })?
         };
         if let tl::enums::InputPeer::Channel(peer) = &input_peer {
-            *self.channel_cache.lock().await = Some((group_id, peer.access_hash, topic_id));
+            // A read resolves the group; it does not choose where uploads go.
+            // With several topics read in turn, the last one read would
+            // otherwise become the upload topic. Bind only when nothing is
+            // selected yet or another group was.
+            let mut cache = self.channel_cache.lock().await;
+            if cache.is_none_or(|(cached_group, _, _)| cached_group != group_id) {
+                *cache = Some((group_id, peer.access_hash, topic_id));
+            }
         } else {
             return Err(TelegramError::Download(
                 "requested forum group did not resolve to a channel peer".into(),
@@ -1659,7 +1718,12 @@ impl BlockTransport for TelegramClient {
         let meta_filename = uuid::Uuid::new_v4().to_string();
 
         let result = self
-            .upload_document_limited(data, &meta_filename, MAX_METADATA_UPLOAD_BYTES)
+            .upload_document_limited(
+                data,
+                &meta_filename,
+                MAX_METADATA_UPLOAD_BYTES,
+                Placement::Spread,
+            )
             .await?;
         Ok(result.message_id)
     }
@@ -1908,12 +1972,13 @@ impl TelegramClient {
         source: &mut (dyn crate::transfer::UploadSource + '_),
         filename: &str,
         timeout: Duration,
+        placement: Placement,
     ) -> Result<UploadResult> {
         self.ensure_connected()?;
         let premium = self.premium_cache.load(Ordering::Relaxed);
         let size = usize::try_from(source.size()).unwrap_or(usize::MAX);
         check_file_object_size(size, premium)?;
-        let route = self.get_channel().await?;
+        let route = self.upload_route(placement).await?;
         let client = self
             .part_client
             .lock()
@@ -1965,6 +2030,7 @@ impl TelegramClient {
         data: &[u8],
         filename: &str,
         max_size: usize,
+        placement: Placement,
     ) -> Result<UploadResult> {
         self.ensure_connected()?;
         if data.len() > max_size {
@@ -2009,7 +2075,7 @@ impl TelegramClient {
 
         // Upload the payload once. Publication retries reuse both the InputFile
         // and random_id; a SendMedia FLOOD_WAIT must not upload every part again.
-        let route = self.get_channel().await?;
+        let route = self.upload_route(placement).await?;
         let client = self
             .part_client
             .lock()
