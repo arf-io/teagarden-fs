@@ -1482,6 +1482,10 @@ async fn publish_initial_header_in_transaction(
             .transpose()?,
             None => None,
         },
+        extra_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.extra_topic_ids.iter().copied(),
+        ),
     };
     let bytes = match owner_signing_key.as_ref() {
         Some(signing_key) => header
@@ -10944,6 +10948,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         let generations = generation_meta_keys(&header, &current).unwrap();
         assert_eq!(generations.len(), 2);
@@ -11000,6 +11005,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         let rotated = make_rotated_header(
             &header,
@@ -17560,6 +17566,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         let wire = header
             .encode_v2(&source.hierarchy.integrity, &owner)
@@ -17759,6 +17766,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         let older = header
             .encode_v2(&source.hierarchy.integrity, &owner)

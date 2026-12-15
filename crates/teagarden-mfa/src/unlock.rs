@@ -1111,6 +1111,7 @@ fn encode_slot_header(
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
         wire: None,
+        extra_topics: Vec::new(),
     };
     header
         .encode(&hierarchy.integrity)
