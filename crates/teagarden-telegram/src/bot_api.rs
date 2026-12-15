@@ -66,7 +66,7 @@ impl BotApiTransport {
             api_base: api_base.into(),
             chat_id: to_bot_api_chat_id(group_id),
             topic_id,
-            wire: crate::wire::WireState::default(),
+            wire: crate::wire::WireState::with_document_cap(crate::wire::BOT_API_DOCUMENT_LIMIT),
         }
     }
 
@@ -211,23 +211,13 @@ impl BlockTransport for BotApiTransport {
     async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
         let size = data.len();
         let wire = self.wire.prepare_upload(data)?;
-        // No Content-Type on the document part, deliberately.
-        //
-        // The MTProto path (`client.rs`) sends an empty `mime_type` because a
-        // constant non-empty MIME on every upload is itself a fingerprint —
-        // "application/octet-stream" on every document says "this account
-        // uploads anonymous binary blobs" as loudly as any magic byte would.
-        // This path used to send exactly that constant, which both contradicted
-        // the MTProto rationale and made the documented "every document is sent
-        // with an empty MIME type" (docs/FORMAT.md §3) false for Bot API uploads.
-        //
-        // reqwest omits the part's Content-Type header entirely when no mime is
-        // set (`PartMetadata::mime` is `None`), which is the closest this
-        // transport can get to the MTProto behaviour: HTTP has no way to send a
-        // literally empty Content-Type, so the header is absent rather than
-        // constant.
+        // The same MIME type as the MTProto path (`client.rs`): what
+        // Telegram's apps send for an unrecognised file. See
+        // docs/design/TDD-traffic-shape.md, section 2.
         let part = reqwest::multipart::Part::bytes(wire.into_owned())
-            .file_name(crate::wire::wire_document_name());
+            .file_name(crate::wire::wire_document_name())
+            .mime_str(crate::wire::DOCUMENT_MIME_TYPE)
+            .map_err(|e| TelegramError::Upload(format!("document part: {e}")))?;
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat_id.to_string())
             .text("message_thread_id", self.topic_id.to_string())
@@ -428,6 +418,80 @@ mod tests {
         let t = BotApiTransport::with_api_base(TOKEN, 1, 2, format!("http://{addr}"));
         assert_no_token(&t.upload_block(b"x", "f").await.expect_err("bad body"));
         assert_no_token(&t.delete_message(5).await.expect_err("bad body"));
+    }
+
+    /// The document part goes up as application/octet-stream under a UUID
+    /// name, padded and sealed, observed at a real HTTP server.
+    #[tokio::test]
+    async fn documents_go_up_as_octet_stream_under_a_uuid_name() {
+        use crate::client::BlockTransport;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .expect("multipart body has a content length");
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            let body = r#"{"ok":true,"result":{"message_id":42}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            request
+        });
+        let transport = BotApiTransport::with_api_base(TOKEN, 5, 6, format!("http://{addr}"));
+        transport
+            .install_wire_keys(teagarden_core::wire::WireKeys::new(
+                Some([1; 32]),
+                Some([2; 32]),
+                None,
+                Some([4; 32]),
+            ))
+            .unwrap();
+        let inner = vec![0x5a; 1000];
+        let result = transport.upload_block(&inner, "label.tgf").await.unwrap();
+        assert_eq!(result.message_id, 42);
+        let request = server.await.unwrap();
+        let start = request
+            .windows(b"name=\"document\"".len())
+            .position(|w| w == b"name=\"document\"")
+            .expect("document part");
+        let part_head = String::from_utf8_lossy(&request[start..start + 300]).into_owned();
+        assert!(
+            part_head.contains("Content-Type: application/octet-stream"),
+            "{part_head}"
+        );
+        let name = part_head
+            .split("filename=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("filename");
+        assert!(uuid::Uuid::parse_str(name).is_ok(), "{name}");
+        assert!(!part_head.contains("label"), "{part_head}");
+        // Sealed and padded: well over the inner size.
+        assert!(request.len() > inner.len() + 16 * 1024);
+        assert!(!request.windows(64).any(|w| w == &inner[..64]));
     }
 
     /// A one-shot HTTP server answering every request with `status` + `body`,

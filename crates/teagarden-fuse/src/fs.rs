@@ -8655,10 +8655,14 @@ mod tests {
         let got = fs.read_sdo_range(2, start as u64, 83).unwrap();
         assert_eq!(got, content[start..start + 83]);
         // The touched segment and its tag, plus the document's 128-byte seal
-        // prefix, fetched once to learn its keystream.
+        // prefix and 8-byte length field, fetched once to learn its keystream
+        // and padding. The padding itself is never fetched.
         assert_eq!(
             transport.bytes_served(),
-            1024 * 1024 + 16 + teagarden_core::wire::SEAL_PREFIX_LEN as u64
+            1024 * 1024
+                + 16
+                + teagarden_core::wire::SEAL_PREFIX_LEN as u64
+                + teagarden_core::wire::LENGTH_FIELD_LEN
         );
     }
 

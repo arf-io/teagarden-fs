@@ -32,9 +32,12 @@
   password it needs the volume's `--volume GROUP_ID:TOPIC_ID` (or a volume
   attached on the computer); a recovery or exported-root sentence needs
   nothing more.
-- The supported new-save plaintext maxima are 128 bytes smaller to make room
-  for the seal: 2,092,860,056 bytes on ordinary accounts and 4,189,980,056
-  bytes with Premium.
+- The supported new-save plaintext maxima are 16,520 bytes smaller to make
+  room for the seal and its padding: 2,092,843,664 bytes on ordinary accounts
+  and 4,189,963,664 bytes with Premium.
+- Every sealed document is randomly padded at both ends, so its size no longer
+  follows its content: 16 KiB to 80 KiB on small documents, up to an eighth
+  more on large ones. Documents go up as `application/octet-stream`.
 - 1.0.0 cannot read sealed documents: upgrade every computer before sealing a
   shared volume.
 - An upload that 1.0.0 left partly sent starts over sealed instead of

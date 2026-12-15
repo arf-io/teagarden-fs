@@ -42,9 +42,9 @@ const DOCUMENT_CAPS: [u64; 2] = [2_000 * 1024 * 1024, 4_000 * 1024 * 1024];
 pub const fn sdo_v3_upload_bound(plaintext: u64) -> Option<u64> {
     let segments = plaintext.div_ceil(SDO_SEGMENT_SIZE as u64);
     match plaintext.checked_add(segments * 16) {
-        Some(n) => n.checked_add(
-            MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES + crate::wire::SEAL_PREFIX_LEN as u64,
-        ),
+        Some(n) => {
+            n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES + crate::wire::SEAL_RESERVED_LEN)
+        }
         None => None,
     }
 }

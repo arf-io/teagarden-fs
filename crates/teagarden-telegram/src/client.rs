@@ -2116,11 +2116,12 @@ impl TelegramClient {
                         spoiler: false,
                         file: input_file,
                         thumb: None,
-                        // Empty, not "application/octet-stream": a constant non-empty
-                        // MIME type on every upload was itself a fingerprint. Telegram
-                        // accepts an empty mime_type; it just means the client shows no
-                        // type-specific preview, matching an anonymous binary blob.
-                        mime_type: String::new(),
+                        // What Telegram's own apps send for a file whose type they
+                        // do not recognise, such as a UUID name with no extension.
+                        // An empty MIME type is something they never send, so it
+                        // marked every document; a media type would make Telegram
+                        // try to process the bytes. See docs/design/TDD-traffic-shape.md.
+                        mime_type: crate::wire::DOCUMENT_MIME_TYPE.to_string(),
                         attributes: vec![tl::enums::DocumentAttribute::Filename(
                             tl::types::DocumentAttributeFilename {
                                 file_name: filename.to_string(),

@@ -2,7 +2,8 @@
 
 Solution-Design: docs/SECURITY_MODEL.md
 
-Status: in progress (December 2026). Follows
+Status: in progress (December 2026). Implemented: section 1 (padding) and
+section 2 (MIME type) on `fix/opaque-wire-objects`. Follows
 [TDD-wire-seal.md](TDD-wire-seal.md), which made every document's content and
 name opaque. This document covers what an observer can still learn from the
 shape of the traffic and from how the client presents itself, and what
@@ -58,8 +59,8 @@ offset            length  field
   about 48 KiB on small documents, 6.25 % plus 16 KiB on large ones. A 7.7 KB
   file object goes out as anything from about 24 KB to 88 KB.
 - Cap: the padded document never exceeds the transport's document limit
-  (2,097,152,000 bytes for user sessions, 4,194,304,000 with Premium; the
-  Bot API transport's own limit). `B` shrinks to fit; `F` always fits because
+  (2,097,152,000 bytes for user sessions, 4,194,304,000 with Premium;
+  52,428,800 bytes through the Bot API). `B` shrinks to fit; `F` always fits because
   the plaintext maxima reserve `8 + 16 KiB` more than before.
 - The 8-byte inner length is encrypted with the rest of the body. Reading a
   whole document uses it; range reads do not need it.
