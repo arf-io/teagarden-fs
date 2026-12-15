@@ -104,9 +104,16 @@ pub struct MockTransport {
     read_failure_once: Mutex<Option<usize>>,
     /// If `Some(n)`, uploads after the n-th fail (crash / lost-upload injection).
     fail_uploads_after: Mutex<Option<usize>>,
-    /// Filenames passed to `upload_block`, in order — lets tests assert wire
-    /// opacity (uploaded names must not leak role/ids, e.g. no "seg-3.bin").
+    /// Document names as Telegram would see them, in upload order. Like the real
+    /// client, the mock sends a fresh random UUID, never the caller's label.
     uploaded_filenames: Mutex<Vec<String>>,
+    /// The labels callers passed with each upload (never sent), in order.
+    uploaded_labels: Mutex<Vec<String>>,
+    /// Wire seal keys and cache, exactly as the real client applies them.
+    wire: crate::wire::WireState,
+    /// Test fixtures that simulate legacy plaintext objects turn this on; it is
+    /// off by default so the mock refuses plaintext uploads like the real client.
+    plaintext_uploads: AtomicBool,
     /// Number of upcoming upload_block calls that store bytes but lose the ack.
     withhold_upload_acks: Mutex<usize>,
     /// If true, `delete_message` / `delete_messages` fail — a transient delete
@@ -216,6 +223,9 @@ impl MockTransport {
             read_failure_once: Mutex::new(None),
             fail_uploads_after: Mutex::new(None),
             uploaded_filenames: Mutex::new(Vec::new()),
+            uploaded_labels: Mutex::new(Vec::new()),
+            wire: crate::wire::WireState::default(),
+            plaintext_uploads: AtomicBool::new(false),
             withhold_upload_acks: Mutex::new(0),
             fail_deletes: AtomicBool::new(false),
             hang_uploads: AtomicBool::new(false),
@@ -317,10 +327,28 @@ impl MockTransport {
         Ok(())
     }
 
-    /// Every filename passed to `upload_block`, in upload order. Used by wire-opacity
-    /// tests to assert uploaded document names carry no role/id (no "seg-{id}.bin").
+    /// Every document name Telegram would have received, in upload order. Used by
+    /// wire-opacity tests: each is a random UUID with no extension.
     pub fn uploaded_filenames(&self) -> Vec<String> {
         self.uploaded_filenames.lock().unwrap().clone()
+    }
+
+    /// The labels callers passed with each upload, in order. Never sent.
+    pub fn uploaded_labels(&self) -> Vec<String> {
+        self.uploaded_labels.lock().unwrap().clone()
+    }
+
+    /// Let a test upload plaintext-framed bytes without seal keys, to simulate a
+    /// volume written before sealing. Production transports never allow this.
+    pub fn allow_plaintext_uploads(&self, allow: bool) {
+        self.plaintext_uploads.store(allow, Ordering::Relaxed);
+    }
+
+    fn prepare_wire<'a>(&self, data: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+        if self.wire.keys().is_none() && self.plaintext_uploads.load(Ordering::Relaxed) {
+            return Ok(std::borrow::Cow::Borrowed(data));
+        }
+        self.wire.prepare_upload(data)
     }
 
     /// Toggles the simulated connection state to exercise not-connected paths.
@@ -471,126 +499,76 @@ impl MockTransport {
 }
 
 impl MockTransport {
-    fn stored_part_range(&self, id: i64, offset: u64, len: u64) -> Option<Vec<u8>> {
-        let messages = self.part_messages.lock().unwrap();
-        let parts = messages.get(&id)?;
-        let total = parts.iter().map(|p| p.len() as u64).sum::<u64>();
-        let end = offset.saturating_add(len).min(total);
-        if offset >= end {
-            return Some(Vec::new());
-        }
-        let mut out = Vec::with_capacity((end - offset) as usize);
-        let mut at = 0;
-        for part in parts {
-            let next = at + part.len() as u64;
-            if next > offset && at < end {
-                out.extend_from_slice(
-                    &part[(offset.saturating_sub(at)) as usize..(end.min(next) - at) as usize],
-                );
-            }
-            at = next;
-            if at >= end {
-                break;
-            }
-        }
-        Some(out)
-    }
-    async fn store_owned(&self, data: Vec<u8>, filename: &str) -> Result<UploadResult> {
-        self.store_payload(data, None, filename).await
-    }
-    async fn store_payload(
-        &self,
-        data: Vec<u8>,
-        parts: Option<ServerParts>,
-        filename: &str,
-    ) -> Result<UploadResult> {
+    fn raw_download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
         if !self.connected.load(Ordering::Relaxed) {
             return Err(TelegramError::NotConnected);
         }
+        if let Some(ref err) = *self.fail_downloads.lock().unwrap() {
+            return Err(TelegramError::Download(err.clone()));
+        }
+        self.read_gate()?;
+        if let Some(bytes) = self.stored_part_range(message_id, offset, u64::from(len)) {
+            self.bytes_served
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
+        }
+        let messages = self.messages.lock().unwrap();
+        let blob = messages
+            .get(&message_id)
+            .ok_or(TelegramError::MessageNotFound(message_id))?;
+        // Slice [offset, offset+len), clamped at EOF — a read entirely past the
+        // end returns empty, matching Telegram's `upload.GetFile` behaviour.
+        let start = offset as usize;
+        if start >= blob.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len as usize).min(blob.len());
+        let slice = blob[start..end].to_vec();
+        self.bytes_served
+            .fetch_add(slice.len() as u64, Ordering::Relaxed);
+        Ok(slice)
+    }
 
-        if let Some(ref err) = *self.fail_uploads.lock().unwrap() {
-            return Err(TelegramError::Upload(err.clone()));
+    fn raw_download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err(TelegramError::NotConnected);
         }
-        if self.hang_uploads.load(Ordering::Relaxed) {
-            std::future::pending::<()>().await;
+        if let Some(ref err) = *self.fail_downloads.lock().unwrap() {
+            return Err(TelegramError::Download(err.clone()));
         }
-        // Record the wire-visible filename (even on the paths that later fail is
-        // fine — tests assert on successful uploads).
-        self.uploaded_filenames
+        self.read_gate()?;
+        let size = self
+            .part_messages
             .lock()
             .unwrap()
-            .push(filename.to_string());
-        let done = self.upload_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(threshold) = *self.fail_uploads_after.lock().unwrap() {
-            if done >= threshold {
-                return Err(TelegramError::Upload(format!(
-                    "simulated upload failure after {threshold} uploads"
-                )));
-            }
+            .get(&message_id)
+            .map(|parts| parts.iter().map(|p| p.len() as u64).sum::<u64>());
+        if let Some(size) = size {
+            let bytes = self
+                .stored_part_range(
+                    message_id,
+                    size.saturating_sub(u64::from(len)),
+                    u64::from(len),
+                )
+                .unwrap();
+            self.bytes_served
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
         }
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let size = parts
-            .as_ref()
-            .map_or(data.len(), |parts| parts.iter().map(|p| p.len()).sum());
-        self.messages.lock().unwrap().insert(id, data);
-        if let Some(parts) = parts {
-            self.part_messages.lock().unwrap().insert(id, parts);
-        }
-        let (group_id, _, topic_id) = self.channel_ref.lock().unwrap().unwrap_or((
-            MOCK_CHANNEL_ID,
-            MOCK_ACCESS_HASH,
-            MOCK_TOPIC_ID,
-        ));
-        self.documents.lock().unwrap().insert(
-            id,
-            DocumentInfo {
-                message_id: id,
-                filename: filename.to_string(),
-                group_id,
-                topic_id,
-            },
-        );
-        self.topic_messages
-            .lock()
-            .unwrap()
-            .insert(id, (group_id, topic_id));
-
-        {
-            let mut withhold = self.withhold_upload_acks.lock().unwrap();
-            if *withhold > 0 {
-                *withhold -= 1;
-                return Err(TelegramError::Timeout);
-            }
-        }
-        let gate = self.upload_gates.lock().unwrap().remove(filename);
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
-        }
-
-        Ok(UploadResult {
-            message_id: id,
-            size,
-        })
-    }
-}
-
-impl Default for MockTransport {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait::async_trait]
-impl BlockTransport for MockTransport {
-    async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
-        let mut source = crate::transfer::SliceSource::new(data);
-        self.upload_file_source(&mut source, filename, crate::transfer::DEFAULT_PART_TIMEOUT)
-            .await
+        let messages = self.messages.lock().unwrap();
+        let blob = messages
+            .get(&message_id)
+            .ok_or(TelegramError::MessageNotFound(message_id))?;
+        // last min(len, size) bytes — same clamp semantics as the real client
+        let take = (len as usize).min(blob.len());
+        let slice = blob[blob.len() - take..].to_vec();
+        self.bytes_served
+            .fetch_add(slice.len() as u64, Ordering::Relaxed);
+        Ok(slice)
     }
 
-    async fn upload_file_source(
+
+    async fn store_file_source(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),
         filename: &str,
@@ -693,23 +671,7 @@ impl BlockTransport for MockTransport {
         }
     }
 
-    async fn is_premium_user(&self) -> Result<bool> {
-        self.forum_calls
-            .lock()
-            .unwrap()
-            .push(ForumCall::IsPremiumUser);
-        Ok(false)
-    }
-
-    async fn telegram_user_id(&self) -> Result<Option<i64>> {
-        Ok(*self.telegram_user_id.lock().unwrap())
-    }
-
-    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
-        self.store_owned(data.to_vec(), filename).await
-    }
-
-    async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
+    async fn raw_download_block(&self, message_id: i64) -> Result<DownloadResult> {
         if !self.connected.load(Ordering::Relaxed) {
             return Err(TelegramError::NotConnected);
         }
@@ -727,6 +689,180 @@ impl BlockTransport for MockTransport {
         Ok(DownloadResult { data, message_id })
     }
 
+
+    fn stored_part_range(&self, id: i64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        let messages = self.part_messages.lock().unwrap();
+        let parts = messages.get(&id)?;
+        let total = parts.iter().map(|p| p.len() as u64).sum::<u64>();
+        let end = offset.saturating_add(len).min(total);
+        if offset >= end {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity((end - offset) as usize);
+        let mut at = 0;
+        for part in parts {
+            let next = at + part.len() as u64;
+            if next > offset && at < end {
+                out.extend_from_slice(
+                    &part[(offset.saturating_sub(at)) as usize..(end.min(next) - at) as usize],
+                );
+            }
+            at = next;
+            if at >= end {
+                break;
+            }
+        }
+        Some(out)
+    }
+    async fn store_owned(&self, data: Vec<u8>, filename: &str) -> Result<UploadResult> {
+        self.store_payload(data, None, filename).await
+    }
+    async fn store_payload(
+        &self,
+        data: Vec<u8>,
+        parts: Option<ServerParts>,
+        label: &str,
+    ) -> Result<UploadResult> {
+        let wire_name = crate::wire::wire_document_name();
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err(TelegramError::NotConnected);
+        }
+
+        if let Some(ref err) = *self.fail_uploads.lock().unwrap() {
+            return Err(TelegramError::Upload(err.clone()));
+        }
+        if self.hang_uploads.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        // Record the wire-visible filename (even on the paths that later fail is
+        // fine — tests assert on successful uploads).
+        self.uploaded_filenames
+            .lock()
+            .unwrap()
+            .push(wire_name.clone());
+        self.uploaded_labels.lock().unwrap().push(label.to_string());
+        let done = self.upload_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(threshold) = *self.fail_uploads_after.lock().unwrap() {
+            if done >= threshold {
+                return Err(TelegramError::Upload(format!(
+                    "simulated upload failure after {threshold} uploads"
+                )));
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let size = parts
+            .as_ref()
+            .map_or(data.len(), |parts| parts.iter().map(|p| p.len()).sum());
+        self.messages.lock().unwrap().insert(id, data);
+        if let Some(parts) = parts {
+            self.part_messages.lock().unwrap().insert(id, parts);
+        }
+        let (group_id, _, topic_id) = self.channel_ref.lock().unwrap().unwrap_or((
+            MOCK_CHANNEL_ID,
+            MOCK_ACCESS_HASH,
+            MOCK_TOPIC_ID,
+        ));
+        self.documents.lock().unwrap().insert(
+            id,
+            DocumentInfo {
+                message_id: id,
+                filename: wire_name,
+                group_id,
+                topic_id,
+            },
+        );
+        self.topic_messages
+            .lock()
+            .unwrap()
+            .insert(id, (group_id, topic_id));
+
+        {
+            let mut withhold = self.withhold_upload_acks.lock().unwrap();
+            if *withhold > 0 {
+                *withhold -= 1;
+                return Err(TelegramError::Timeout);
+            }
+        }
+        let gate = self.upload_gates.lock().unwrap().remove(label);
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+
+        Ok(UploadResult {
+            message_id: id,
+            size,
+        })
+    }
+}
+
+impl Default for MockTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl BlockTransport for MockTransport {
+    async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+        let mut source = crate::transfer::SliceSource::new(data);
+        self.upload_file_source(&mut source, filename, crate::transfer::DEFAULT_PART_TIMEOUT)
+            .await
+    }
+
+    async fn upload_file_source(
+        &self,
+        source: &mut (dyn crate::transfer::UploadSource + '_),
+        filename: &str,
+        timeout: std::time::Duration,
+    ) -> Result<UploadResult> {
+        let inner_size = source.size() as usize;
+        let mut result = if self.wire.keys().is_none()
+            && self.plaintext_uploads.load(Ordering::Relaxed)
+        {
+            self.store_file_source(source, filename, timeout).await?
+        } else {
+            let mut wire = self.wire.prepare_source(source)?;
+            self.store_file_source(wire.as_mut(), filename, timeout)
+                .await?
+        };
+        result.size = inner_size;
+        Ok(result)
+    }
+
+    async fn is_premium_user(&self) -> Result<bool> {
+        self.forum_calls
+            .lock()
+            .unwrap()
+            .push(ForumCall::IsPremiumUser);
+        Ok(false)
+    }
+
+    async fn telegram_user_id(&self) -> Result<Option<i64>> {
+        Ok(*self.telegram_user_id.lock().unwrap())
+    }
+
+    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+        let wire = self.prepare_wire(data)?;
+        let mut result = self.store_owned(wire.into_owned(), filename).await?;
+        result.size = data.len();
+        Ok(result)
+    }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        self.wire.install(keys)
+    }
+
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        self.wire.keys()
+    }
+
+    async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
+        let mut result = self.raw_download_block(message_id).await?;
+        result.data = self.wire.open_download(message_id, result.data);
+        Ok(result)
+    }
     async fn list_topic_documents(
         &self,
         group_id: i64,
@@ -811,73 +947,17 @@ impl BlockTransport for MockTransport {
     }
 
     async fn download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
-        if !self.connected.load(Ordering::Relaxed) {
-            return Err(TelegramError::NotConnected);
-        }
-        if let Some(ref err) = *self.fail_downloads.lock().unwrap() {
-            return Err(TelegramError::Download(err.clone()));
-        }
-        self.read_gate()?;
-        if let Some(bytes) = self.stored_part_range(message_id, offset, u64::from(len)) {
-            self.bytes_served
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            return Ok(bytes);
-        }
-        let messages = self.messages.lock().unwrap();
-        let blob = messages
-            .get(&message_id)
-            .ok_or(TelegramError::MessageNotFound(message_id))?;
-        // Slice [offset, offset+len), clamped at EOF — a read entirely past the
-        // end returns empty, matching Telegram's `upload.GetFile` behaviour.
-        let start = offset as usize;
-        if start >= blob.len() {
-            return Ok(Vec::new());
-        }
-        let end = start.saturating_add(len as usize).min(blob.len());
-        let slice = blob[start..end].to_vec();
-        self.bytes_served
-            .fetch_add(slice.len() as u64, Ordering::Relaxed);
-        Ok(slice)
+        self.wire
+            .read_range(message_id, offset, len, |offset, len| async move {
+                self.raw_download_range(message_id, offset, len)
+            })
+            .await
     }
 
     async fn download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
-        if !self.connected.load(Ordering::Relaxed) {
-            return Err(TelegramError::NotConnected);
-        }
-        if let Some(ref err) = *self.fail_downloads.lock().unwrap() {
-            return Err(TelegramError::Download(err.clone()));
-        }
-        self.read_gate()?;
-        let size = self
-            .part_messages
-            .lock()
-            .unwrap()
-            .get(&message_id)
-            .map(|parts| parts.iter().map(|p| p.len() as u64).sum::<u64>());
-        if let Some(size) = size {
-            let bytes = self
-                .stored_part_range(
-                    message_id,
-                    size.saturating_sub(u64::from(len)),
-                    u64::from(len),
-                )
-                .unwrap();
-            self.bytes_served
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            return Ok(bytes);
-        }
-        let messages = self.messages.lock().unwrap();
-        let blob = messages
-            .get(&message_id)
-            .ok_or(TelegramError::MessageNotFound(message_id))?;
-        // last min(len, size) bytes — same clamp semantics as the real client
-        let take = (len as usize).min(blob.len());
-        let slice = blob[blob.len() - take..].to_vec();
-        self.bytes_served
-            .fetch_add(slice.len() as u64, Ordering::Relaxed);
-        Ok(slice)
+        self.wire.check_tail_read()?;
+        self.raw_download_tail(message_id, len)
     }
-
     async fn delete_message(&self, message_id: i64) -> Result<()> {
         if !self.connected.load(Ordering::Relaxed) {
             return Err(TelegramError::NotConnected);
@@ -937,8 +1017,9 @@ impl BlockTransport for MockTransport {
             }
         }
 
+        let wire = self.prepare_wire(data)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.messages.lock().unwrap().insert(id, data.to_vec());
+        self.messages.lock().unwrap().insert(id, wire.into_owned());
         {
             let mut withhold = self.withhold_metadata_acks.lock().unwrap();
             if *withhold > 0 {
@@ -958,11 +1039,14 @@ impl BlockTransport for MockTransport {
             return Err(TelegramError::NotConnected);
         }
 
-        let messages = self.messages.lock().unwrap();
-        match messages.get(&message_id) {
-            Some(data) => Ok(data.clone()),
-            None => Err(TelegramError::MessageNotFound(message_id)),
-        }
+        let data = self
+            .messages
+            .lock()
+            .unwrap()
+            .get(&message_id)
+            .cloned()
+            .ok_or(TelegramError::MessageNotFound(message_id))?;
+        Ok(self.wire.open_download(message_id, data))
     }
 
     fn channel_ref(&self) -> Option<(i64, i64, i64)> {

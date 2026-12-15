@@ -34,6 +34,8 @@ pub struct BotApiTransport {
     chat_id: i64,
     /// Forum topic id (`message_thread_id`) this volume's blocks post into.
     topic_id: i64,
+    /// Wire seal keys (see [`crate::wire`]); uploads are sealed once installed.
+    wire: crate::wire::WireState,
 }
 
 impl BotApiTransport {
@@ -64,6 +66,7 @@ impl BotApiTransport {
             api_base: api_base.into(),
             chat_id: to_bot_api_chat_id(group_id),
             topic_id,
+            wire: crate::wire::WireState::default(),
         }
     }
 
@@ -205,8 +208,9 @@ fn to_bot_api_chat_id(group_id: i64) -> i64 {
 
 #[async_trait]
 impl BlockTransport for BotApiTransport {
-    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+    async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
         let size = data.len();
+        let wire = self.wire.prepare_upload(data)?;
         // No Content-Type on the document part, deliberately.
         //
         // The MTProto path (`client.rs`) sends an empty `mime_type` because a
@@ -222,7 +226,8 @@ impl BlockTransport for BotApiTransport {
         // transport can get to the MTProto behaviour: HTTP has no way to send a
         // literally empty Content-Type, so the header is absent rather than
         // constant.
-        let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(filename.to_string());
+        let part = reqwest::multipart::Part::bytes(wire.into_owned())
+            .file_name(crate::wire::wire_document_name());
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat_id.to_string())
             .text("message_thread_id", self.topic_id.to_string())
@@ -326,7 +331,7 @@ impl BlockTransport for BotApiTransport {
 
     async fn sync_metadata(&self, data: &[u8]) -> Result<i64> {
         // Snapshots can ride the bot upload path too.
-        self.upload_block(data, "snapshot.bin")
+        self.upload_block(data, "snapshot")
             .await
             .map(|r| r.message_id)
     }
@@ -342,6 +347,14 @@ impl BlockTransport for BotApiTransport {
         // Bot-API transports carry no MTProto access_hash; the group routing is via
         // chat_id. Report None so callers rely on the MTProto session's channel_ref.
         None
+    }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        self.wire.install(keys)
+    }
+
+    fn wire_keys(&self) -> Option<std::sync::Arc<teagarden_core::wire::WireKeys>> {
+        self.wire.keys()
     }
 }
 

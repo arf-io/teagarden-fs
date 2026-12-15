@@ -1,0 +1,487 @@
+//! Opaque wire seal for every document a volume stores in Telegram.
+//!
+//! A sealed document has no plaintext structure: no magic, no version, no
+//! volume identifier, no JSON and no length field. Every byte is either a keyed
+//! pseudorandom value or ciphertext under a key that only the volume's members
+//! and credential holders can derive.
+//!
+//! ```text
+//! offset  length  field
+//!      0      24  nonce            keyed BLAKE3(volume key, "nonce" || seed)[..24]
+//!     24       8  check            keyed BLAKE3(volume key, "check" || nonce)[..8]
+//!     32      32  password wrap    volume key XOR keyed BLAKE3(password key, "password" || nonce)
+//!     64      32  recovery wrap    volume key XOR keyed BLAKE3(recovery key, "recovery" || nonce)
+//!     96      32  root wrap        volume key XOR keyed BLAKE3(root key, "root" || nonce)
+//!    128       …  body             inner document XOR XChaCha20(stream key, nonce)
+//! ```
+//!
+//! The inner document is one of the existing authenticated formats (TGHD,
+//! TGFV, TGKU); the seal adds confidentiality of the framing and nothing else,
+//! because every inner format already authenticates its own bytes. A wrap whose
+//! key the writer does not have is filled with random bytes, so the layout is
+//! the same for every volume.
+//!
+//! The body keystream is seekable, so a reader can decrypt any byte range of
+//! the inner document from the 24-byte nonce plus that range.
+
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::XChaCha20;
+use rand::RngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::crypto::kdf::derive_root_key;
+use crate::crypto::keys::Argon2Params;
+use crate::error::{CoreError, Result};
+
+/// Bytes the seal adds in front of every inner document.
+pub const SEAL_PREFIX_LEN: usize = 128;
+
+const NONCE_LEN: usize = 24;
+const CHECK_LEN: usize = 8;
+const PASSWORD_WRAP: std::ops::Range<usize> = 32..64;
+const RECOVERY_WRAP: std::ops::Range<usize> = 64..96;
+const ROOT_WRAP: std::ops::Range<usize> = 96..128;
+
+const PASSWORD_SALT_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 password salt";
+const PASSWORD_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 password key";
+const RECOVERY_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 recovery-slot key";
+const ROOT_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 hierarchy-root key";
+const STREAM_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 stream key";
+
+/// Inner formats that must never reach Telegram without a seal.
+const PLAINTEXT_MAGICS: [&[u8; 4]; 3] = [b"TGHD", b"TGFV", b"TGKU"];
+
+/// The keys one installation or credential holder has for a volume's seal.
+///
+/// * `volume` is the random per-volume key. Members hold it; it opens every
+///   sealed document directly and is required to write.
+/// * `password` is Argon2id of the volume password with a salt derived from
+///   the Telegram group and topic. A password holder uses it to unwrap the
+///   volume key.
+/// * `recovery` is derived from a key-protected volume's recovery-slot sentence.
+/// * `root` is derived from the 32-byte hierarchy root that `teagarden key
+///   export` prints as a sentence.
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
+pub struct WireKeys {
+    volume: Option<[u8; 32]>,
+    password: Option<[u8; 32]>,
+    recovery: Option<[u8; 32]>,
+    root: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for WireKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireKeys")
+            .field("volume", &self.volume.is_some())
+            .field("password", &self.password.is_some())
+            .field("recovery", &self.recovery.is_some())
+            .field("root", &self.root.is_some())
+            .finish()
+    }
+}
+
+impl WireKeys {
+    /// A fresh random volume key for a newly sealed volume.
+    pub fn generate_volume_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        key
+    }
+
+    /// Assemble the keys an installation or credential holder has.
+    pub fn new(
+        volume: Option<[u8; 32]>,
+        password: Option<[u8; 32]>,
+        recovery: Option<[u8; 32]>,
+        root: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            volume,
+            password,
+            recovery,
+            root,
+        }
+    }
+
+    /// The per-volume key, if known.
+    pub fn volume_key(&self) -> Option<&[u8; 32]> {
+        self.volume.as_ref()
+    }
+
+    /// The password-derived key, if known.
+    pub fn password_key(&self) -> Option<&[u8; 32]> {
+        self.password.as_ref()
+    }
+
+    /// The recovery-slot-derived key, if known.
+    pub fn recovery_key(&self) -> Option<&[u8; 32]> {
+        self.recovery.as_ref()
+    }
+
+    /// The hierarchy-root-derived key, if known.
+    pub fn root_key(&self) -> Option<&[u8; 32]> {
+        self.root.as_ref()
+    }
+
+    /// Replace the volume key (learned from an opened document or header).
+    pub fn set_volume_key(&mut self, key: [u8; 32]) {
+        self.volume = Some(key);
+    }
+
+    /// Writers need the volume key, the password key and the root key, so that
+    /// every document they publish opens with the password, the exported root
+    /// and (when the volume has one) the recovery slot.
+    pub fn can_seal(&self) -> bool {
+        self.volume.is_some() && self.password.is_some() && self.root.is_some()
+    }
+
+    /// Whether these keys can open anything at all.
+    pub fn can_open(&self) -> bool {
+        self.volume.is_some()
+            || self.password.is_some()
+            || self.recovery.is_some()
+            || self.root.is_some()
+    }
+
+    /// Build a seal prefix whose nonce is derived from `seed`. The same keys
+    /// and seed always give the same prefix, so a retried upload of the same
+    /// inner bytes produces byte-identical parts.
+    pub fn seal_prefix(&self, seed: &[u8]) -> Result<[u8; SEAL_PREFIX_LEN]> {
+        if !self.can_seal() {
+            return Err(CoreError::Encryption(
+                "wire seal needs the volume, password and root keys".into(),
+            ));
+        }
+        let volume = self.volume.as_ref().expect("checked");
+        let mut prefix = [0u8; SEAL_PREFIX_LEN];
+        let nonce = keyed(volume, &[b"nonce".as_slice(), seed]);
+        prefix[..NONCE_LEN].copy_from_slice(&nonce[..NONCE_LEN]);
+        let nonce: [u8; NONCE_LEN] = prefix[..NONCE_LEN].try_into().expect("24 bytes");
+        prefix[NONCE_LEN..NONCE_LEN + CHECK_LEN].copy_from_slice(&check(volume, &nonce));
+        let wraps = [
+            (PASSWORD_WRAP, self.password.as_ref(), b"password".as_slice()),
+            (RECOVERY_WRAP, self.recovery.as_ref(), b"recovery".as_slice()),
+            (ROOT_WRAP, self.root.as_ref(), b"root".as_slice()),
+        ];
+        for (range, key, label) in wraps {
+            match key {
+                Some(key) => {
+                    let pad = keyed(key, &[label, &nonce]);
+                    for (i, byte) in prefix[range].iter_mut().enumerate() {
+                        *byte = volume[i] ^ pad[i];
+                    }
+                }
+                // A missing opener is indistinguishable filler. Derived from
+                // the seed so retries stay byte-identical.
+                None => {
+                    let filler = keyed(volume, &[b"filler".as_slice(), label, &nonce]);
+                    prefix[range].copy_from_slice(&filler);
+                }
+            }
+        }
+        Ok(prefix)
+    }
+
+    /// Return the body stream for `prefix` if any of these keys opens it.
+    /// `None` means the document is not sealed for this volume (for example a
+    /// legacy plaintext object).
+    pub fn open_prefix(&self, prefix: &[u8]) -> Option<WireStream> {
+        if prefix.len() < SEAL_PREFIX_LEN {
+            return None;
+        }
+        let nonce: [u8; NONCE_LEN] = prefix[..NONCE_LEN].try_into().ok()?;
+        let expected = &prefix[NONCE_LEN..NONCE_LEN + CHECK_LEN];
+        if let Some(volume) = self.volume.as_ref() {
+            if ct_eq(&check(volume, &nonce), expected) {
+                return Some(WireStream::new(volume, nonce));
+            }
+        }
+        let openers = [
+            (PASSWORD_WRAP, self.password.as_ref(), b"password".as_slice()),
+            (RECOVERY_WRAP, self.recovery.as_ref(), b"recovery".as_slice()),
+            (ROOT_WRAP, self.root.as_ref(), b"root".as_slice()),
+        ];
+        for (range, key, label) in openers {
+            let Some(key) = key else { continue };
+            let pad = keyed(key, &[label, &nonce]);
+            let mut candidate = [0u8; 32];
+            for (i, byte) in prefix[range].iter().enumerate() {
+                candidate[i] = byte ^ pad[i];
+            }
+            if ct_eq(&check(&candidate, &nonce), expected) {
+                let stream = WireStream::new(&candidate, nonce);
+                candidate.zeroize();
+                return Some(stream);
+            }
+            candidate.zeroize();
+        }
+        None
+    }
+
+    /// Like [`Self::open_prefix`], and also return the volume key that opened
+    /// it, so a credential holder learns the key for later documents.
+    pub fn open_volume_key(&self, prefix: &[u8]) -> Option<[u8; 32]> {
+        self.open_prefix(prefix).map(|stream| stream.volume_key)
+    }
+}
+
+/// Seekable body keystream of one sealed document.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct WireStream {
+    volume_key: [u8; 32],
+    stream_key: [u8; 32],
+    nonce: [u8; NONCE_LEN],
+}
+
+impl std::fmt::Debug for WireStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WireStream")
+    }
+}
+
+impl WireStream {
+    fn new(volume_key: &[u8; 32], nonce: [u8; NONCE_LEN]) -> Self {
+        Self {
+            volume_key: *volume_key,
+            stream_key: blake3::derive_key(STREAM_KEY_CONTEXT, volume_key),
+            nonce,
+        }
+    }
+
+    /// XOR the keystream into `buf`, where `buf[0]` is inner-document byte
+    /// `offset`. Sealing and opening are the same operation.
+    pub fn apply(&self, offset: u64, buf: &mut [u8]) {
+        let mut cipher = XChaCha20::new((&self.stream_key).into(), (&self.nonce).into());
+        cipher.seek(offset);
+        cipher.apply_keystream(buf);
+    }
+}
+
+/// Seal `inner` with a random nonce.
+pub fn seal(keys: &WireKeys, inner: &[u8]) -> Result<Vec<u8>> {
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    seal_with_seed(keys, &seed, inner)
+}
+
+/// Seal `inner` with a nonce derived from `seed`.
+pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8]) -> Result<Vec<u8>> {
+    let prefix = keys.seal_prefix(seed)?;
+    let stream = keys
+        .open_prefix(&prefix)
+        .ok_or_else(|| CoreError::Encryption("wire seal prefix does not open".into()))?;
+    let mut wire = Vec::with_capacity(SEAL_PREFIX_LEN + inner.len());
+    wire.extend_from_slice(&prefix);
+    wire.extend_from_slice(inner);
+    stream.apply(0, &mut wire[SEAL_PREFIX_LEN..]);
+    Ok(wire)
+}
+
+/// Open a complete sealed document. `None` means these keys do not open it.
+pub fn open(keys: &WireKeys, wire: &[u8]) -> Option<Vec<u8>> {
+    let stream = keys.open_prefix(wire)?;
+    let mut inner = wire[SEAL_PREFIX_LEN..].to_vec();
+    stream.apply(0, &mut inner);
+    Some(inner)
+}
+
+/// Fixed Argon2id cost of the password opener. It cannot be stored on the wire
+/// (that would be plaintext), so it is part of the format.
+pub fn password_kdf_params() -> Argon2Params {
+    Argon2Params::default()
+}
+
+/// Derive the password opener from the volume password and the volume's
+/// Telegram location. The location is the salt: it is unique per volume, it is
+/// known to everyone who attaches, and nothing about it has to be written into
+/// the documents.
+pub fn password_key(password: &[u8], group_id: i64, topic_id: i64) -> Result<[u8; 32]> {
+    password_key_with_params(password, group_id, topic_id, &password_kdf_params())
+}
+
+pub(crate) fn password_key_with_params(
+    password: &[u8],
+    group_id: i64,
+    topic_id: i64,
+    params: &Argon2Params,
+) -> Result<[u8; 32]> {
+    let mut location = [0u8; 16];
+    location[..8].copy_from_slice(&group_id.to_le_bytes());
+    location[8..].copy_from_slice(&topic_id.to_le_bytes());
+    let salt = blake3::derive_key(PASSWORD_SALT_CONTEXT, &location);
+    let stretched = derive_root_key(password, &salt, params)?;
+    Ok(blake3::derive_key(PASSWORD_KEY_CONTEXT, stretched.as_bytes()))
+}
+
+/// Derive the recovery-slot opener from the 32 bytes a recovery-slot sentence
+/// decodes to.
+pub fn recovery_key(recovery_secret: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key(RECOVERY_KEY_CONTEXT, recovery_secret)
+}
+
+/// Derive the root opener from the 32-byte hierarchy root.
+pub fn root_key(root: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key(ROOT_KEY_CONTEXT, root)
+}
+
+/// Whether `prefix` starts with an inner format that must never be uploaded
+/// unsealed. Transports refuse such uploads when no seal is installed.
+pub fn is_plaintext_object(prefix: &[u8]) -> bool {
+    PLAINTEXT_MAGICS
+        .iter()
+        .any(|magic| prefix.get(..4) == Some(magic.as_slice()))
+}
+
+fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    for part in parts {
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn check(volume: &[u8; 32], nonce: &[u8; NONCE_LEN]) -> [u8; CHECK_LEN] {
+    let full = keyed(volume, &[b"check".as_slice(), nonce]);
+    full[..CHECK_LEN].try_into().expect("8 bytes")
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cheap() -> Argon2Params {
+        Argon2Params {
+            memory_kib: 1024,
+            iterations: 1,
+            parallelism: 1,
+            output_len: 32,
+        }
+    }
+
+    fn member(recovery: bool) -> WireKeys {
+        WireKeys::new(
+            Some([1; 32]),
+            Some([2; 32]),
+            recovery.then_some([3; 32]),
+            Some([4; 32]),
+        )
+    }
+
+    const INNER: &[u8] = b"TGFV\x03\x00 some inner document bytes that are long enough to matter";
+
+    #[test]
+    fn every_opener_recovers_the_exact_inner_bytes() {
+        let wire = seal(&member(true), INNER).unwrap();
+        assert_eq!(wire.len(), SEAL_PREFIX_LEN + INNER.len());
+        for opener in [
+            WireKeys::new(Some([1; 32]), None, None, None),
+            WireKeys::new(None, Some([2; 32]), None, None),
+            WireKeys::new(None, None, Some([3; 32]), None),
+            WireKeys::new(None, None, None, Some([4; 32])),
+        ] {
+            assert_eq!(open(&opener, &wire).as_deref(), Some(INNER), "{opener:?}");
+            assert_eq!(opener.open_volume_key(&wire), Some([1; 32]));
+        }
+    }
+
+    #[test]
+    fn wrong_keys_and_plaintext_do_not_open() {
+        let wire = seal(&member(true), INNER).unwrap();
+        let stranger = WireKeys::new(Some([9; 32]), Some([9; 32]), Some([9; 32]), Some([9; 32]));
+        assert!(open(&stranger, &wire).is_none());
+        let mut legacy = INNER.to_vec();
+        legacy.resize(SEAL_PREFIX_LEN + 10, 0);
+        assert!(open(&member(true), &legacy).is_none());
+        assert!(open(&member(true), &wire[..SEAL_PREFIX_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn a_volume_without_a_recovery_slot_fills_that_wrap() {
+        let wire = seal(&member(false), INNER).unwrap();
+        assert!(open(&WireKeys::new(None, None, Some([3; 32]), None), &wire).is_none());
+        assert_eq!(
+            open(&WireKeys::new(None, Some([2; 32]), None, None), &wire).as_deref(),
+            Some(INNER)
+        );
+    }
+
+    #[test]
+    fn writers_need_volume_password_and_root_keys() {
+        for keys in [
+            WireKeys::new(None, Some([2; 32]), None, Some([4; 32])),
+            WireKeys::new(Some([1; 32]), None, None, Some([4; 32])),
+            WireKeys::new(Some([1; 32]), Some([2; 32]), None, None),
+        ] {
+            assert!(seal(&keys, INNER).is_err(), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn same_seed_is_byte_identical_and_fresh_seeds_share_no_prefix() {
+        let keys = member(true);
+        assert_eq!(
+            seal_with_seed(&keys, b"upload 7", INNER).unwrap(),
+            seal_with_seed(&keys, b"upload 7", INNER).unwrap()
+        );
+        let a = seal(&keys, INNER).unwrap();
+        let b = seal(&keys, INNER).unwrap();
+        // Two seals of the same document under the same volume key share no
+        // byte position by construction beyond chance.
+        let equal = a.iter().zip(&b).filter(|(x, y)| x == y).count();
+        assert!(equal < a.len() / 16, "{equal} equal bytes of {}", a.len());
+        assert_ne!(a[..4], b[..4]);
+    }
+
+    #[test]
+    fn range_decryption_matches_whole_decryption() {
+        let inner: Vec<u8> = (0..10_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let keys = member(true);
+        let wire = seal(&keys, &inner).unwrap();
+        let stream = keys.open_prefix(&wire).unwrap();
+        for (offset, len) in [(0usize, 4usize), (1, 63), (64, 1), (4095, 2), (9_000, 1_000)] {
+            let mut part = wire[SEAL_PREFIX_LEN + offset..SEAL_PREFIX_LEN + offset + len].to_vec();
+            stream.apply(offset as u64, &mut part);
+            assert_eq!(part, inner[offset..offset + len]);
+        }
+    }
+
+    #[test]
+    fn sealed_bytes_carry_no_plaintext_structure() {
+        let inner = br#"TGHD{"format":2,"volume_id":"fc42d25a-2e91-41c8-ad92-28d2eacc0565"}"#;
+        let wire = seal(&member(true), inner).unwrap();
+        assert!(!is_plaintext_object(&wire));
+        for needle in [&b"TGHD"[..], b"format", b"volume_id", b"fc42d25a", b"{\""] {
+            assert!(
+                !wire.windows(needle.len()).any(|w| w == needle),
+                "{:?} visible",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    #[test]
+    fn password_key_depends_on_password_and_location() {
+        let p = |pw: &[u8], g, t| password_key_with_params(pw, g, t, &cheap()).unwrap();
+        let base = p(b"pw", 5676181807, 4);
+        assert_eq!(base, p(b"pw", 5676181807, 4));
+        assert_ne!(base, p(b"pw2", 5676181807, 4));
+        assert_ne!(base, p(b"pw", 5676181808, 4));
+        assert_ne!(base, p(b"pw", 5676181807, 5));
+        assert_ne!(recovery_key(&[7; 32]), root_key(&[7; 32]));
+    }
+
+    #[test]
+    fn plaintext_guard_names_every_inner_format() {
+        for magic in [&b"TGHD"[..], b"TGFV", b"TGKU"] {
+            let mut doc = magic.to_vec();
+            doc.extend_from_slice(b"rest");
+            assert!(is_plaintext_object(&doc));
+        }
+        assert!(!is_plaintext_object(b"TGF"));
+        assert!(!is_plaintext_object(&[0x1c, 0x08, 0x83, 0x43]));
+    }
+}

@@ -78,6 +78,17 @@ impl<'a> SliceSource<'a> {
             acked: BTreeSet::new(),
         }
     }
+
+    /// Borrow bytes under fixed durable ids, as a resumed upload does.
+    pub fn with_ids(bytes: &'a [u8], upload_id: i64, publication_id: i64) -> Self {
+        Self {
+            bytes,
+            position: 0,
+            id: upload_id,
+            publication: publication_id,
+            acked: BTreeSet::new(),
+        }
+    }
 }
 impl Read for SliceSource<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {

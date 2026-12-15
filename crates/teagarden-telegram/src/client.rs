@@ -190,6 +190,21 @@ pub trait BlockTransport: Send + Sync {
 
     /// Return (group_id, group_access_hash, topic_id) if forum storage is configured.
     fn channel_ref(&self) -> Option<(i64, i64, i64)>;
+
+    /// Install a volume's wire-seal keys. From then on every upload is sealed
+    /// and every download is opened transparently (see [`crate::wire`]).
+    /// Without keys a transport refuses plaintext-framed uploads.
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        let _ = keys;
+        Err(TelegramError::Upload(
+            "this transport cannot carry sealed documents".into(),
+        ))
+    }
+
+    /// The wire-seal keys installed on this transport, if any.
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        None
+    }
 }
 
 /// Forum administration on the user's own session: the shared storage group and
@@ -322,6 +337,8 @@ pub struct TelegramClient {
     channel_cache: Mutex<Option<(i64, i64, i64)>>,
     /// Unix timestamp (seconds) of the last successful block upload.  Zero means never.
     last_upload_ok: AtomicU64,
+    /// Wire seal keys and the per-message seal cache (see [`crate::wire`]).
+    wire: crate::wire::WireState,
     /// Rolling window of recent upload timestamps (Unix seconds) for per-session rate tracking.
     upload_timestamps: Mutex<VecDeque<u64>>,
 }
@@ -461,6 +478,7 @@ impl TelegramClient {
             me_cache: Mutex::new(None),
             channel_cache: Mutex::new(initial_channel),
             last_upload_ok: AtomicU64::new(0),
+            wire: crate::wire::WireState::default(),
             upload_timestamps: Mutex::new(VecDeque::new()),
         }
     }
@@ -1251,25 +1269,58 @@ impl BlockTransport for TelegramClient {
         }
     }
 
-    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
-        self.upload_document_limited(data, filename, self.config.max_upload_size)
-            .await
+    // The caller's `_label` names the upload for logs and tests only; Telegram
+    // always receives a fresh random UUID (see `crate::wire`).
+    async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        let wire = self.wire.prepare_upload(data)?;
+        let mut result = self
+            .upload_document_limited(
+                &wire,
+                &crate::wire::wire_document_name(),
+                self.config.max_upload_size,
+            )
+            .await?;
+        result.size = data.len();
+        Ok(result)
     }
 
-    async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+    async fn upload_file_object(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        let wire = self.wire.prepare_upload(data)?;
         let premium = self.premium_cache.load(Ordering::Relaxed);
-        check_file_object_size(data.len(), premium)?;
+        check_file_object_size(wire.len(), premium)?;
         let max_size = file_object_upload_limit(premium);
-        self.upload_document_limited(data, filename, max_size).await
+        let mut result = self
+            .upload_document_limited(&wire, &crate::wire::wire_document_name(), max_size)
+            .await?;
+        result.size = data.len();
+        Ok(result)
     }
 
     async fn upload_file_source(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),
-        filename: &str,
+        _label: &str,
         part_timeout: Duration,
     ) -> Result<UploadResult> {
-        self.upload_stream(source, filename, part_timeout).await
+        let inner_size = usize::try_from(source.size()).unwrap_or(usize::MAX);
+        let mut wire = self.wire.prepare_source(source)?;
+        let mut result = self
+            .upload_stream(
+                wire.as_mut(),
+                &crate::wire::wire_document_name(),
+                part_timeout,
+            )
+            .await?;
+        result.size = inner_size;
+        Ok(result)
+    }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        self.wire.install(keys)
+    }
+
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        self.wire.keys()
     }
 
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
@@ -1284,11 +1335,12 @@ impl BlockTransport for TelegramClient {
         let mut last_err = None;
         for attempt in 0..self.config.max_retries {
             match self.do_download(message_id).await {
-                Ok(result) => {
+                Ok(mut result) => {
                     self.stats.blocks_downloaded.fetch_add(1, Ordering::Relaxed);
                     self.stats
                         .bytes_downloaded
                         .fetch_add(result.data.len() as u64, Ordering::Relaxed);
+                    result.data = self.wire.open_download(message_id, result.data);
                     return Ok(result);
                 }
                 Err(e) => {
@@ -1494,41 +1546,16 @@ impl BlockTransport for TelegramClient {
     }
 
     async fn download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
-        self.ensure_connected()?;
-        let _permit = self
-            .download_semaphore
-            .acquire()
+        self.wire
+            .read_range(message_id, offset, len, |offset, len| {
+                self.raw_download_range(message_id, offset, len)
+            })
             .await
-            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
-        // Resolve + fetch inside the retry loop: a retry after
-        // FILE_REFERENCE_EXPIRED naturally re-resolves and gets a fresh
-        // file_reference (the P3.1 refresh-retry contract; the location CACHE
-        // with single-flight refresh is P3.1a). Hot paths in the block-device cache
-        // the parsed index, not the location.
-        self.retry_ranged("download_range", || async {
-            let (loc, _dc, _size) = self.resolve_document(message_id).await?;
-            self.get_file_range(&loc, offset, len).await
-        })
-        .await
     }
 
     async fn download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
-        self.ensure_connected()?;
-        let _permit = self
-            .download_semaphore
-            .acquire()
-            .await
-            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
-        // resolve_document already returns the document size, so the tail costs
-        // the same 2 RTTs as any ranged read (location cache = P3.1a).
-        self.retry_ranged("download_tail", || async {
-            let (loc, _dc, size) = self.resolve_document(message_id).await?;
-            let take = u64::from(len).min(size);
-            let offset = size - take; // take ≤ size, no underflow
-            let take = u32::try_from(take).unwrap_or(len);
-            self.get_file_range(&loc, offset, take).await
-        })
-        .await
+        self.wire.check_tail_read()?;
+        self.raw_download_tail(message_id, len).await
     }
 
     async fn delete_message(&self, message_id: i64) -> Result<()> {
@@ -1553,6 +1580,8 @@ impl BlockTransport for TelegramClient {
 
     async fn sync_metadata(&self, data: &[u8]) -> Result<i64> {
         self.ensure_connected()?;
+        let sealed = self.wire.prepare_upload(data)?;
+        let data: &[u8] = &sealed;
         // NOT `max_upload_size` (the ~50 MB block ceiling, which exists for the
         // Bot API sessions blocks may go through): a snapshot always goes over
         // this, the user's MTProto session, whose limit is far larger.
@@ -1571,7 +1600,7 @@ impl BlockTransport for TelegramClient {
     async fn fetch_metadata(&self, message_id: i64) -> Result<Vec<u8>> {
         self.ensure_connected()?;
         let result = self.do_download(message_id).await?;
-        Ok(result.data)
+        Ok(self.wire.open_download(message_id, result.data))
     }
 
     fn channel_ref(&self) -> Option<(i64, i64, i64)> {
@@ -1759,6 +1788,47 @@ impl TelegramClient {
 }
 
 impl TelegramClient {
+    /// Stored bytes `[offset, offset + len)` of a document, before the seal is opened.
+    async fn raw_download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
+        self.ensure_connected()?;
+        let _permit = self
+            .download_semaphore
+            .acquire()
+            .await
+            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
+        // Resolve + fetch inside the retry loop: a retry after
+        // FILE_REFERENCE_EXPIRED naturally re-resolves and gets a fresh
+        // file_reference (the P3.1 refresh-retry contract; the location CACHE
+        // with single-flight refresh is P3.1a). Hot paths in the block-device cache
+        // the parsed index, not the location.
+        self.retry_ranged("download_range", || async {
+            let (loc, _dc, _size) = self.resolve_document(message_id).await?;
+            self.get_file_range(&loc, offset, len).await
+        })
+        .await
+    }
+
+    /// The last stored bytes of a document, before the seal is opened.
+    async fn raw_download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
+        self.ensure_connected()?;
+        let _permit = self
+            .download_semaphore
+            .acquire()
+            .await
+            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
+        // resolve_document already returns the document size, so the tail costs
+        // the same 2 RTTs as any ranged read (location cache = P3.1a).
+        self.retry_ranged("download_tail", || async {
+            let (loc, _dc, size) = self.resolve_document(message_id).await?;
+            let take = u64::from(len).min(size);
+            let offset = size - take; // take ≤ size, no underflow
+            let take = u32::try_from(take).unwrap_or(len);
+            self.get_file_range(&loc, offset, take).await
+        })
+        .await
+    }
+
+
     async fn upload_stream(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),

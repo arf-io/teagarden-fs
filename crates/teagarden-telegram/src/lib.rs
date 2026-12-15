@@ -34,3 +34,5 @@ pub use multi::MultiTransport;
 
 /// Single-connection streaming part pipelines and durable source contract.
 pub mod transfer;
+/// Random document names and the transparent wire seal every transport applies.
+pub mod wire;

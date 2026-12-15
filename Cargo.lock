@@ -4124,6 +4124,7 @@ version = "1.0.0"
 dependencies = [
  "argon2",
  "blake3",
+ "chacha20 0.9.1",
  "chacha20poly1305",
  "dirs",
  "ed25519-dalek",
@@ -4292,6 +4293,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "teagarden-core",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
