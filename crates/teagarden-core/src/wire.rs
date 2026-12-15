@@ -98,6 +98,8 @@ const PASSWORD_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 password k
 const RECOVERY_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 recovery-slot key";
 const ROOT_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 hierarchy-root key";
 const STREAM_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 stream key";
+const DEVICE_VOLUME_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 device volume key";
+const DEVICE_PASSWORD_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 device password key";
 const PAD_LABEL: &[u8] = b"pad";
 
 /// Inner formats that must never reach Telegram without a seal.
@@ -519,6 +521,20 @@ pub fn root_key(root: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key(ROOT_KEY_CONTEXT, root)
 }
 
+/// Seal keys for a block device, all derived from its hierarchy root. A device
+/// has no password or recovery slot of its own (its credential is its root),
+/// and every computer that opens it derives the same keys, so nothing has to
+/// be stored or carried in a header. The volume key is derived rather than
+/// random: its secrecy is the root's.
+pub fn device_keys(root: &[u8; 32]) -> WireKeys {
+    WireKeys::new(
+        Some(blake3::derive_key(DEVICE_VOLUME_KEY_CONTEXT, root)),
+        Some(blake3::derive_key(DEVICE_PASSWORD_KEY_CONTEXT, root)),
+        None,
+        Some(root_key(root)),
+    )
+}
+
 /// Whether `prefix` starts with an inner format that must never be uploaded
 /// unsealed. Transports refuse such uploads when no seal is installed.
 pub fn is_plaintext_object(prefix: &[u8]) -> bool {
@@ -788,5 +804,17 @@ mod tests {
         }
         assert!(!is_plaintext_object(b"TGF"));
         assert!(!is_plaintext_object(&[0x1c, 0x08, 0x83, 0x43]));
+    }
+    #[test]
+    fn device_keys_seal_open_and_differ_per_root() {
+        let keys = device_keys(&[7; 32]);
+        assert!(keys.can_seal());
+        let inner = vec![0x42u8; 9000];
+        let sealed = seal(&keys, &inner, CAP).unwrap();
+        assert_eq!(open(&device_keys(&[7; 32]), &sealed).unwrap(), inner);
+        assert!(open(&device_keys(&[8; 32]), &sealed).is_none());
+        // The root slot alone opens it, as for a volume.
+        let root_only = WireKeys::new(None, None, None, Some(root_key(&[7; 32])));
+        assert_eq!(open(&root_only, &sealed).unwrap(), inner);
     }
 }

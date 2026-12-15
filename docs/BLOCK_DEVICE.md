@@ -273,7 +273,12 @@ is not a backup.
   Linux. Serving from macOS is untested for 1.0.0.
 - **Traffic shape is visible.** Telegram sees when and how much you write. Every
   segment is padded to the full segment size, and checkpoints are padded to a
-  multiple of 4 KiB, so individual write sizes are not visible.
+  multiple of 4 KiB, so individual write sizes are not visible. Every segment,
+  head and checkpoint is then sealed and randomly padded at both ends (by at
+  least 16 KiB and at most 16 KiB plus the larger of 64 KiB and an eighth of
+  its size), with keys derived from the device credential, so documents do not
+  share one size. Devices written
+  before sealing read their old segments as they are.
 - **Upload names.** Segments and checkpoints are uploaded under a random UUID
   with no extension, like every other TeaGarden document. The name carries no
   segment id or role and is never read back (documents are fetched by message

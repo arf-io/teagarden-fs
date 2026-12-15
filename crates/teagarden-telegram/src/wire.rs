@@ -249,14 +249,52 @@ impl WireState {
         }
     }
 
-    /// Tail reads serve the block device, whose segments are never sealed.
-    pub fn check_tail_read(&self) -> Result<()> {
-        if self.keys().is_some() {
+    /// Read the last `len` inner bytes of a document (fewer if it is
+    /// shorter), through `range`, a reader of stored bytes, or `tail`, a reader
+    /// of the stored document's last bytes. A sealed document's tail is its
+    /// inner end, found through the stored inner length, not its padding.
+    /// Documents these keys do not open are read with `tail` unchanged.
+    pub async fn read_tail<R, RFut, T, TFut>(
+        &self,
+        message_id: i64,
+        len: u32,
+        range: R,
+        tail: T,
+    ) -> Result<Vec<u8>>
+    where
+        R: Fn(u64, u32) -> RFut,
+        RFut: std::future::Future<Output = Result<Vec<u8>>>,
+        T: FnOnce(u32) -> TFut,
+        TFut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        let Some(keys) = self.keys() else {
+            return tail(len).await;
+        };
+        let opened = match self.cached(message_id) {
+            Some(known) => known,
+            None => {
+                let head = range(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
+                let opened = open_head(&keys, &head);
+                self.remember(message_id, opened.clone());
+                opened
+            }
+        };
+        let Some(opened) = opened else {
+            return tail(len).await;
+        };
+        let take = u64::from(len).min(opened.inner_len);
+        let offset = opened.inner_len - take;
+        let mut bytes = range(opened.stream.inner_start() + offset, take as u32).await?;
+        if bytes.len() as u64 != take {
             return Err(TelegramError::Download(
-                "tail reads are not available on a transport carrying sealed documents".into(),
+                "sealed document is shorter than its inner length".into(),
             ));
         }
-        Ok(())
+        opened
+            .stream
+            .apply(offset, &mut bytes)
+            .map_err(|e| TelegramError::Download(e.to_string()))?;
+        Ok(bytes)
     }
 
     fn cached(&self, message_id: i64) -> Option<Option<Opened>> {
@@ -625,5 +663,54 @@ mod tests {
         }
         let over = vec![7u8; cap as usize];
         assert!(state.prepare_upload(&over).is_err());
+    }
+    #[tokio::test]
+    async fn tail_reads_return_the_inner_end_of_sealed_documents() {
+        let inner: Vec<u8> = (0..30_000u32).map(|i| (i * 7) as u8).collect();
+        let sealed = wire::seal(&keys(), &inner, wire::MAX_DOCUMENT_LEN).unwrap();
+        let legacy: Vec<u8> = (0..5_000u32).map(|i| (i * 3) as u8).collect();
+        let state = WireState::default();
+        state.install(keys()).unwrap();
+        let range = |doc: Vec<u8>| {
+            move |offset: u64, len: u32| {
+                let doc = doc.clone();
+                async move {
+                    let start = (offset as usize).min(doc.len());
+                    let end = (start + len as usize).min(doc.len());
+                    Ok(doc[start..end].to_vec())
+                }
+            }
+        };
+        let tail = |doc: Vec<u8>| {
+            move |len: u32| async move { Ok(doc[doc.len().saturating_sub(len as usize)..].to_vec()) }
+        };
+        for (id, len) in [(1i64, 100u32), (1, 4096), (2, 30_000), (3, 1_000_000)] {
+            let got = state
+                .read_tail(id, len, range(sealed.clone()), tail(sealed.clone()))
+                .await
+                .unwrap();
+            let take = (len as usize).min(inner.len());
+            assert_eq!(got, inner[inner.len() - take..], "id {id} len {len}");
+        }
+        // A document the keys do not open is read as stored.
+        let got = state
+            .read_tail(9, 64, range(legacy.clone()), tail(legacy.clone()))
+            .await
+            .unwrap();
+        assert_eq!(got, legacy[legacy.len() - 64..]);
+        // A sealed document cut short is an error, not padding or a short read.
+        let inner_end = keys().open_prefix(&sealed).unwrap().inner_start() as usize + inner.len();
+        let cut = sealed[..inner_end - 1].to_vec();
+        assert!(state
+            .read_tail(10, 64, range(cut.clone()), tail(cut))
+            .await
+            .is_err());
+        // Without keys, tails pass through.
+        let plain = WireState::default();
+        let got = plain
+            .read_tail(1, 8, range(sealed.clone()), tail(sealed.clone()))
+            .await
+            .unwrap();
+        assert_eq!(got, sealed[sealed.len() - 8..]);
     }
 }

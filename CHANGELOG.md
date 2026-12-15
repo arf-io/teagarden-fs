@@ -7,6 +7,9 @@
   idle. Without a push it re-reads the topic after a random 3 to 9 minutes.
   Every logged-in session now reads its update stream, which was opened and
   never read, so its queue no longer grows while a mount runs.
+- Block devices seal and pad every segment, head and checkpoint, with keys
+  derived from the device credential, so their documents no longer share the
+  segment size. Segments written before this still read.
 - Every document a volume sends to Telegram is sealed and named with a random
   UUID. Telegram no longer sees `teagarden-*.tgh`/`.tgf`/`.tgk` names, format
   magics, the volume UUID, group and topic ids, salt, KDF cost, slot labels,
