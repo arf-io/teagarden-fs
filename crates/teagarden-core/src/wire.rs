@@ -6,14 +6,23 @@
 //! and credential holders can derive.
 //!
 //! ```text
-//! offset  length  field
-//!      0      24  nonce            keyed BLAKE3(volume key, "nonce" || seed)[..24]
-//!     24       8  check            keyed BLAKE3(volume key, "check" || nonce)[..8]
-//!     32      32  password wrap    volume key XOR keyed BLAKE3(password key, "password" || nonce)
-//!     64      32  recovery wrap    volume key XOR keyed BLAKE3(recovery key, "recovery" || nonce)
-//!     96      32  root wrap        volume key XOR keyed BLAKE3(root key, "root" || nonce)
-//!    128       …  body             inner document XOR XChaCha20(stream key, nonce)
+//! offset       length  field
+//!      0           24  nonce            keyed BLAKE3(volume key, "nonce" || seed)[..24]
+//!     24            8  check            keyed BLAKE3(volume key, "check" || nonce)[..8]
+//!     32           32  password wrap    volume key XOR keyed BLAKE3(password key, "password" || nonce)
+//!     64           32  recovery wrap    volume key XOR keyed BLAKE3(recovery key, "recovery" || nonce)
+//!     96           32  root wrap        volume key XOR keyed BLAKE3(root key, "root" || nonce)
+//!    128            8  inner length N   ┐
+//!    136            F  front padding    │ (length ‖ zeros ‖ inner ‖ zeros)
+//!  136+F            N  inner document   │ XOR XChaCha20(stream key, nonce)
+//! 136+F+N           B  back padding     ┘
 //! ```
+//!
+//! `F` and `B` come from keyed BLAKE3(volume key, "pad" || nonce): `F` is
+//! uniform in [0, 16 KiB) and depends on nothing else, so a reader that has
+//! opened the prefix can seek to any inner offset; the total padding `F + B`
+//! is uniform in [16 KiB, 16 KiB + max(64 KiB, N / 8)], cut short only where
+//! the document would exceed the transport's size limit.
 //!
 //! The inner document is one of the existing authenticated formats (TGHD,
 //! TGFV, TGKU); the seal adds confidentiality of the framing and nothing else,
@@ -36,6 +45,48 @@ use crate::error::{CoreError, Result};
 /// Bytes the seal adds in front of every inner document.
 pub const SEAL_PREFIX_LEN: usize = 128;
 
+/// The encrypted inner-length field after the prefix.
+pub const LENGTH_FIELD_LEN: u64 = 8;
+
+/// Front padding is uniform in `[0, MAX_FRONT_PAD)`.
+pub const MAX_FRONT_PAD: u64 = 16 * 1024;
+
+/// Least total padding (front plus back) on any document.
+pub const MIN_TOTAL_PAD: u64 = 16 * 1024;
+
+/// Least spread of the random part of the total padding.
+pub const MIN_PAD_SPAN: u64 = 64 * 1024;
+
+/// Bytes the plaintext maxima reserve for the seal: the prefix, the length
+/// field and the largest front padding. The back padding is cut to fit.
+pub const SEAL_RESERVED_LEN: u64 = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + MAX_FRONT_PAD;
+
+/// Largest document an ordinary account can upload (4000 parts of 512 KiB).
+pub const MAX_DOCUMENT_LEN: u64 = 2_097_152_000;
+
+/// Largest document a Premium account can upload (8000 parts of 512 KiB).
+pub const MAX_PREMIUM_DOCUMENT_LEN: u64 = 4_194_304_000;
+
+/// The document limit for an inner document of `inner_len` bytes on a user
+/// session: the ordinary limit when the unpadded document fits under it,
+/// otherwise the Premium limit (only Premium accounts send such documents).
+pub fn default_document_cap(inner_len: u64) -> u64 {
+    if inner_len.saturating_add(SEAL_RESERVED_LEN) <= MAX_DOCUMENT_LEN {
+        MAX_DOCUMENT_LEN
+    } else {
+        MAX_PREMIUM_DOCUMENT_LEN
+    }
+}
+
+/// The largest sealed size an inner document of `inner_len` bytes can have.
+pub fn max_sealed_len(inner_len: u64) -> u64 {
+    SEAL_PREFIX_LEN as u64
+        + LENGTH_FIELD_LEN
+        + inner_len
+        + MIN_TOTAL_PAD
+        + MIN_PAD_SPAN.max(inner_len / 8)
+}
+
 const NONCE_LEN: usize = 24;
 const CHECK_LEN: usize = 8;
 const PASSWORD_WRAP: std::ops::Range<usize> = 32..64;
@@ -47,6 +98,7 @@ const PASSWORD_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 password k
 const RECOVERY_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 recovery-slot key";
 const ROOT_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 hierarchy-root key";
 const STREAM_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 stream key";
+const PAD_LABEL: &[u8] = b"pad";
 
 /// Inner formats that must never reach Telegram without a seal.
 const PLAINTEXT_MAGICS: [&[u8; 4]; 3] = [b"TGHD", b"TGFV", b"TGKU"];
@@ -241,12 +293,36 @@ impl WireKeys {
     }
 }
 
-/// Seekable body keystream of one sealed document.
+/// Seekable body keystream and padding layout of one sealed document.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct WireStream {
     volume_key: [u8; 32],
     stream_key: [u8; 32],
     nonce: [u8; NONCE_LEN],
+    pad: [u8; 32],
+}
+
+/// Where the parts of one sealed document lie, as wire offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireLayout {
+    /// Front padding length.
+    pub front: u64,
+    /// Inner document length.
+    pub inner: u64,
+    /// Back padding length.
+    pub back: u64,
+}
+
+impl WireLayout {
+    /// Wire offset of the first inner byte.
+    pub fn inner_start(&self) -> u64 {
+        SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + self.front
+    }
+
+    /// Total sealed document length.
+    pub fn total_len(&self) -> u64 {
+        self.inner_start() + self.inner + self.back
+    }
 }
 
 impl std::fmt::Debug for WireStream {
@@ -261,53 +337,133 @@ impl WireStream {
             volume_key: *volume_key,
             stream_key: blake3::derive_key(STREAM_KEY_CONTEXT, volume_key),
             nonce,
+            pad: *keyed(volume_key, &[PAD_LABEL, &nonce]),
         }
     }
 
-    /// Whether inner bytes `[offset, offset + len)` lie within the keystream.
-    /// No document comes near the limit; a larger range is corrupt or hostile.
+    /// Whether inner bytes `[offset, offset + len)` lie within the keystream
+    /// whatever the front padding. No document comes near the limit; a larger
+    /// range is corrupt or hostile.
     pub fn range_fits(offset: u64, len: u64) -> bool {
         offset
             .checked_add(len)
-            .is_some_and(|end| end <= MAX_KEYSTREAM_BYTES)
+            .is_some_and(|end| end <= MAX_KEYSTREAM_BYTES - LENGTH_FIELD_LEN - MAX_FRONT_PAD)
     }
 
-    /// XOR the keystream into `buf`, where `buf[0]` is inner-document byte
-    /// `offset`. Sealing and opening are the same operation. Fails for ranges
-    /// beyond the keystream (256 GiB), far above any document.
-    pub fn apply(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+    fn pad_word(&self, index: usize) -> u64 {
+        u64::from_le_bytes(
+            self.pad[index * 8..index * 8 + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    }
+
+    /// Front padding length: known as soon as the prefix opens.
+    pub fn front_pad(&self) -> u64 {
+        self.pad_word(0) % MAX_FRONT_PAD
+    }
+
+    /// Wire offset of the first inner byte.
+    pub fn inner_start(&self) -> u64 {
+        SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + self.front_pad()
+    }
+
+    /// Layout of a document carrying `inner_len` bytes, never longer than
+    /// `cap`. Fails when even the unpadded document exceeds `cap`.
+    pub fn layout(&self, inner_len: u64, cap: u64) -> Result<WireLayout> {
+        let front = self.front_pad();
+        let base = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + front;
+        let unpadded = base
+            .checked_add(inner_len)
+            .filter(|&n| n <= cap)
+            .ok_or_else(|| {
+                CoreError::Encryption(format!(
+                    "a sealed document of {inner_len} bytes would exceed the {cap}-byte limit"
+                ))
+            })?;
+        let span = MIN_PAD_SPAN.max(inner_len / 8);
+        let total_pad = MIN_TOTAL_PAD + self.pad_word(1) % (span + 1);
+        let back = (total_pad - front).min(cap - unpadded);
+        Ok(WireLayout {
+            front,
+            inner: inner_len,
+            back,
+        })
+    }
+
+    /// XOR the keystream into `buf`, where `buf[0]` is body byte `offset`
+    /// (wire offset `128 + offset`). Fails beyond the keystream (256 GiB).
+    pub fn apply_body(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let out_of_range =
             || CoreError::Encryption("wire seal range is beyond the keystream".into());
         let mut cipher = XChaCha20::new((&self.stream_key).into(), (&self.nonce).into());
         cipher.try_seek(offset).map_err(|_| out_of_range())?;
         cipher.try_apply_keystream(buf).map_err(|_| out_of_range())
     }
+
+    /// XOR the keystream into `buf`, where `buf[0]` is inner-document byte
+    /// `offset`. Sealing and opening are the same operation.
+    pub fn apply(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let body = offset
+            .checked_add(LENGTH_FIELD_LEN + self.front_pad())
+            .ok_or_else(|| CoreError::Encryption("wire seal offset overflows".into()))?;
+        self.apply_body(body, buf)
+    }
+
+    /// The encrypted inner-length field for `inner_len`.
+    pub fn length_field(&self, inner_len: u64) -> Result<[u8; LENGTH_FIELD_LEN as usize]> {
+        let mut field = inner_len.to_le_bytes();
+        self.apply_body(0, &mut field)?;
+        Ok(field)
+    }
+
+    /// Decrypt the inner-length field (the 8 body bytes after the prefix).
+    pub fn inner_len(&self, field: &[u8]) -> Result<u64> {
+        let mut bytes: [u8; LENGTH_FIELD_LEN as usize] = field
+            .get(..LENGTH_FIELD_LEN as usize)
+            .and_then(|f| f.try_into().ok())
+            .ok_or_else(|| CoreError::Encryption("sealed document is truncated".into()))?;
+        self.apply_body(0, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
 }
 
-/// Seal `inner` with a random nonce.
-pub fn seal(keys: &WireKeys, inner: &[u8]) -> Result<Vec<u8>> {
+/// Seal `inner` with a random nonce, within `cap` bytes.
+pub fn seal(keys: &WireKeys, inner: &[u8], cap: u64) -> Result<Vec<u8>> {
     let mut seed = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut seed);
-    seal_with_seed(keys, &seed, inner)
+    seal_with_seed(keys, &seed, inner, cap)
 }
 
-/// Seal `inner` with a nonce derived from `seed`.
-pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8]) -> Result<Vec<u8>> {
+/// Seal `inner` with a nonce derived from `seed`, within `cap` bytes.
+pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8], cap: u64) -> Result<Vec<u8>> {
     let prefix = keys.seal_prefix(seed)?;
     let stream = keys
         .open_prefix(&prefix)
         .ok_or_else(|| CoreError::Encryption("wire seal prefix does not open".into()))?;
-    let mut wire = Vec::with_capacity(SEAL_PREFIX_LEN + inner.len());
-    wire.extend_from_slice(&prefix);
-    wire.extend_from_slice(inner);
-    stream.apply(0, &mut wire[SEAL_PREFIX_LEN..])?;
+    let layout = stream.layout(inner.len() as u64, cap)?;
+    let total = usize::try_from(layout.total_len())
+        .map_err(|_| CoreError::Encryption("sealed document too large".into()))?;
+    let start = layout.inner_start() as usize;
+    let mut wire = vec![0u8; total];
+    wire[..SEAL_PREFIX_LEN].copy_from_slice(&prefix);
+    wire[SEAL_PREFIX_LEN..SEAL_PREFIX_LEN + LENGTH_FIELD_LEN as usize]
+        .copy_from_slice(&(inner.len() as u64).to_le_bytes());
+    wire[start..start + inner.len()].copy_from_slice(inner);
+    stream.apply_body(0, &mut wire[SEAL_PREFIX_LEN..])?;
     Ok(wire)
 }
 
-/// Open a complete sealed document. `None` means these keys do not open it.
+/// Open a complete sealed document. `None` means these keys do not open it,
+/// or that it is truncated.
 pub fn open(keys: &WireKeys, wire: &[u8]) -> Option<Vec<u8>> {
     let stream = keys.open_prefix(wire)?;
-    let mut inner = wire[SEAL_PREFIX_LEN..].to_vec();
+    let inner_len = stream.inner_len(wire.get(SEAL_PREFIX_LEN..)?).ok()?;
+    let start = stream.inner_start();
+    let end = start.checked_add(inner_len)?;
+    let mut inner = wire
+        .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)?
+        .to_vec();
     stream.apply(0, &mut inner).ok()?;
     Some(inner)
 }
@@ -412,11 +568,14 @@ mod tests {
     }
 
     const INNER: &[u8] = b"TGFV\x03\x00 some inner document bytes that are long enough to matter";
+    const CAP: u64 = MAX_DOCUMENT_LEN;
 
     #[test]
     fn every_opener_recovers_the_exact_inner_bytes() {
-        let wire = seal(&member(true), INNER).unwrap();
-        assert_eq!(wire.len(), SEAL_PREFIX_LEN + INNER.len());
+        let wire = seal(&member(true), INNER, CAP).unwrap();
+        let least = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + INNER.len() as u64 + MIN_TOTAL_PAD;
+        assert!(wire.len() as u64 >= least);
+        assert!(wire.len() as u64 <= max_sealed_len(INNER.len() as u64));
         for opener in [
             WireKeys::new(Some([1; 32]), None, None, None),
             WireKeys::new(None, Some([2; 32]), None, None),
@@ -430,18 +589,23 @@ mod tests {
 
     #[test]
     fn wrong_keys_and_plaintext_do_not_open() {
-        let wire = seal(&member(true), INNER).unwrap();
+        let wire = seal(&member(true), INNER, CAP).unwrap();
         let stranger = WireKeys::new(Some([9; 32]), Some([9; 32]), Some([9; 32]), Some([9; 32]));
         assert!(open(&stranger, &wire).is_none());
         let mut legacy = INNER.to_vec();
         legacy.resize(SEAL_PREFIX_LEN + 10, 0);
         assert!(open(&member(true), &legacy).is_none());
         assert!(open(&member(true), &wire[..SEAL_PREFIX_LEN - 1]).is_none());
+        // Truncated inside the inner document.
+        let stream = member(true).open_prefix(&wire).unwrap();
+        let end = (stream.inner_start() as usize) + INNER.len();
+        assert!(open(&member(true), &wire[..end - 1]).is_none());
+        assert_eq!(open(&member(true), &wire[..end]).as_deref(), Some(INNER));
     }
 
     #[test]
     fn a_volume_without_a_recovery_slot_fills_that_wrap() {
-        let wire = seal(&member(false), INNER).unwrap();
+        let wire = seal(&member(false), INNER, CAP).unwrap();
         assert!(open(&WireKeys::new(None, None, Some([3; 32]), None), &wire).is_none());
         assert_eq!(
             open(&WireKeys::new(None, Some([2; 32]), None, None), &wire).as_deref(),
@@ -456,7 +620,7 @@ mod tests {
             WireKeys::new(Some([1; 32]), None, None, Some([4; 32])),
             WireKeys::new(Some([1; 32]), Some([2; 32]), None, None),
         ] {
-            assert!(seal(&keys, INNER).is_err(), "{keys:?}");
+            assert!(seal(&keys, INNER, CAP).is_err(), "{keys:?}");
         }
     }
 
@@ -464,11 +628,11 @@ mod tests {
     fn same_seed_is_byte_identical_and_fresh_seeds_share_no_prefix() {
         let keys = member(true);
         assert_eq!(
-            seal_with_seed(&keys, b"upload 7", INNER).unwrap(),
-            seal_with_seed(&keys, b"upload 7", INNER).unwrap()
+            seal_with_seed(&keys, b"upload 7", INNER, CAP).unwrap(),
+            seal_with_seed(&keys, b"upload 7", INNER, CAP).unwrap()
         );
-        let a = seal(&keys, INNER).unwrap();
-        let b = seal(&keys, INNER).unwrap();
+        let a = seal(&keys, INNER, CAP).unwrap();
+        let b = seal(&keys, INNER, CAP).unwrap();
         // Two seals of the same document under the same volume key share no
         // byte position by construction beyond chance.
         let equal = a.iter().zip(&b).filter(|(x, y)| x == y).count();
@@ -480,8 +644,9 @@ mod tests {
     fn range_decryption_matches_whole_decryption() {
         let inner: Vec<u8> = (0..10_000u32).map(|i| (i * 7 + 3) as u8).collect();
         let keys = member(true);
-        let wire = seal(&keys, &inner).unwrap();
+        let wire = seal(&keys, &inner, CAP).unwrap();
         let stream = keys.open_prefix(&wire).unwrap();
+        let start = stream.inner_start() as usize;
         for (offset, len) in [
             (0usize, 4usize),
             (1, 63),
@@ -489,13 +654,14 @@ mod tests {
             (4095, 2),
             (9_000, 1_000),
         ] {
-            let mut part = wire[SEAL_PREFIX_LEN + offset..SEAL_PREFIX_LEN + offset + len].to_vec();
+            let mut part = wire[start + offset..start + offset + len].to_vec();
             stream.apply(offset as u64, &mut part).unwrap();
             assert_eq!(part, inner[offset..offset + len]);
         }
         // Beyond the 256 GiB keystream: an error, not a panic.
-        assert!(WireStream::range_fits(MAX_KEYSTREAM_BYTES - 8, 8));
-        assert!(!WireStream::range_fits(MAX_KEYSTREAM_BYTES - 8, 9));
+        let room = MAX_KEYSTREAM_BYTES - LENGTH_FIELD_LEN - MAX_FRONT_PAD;
+        assert!(WireStream::range_fits(room - 8, 8));
+        assert!(!WireStream::range_fits(room - 8, 9));
         assert!(!WireStream::range_fits(u64::MAX, 1));
         assert!(stream.apply(1 << 38, &mut [0u8; 1]).is_err());
         assert!(stream.apply(u64::MAX, &mut [0u8; 1]).is_err());
@@ -506,8 +672,10 @@ mod tests {
     #[test]
     fn known_answers() {
         let keys = WireKeys::new(Some([1; 32]), Some([2; 32]), Some([3; 32]), Some([4; 32]));
-        let sealed = seal_with_seed(&keys, b"seed", b"TGFV inner").unwrap();
-        assert_eq!(hex::encode(&sealed), KAT_SEALED);
+        let sealed = seal_with_seed(&keys, b"seed", b"TGFV inner", CAP).unwrap();
+        assert_eq!(hex::encode(&sealed[..SEAL_PREFIX_LEN]), KAT_SEALED_PREFIX);
+        assert_eq!(sealed.len(), KAT_SEALED_LEN);
+        assert_eq!(blake3::hash(&sealed).to_hex().as_str(), KAT_SEALED_HASH);
         assert_eq!(
             hex::encode(password_key(b"correct horse", 5_676_181_807, 4).unwrap()),
             KAT_PASSWORD_KEY
@@ -515,20 +683,83 @@ mod tests {
         assert_eq!(hex::encode(recovery_key(&[5; 32])), KAT_RECOVERY_KEY);
         assert_eq!(hex::encode(root_key(&[6; 32])), KAT_ROOT_KEY);
     }
-    const KAT_SEALED: &str =
-        "314f54ed07924e6140754ff0332c4c9e5a2e02a6ad1a23c5375023bdc7c7943d97e98f7fe7e9418485042a9dc59da4b7da033a1afea50c8cd084789135e060db881c686ec9f8e0070f8a5c99bc3d6c2cb3eb7ead1a8be3587040c12200d5c5325543b28ea139968990e734ca51a11003bda13526311f2490879329140ab61de0d517dffffdb526978a5e";
+    // The prefix is unchanged by padding (it does not depend on the inner
+    // document), so its value is the one pinned before padding was added.
+    const KAT_SEALED_PREFIX: &str =
+        "314f54ed07924e6140754ff0332c4c9e5a2e02a6ad1a23c5375023bdc7c7943d97e98f7fe7e9418485042a9dc59da4b7da033a1afea50c8cd084789135e060db881c686ec9f8e0070f8a5c99bc3d6c2cb3eb7ead1a8be3587040c12200d5c5325543b28ea139968990e734ca51a11003bda13526311f2490879329140ab61de0";
+    const KAT_SEALED_LEN: usize = 73854;
+    const KAT_SEALED_HASH: &str =
+        "0fbc35665a854dcbacfda3455df90df7f0230df8976ff75e67dc81c7789d0954";
     const KAT_PASSWORD_KEY: &str =
         "62fa22749893f5241cdcf966c8b66b3cfa3e47010178fc623a44c97bd9ac2825";
     const KAT_RECOVERY_KEY: &str =
         "a2be9a38d781ad05ae0185e2baa6ce6d4afe888f24f1ff5edc560ffe15f767c6";
     const KAT_ROOT_KEY: &str = "99ca2bd1a381840a19d983b55ceb7ae5ab4548354eb9d8837d0da55bd559e9e1";
 
+    /// Sizes vary, the padding stays inside its bounds, and the cap holds.
+    #[test]
+    fn padding_is_random_bounded_and_capped() {
+        let keys = member(true);
+        let mut lengths = std::collections::HashSet::new();
+        let mut fronts = std::collections::HashSet::new();
+        for n in 0..200u32 {
+            let wire = seal_with_seed(&keys, &n.to_le_bytes(), INNER, CAP).unwrap();
+            let stream = keys.open_prefix(&wire).unwrap();
+            let front = stream.front_pad();
+            assert!(front < MAX_FRONT_PAD);
+            let pad =
+                wire.len() as u64 - SEAL_PREFIX_LEN as u64 - LENGTH_FIELD_LEN - INNER.len() as u64;
+            assert!(
+                (MIN_TOTAL_PAD..=MIN_TOTAL_PAD + MIN_PAD_SPAN).contains(&pad),
+                "{pad}"
+            );
+            assert_eq!(
+                stream.inner_len(&wire[SEAL_PREFIX_LEN..]).unwrap(),
+                INNER.len() as u64
+            );
+            lengths.insert(wire.len());
+            fronts.insert(front);
+        }
+        assert!(
+            lengths.len() > 190,
+            "{} distinct sizes of 200",
+            lengths.len()
+        );
+        assert!(
+            fronts.len() > 190,
+            "{} distinct front pads of 200",
+            fronts.len()
+        );
+
+        // Large documents pad by up to an eighth.
+        let stream = keys
+            .open_prefix(&keys.seal_prefix(b"big").unwrap())
+            .unwrap();
+        let layout = stream.layout(800_000_000, CAP).unwrap();
+        assert!(layout.front + layout.back <= MIN_TOTAL_PAD + 100_000_000);
+
+        // The cap cuts the back padding, never the inner bytes.
+        let front = stream.front_pad();
+        let tight = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + front + INNER.len() as u64 + 10;
+        let wire = seal_with_seed(&keys, b"big", INNER, tight).unwrap();
+        assert!(wire.len() as u64 <= tight);
+        assert_eq!(open(&keys, &wire).as_deref(), Some(INNER));
+        assert!(seal_with_seed(&keys, b"big", INNER, tight - 11).is_err());
+        // The reserve always admits an unpadded document at the limit.
+        let at_limit = MAX_DOCUMENT_LEN - SEAL_RESERVED_LEN;
+        assert!(stream.layout(at_limit, MAX_DOCUMENT_LEN).is_ok());
+        assert_eq!(default_document_cap(at_limit), MAX_DOCUMENT_LEN);
+        assert_eq!(default_document_cap(at_limit + 1), MAX_PREMIUM_DOCUMENT_LEN);
+    }
+
     #[test]
     fn sealed_bytes_carry_no_plaintext_structure() {
         let inner = br#"TGHD{"format":2,"volume_id":"fc42d25a-2e91-41c8-ad92-28d2eacc0565"}"#;
-        let wire = seal(&member(true), inner).unwrap();
+        // A fixed seed: about 70 KB of padded output would contain a given
+        // two-byte string by chance, so the needles are four bytes or more.
+        let wire = seal_with_seed(&member(true), b"no structure", inner, CAP).unwrap();
         assert!(!is_plaintext_object(&wire));
-        for needle in [&b"TGHD"[..], b"format", b"volume_id", b"fc42d25a", b"{\""] {
+        for needle in [&b"TGHD"[..], b"format", b"volume_id", b"fc42d25a", b"{\"fo"] {
             assert!(
                 !wire.windows(needle.len()).any(|w| w == needle),
                 "{:?} visible",

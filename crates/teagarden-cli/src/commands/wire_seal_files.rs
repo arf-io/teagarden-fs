@@ -54,7 +54,7 @@ fn candidate_files(input: &Path, is_dir: bool) -> Result<(PathBuf, Vec<PathBuf>)
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
     };
-    let small = teagarden_core::sdo::MAX_HEADER_SIZE as u64 + SEAL_PREFIX_LEN as u64;
+    let small = wire::max_sealed_len(teagarden_core::sdo::MAX_HEADER_SIZE as u64);
     let mut files = Vec::new();
     if !is_dir {
         files.push(input.to_path_buf());
@@ -111,14 +111,28 @@ fn openers(credential: &[u8], recovery: bool, topic: Option<(i64, i64)>) -> Resu
     Ok(list)
 }
 
-/// Write the opened inner document of `source` to `target`, streaming.
+/// Write the opened inner document of `source` to `target`, streaming. The
+/// padding around it is skipped.
 fn open_into(keys: &WireKeys, source: &Path, target: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
     let mut input = fs::File::open(source)?;
-    let mut prefix = [0u8; SEAL_PREFIX_LEN];
-    input.read_exact(&mut prefix)?;
+    let mut head = [0u8; SEAL_PREFIX_LEN + wire::LENGTH_FIELD_LEN as usize];
+    input
+        .read_exact(&mut head)
+        .context("the sealed document is truncated")?;
     let stream = keys
-        .open_prefix(&prefix)
+        .open_prefix(&head)
         .context("the document no longer opens with these keys")?;
+    let inner_len = stream.inner_len(&head[SEAL_PREFIX_LEN..])?;
+    let file_len = input.metadata()?.len();
+    anyhow::ensure!(
+        stream
+            .inner_start()
+            .checked_add(inner_len)
+            .is_some_and(|end| end <= file_len),
+        "the sealed document is truncated"
+    );
+    input.seek(SeekFrom::Start(stream.inner_start()))?;
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -126,16 +140,14 @@ fn open_into(keys: &WireKeys, source: &Path, target: &Path) -> Result<()> {
         .with_context(|| format!("create {}", target.display()))?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut offset = 0u64;
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
+    while offset < inner_len {
+        let want = buffer.len().min((inner_len - offset) as usize);
+        input.read_exact(&mut buffer[..want])?;
         stream
-            .apply(offset, &mut buffer[..n])
+            .apply(offset, &mut buffer[..want])
             .context("document is larger than any sealed document can be")?;
-        output.write_all(&buffer[..n])?;
-        offset += n as u64;
+        output.write_all(&buffer[..want])?;
+        offset += want as u64;
     }
     output.sync_all()?;
     Ok(())
@@ -294,7 +306,7 @@ mod tests {
         let name = uuid::Uuid::new_v4().to_string();
         fs::write(
             dir.path().join(&name),
-            wire::seal(&keys(), &inner()).unwrap(),
+            wire::seal(&keys(), &inner(), wire::MAX_DOCUMENT_LEN).unwrap(),
         )
         .unwrap();
         fs::write(dir.path().join("header-1.tgh"), b"TGHD plain header").unwrap();
@@ -323,9 +335,17 @@ mod tests {
     fn a_single_sealed_file_brings_its_small_sealed_siblings() {
         let dir = tempfile::tempdir().unwrap();
         let object = dir.path().join("teagarden-file-v3 (6).tgf");
-        fs::write(&object, wire::seal(&keys(), &inner()).unwrap()).unwrap();
+        fs::write(
+            &object,
+            wire::seal(&keys(), &inner(), wire::MAX_DOCUMENT_LEN).unwrap(),
+        )
+        .unwrap();
         let header = b"TGHD\x02\x00 header".to_vec();
-        fs::write(dir.path().join("h"), wire::seal(&keys(), &header).unwrap()).unwrap();
+        fs::write(
+            dir.path().join("h"),
+            wire::seal(&keys(), &header, wire::MAX_DOCUMENT_LEN).unwrap(),
+        )
+        .unwrap();
         let staged = stage_using(&object, false, fixed(keys), false)
             .unwrap()
             .unwrap();
@@ -353,7 +373,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("x"),
-            wire::seal(&keys(), &[7u8; 300]).unwrap(),
+            wire::seal(&keys(), &[7u8; 300], wire::MAX_DOCUMENT_LEN).unwrap(),
         )
         .unwrap();
         let error = stage_using(dir.path(), true, || Ok(Vec::new()), true)
@@ -375,7 +395,11 @@ mod tests {
         let password = wire::password_key(b"correct horse", 5676181807, 4).unwrap();
         let writer = WireKeys::new(Some([1; 32]), Some(password), None, Some([2; 32]));
         let path = dir.path().join(uuid::Uuid::new_v4().to_string());
-        fs::write(&path, wire::seal(&writer, &inner()).unwrap()).unwrap();
+        fs::write(
+            &path,
+            wire::seal(&writer, &inner(), wire::MAX_DOCUMENT_LEN).unwrap(),
+        )
+        .unwrap();
         let staged = stage(&path, false, b"correct horse", false, Some((5676181807, 4)))
             .unwrap()
             .unwrap();

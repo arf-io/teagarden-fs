@@ -20,7 +20,19 @@ inner document; on the wire each one is wrapped as:
 | 32 | 32 | WK XOR keyed BLAKE3(P, `password` ‖ nonce) |
 | 64 | 32 | WK XOR keyed BLAKE3(S, `recovery` ‖ nonce), or derived filler |
 | 96 | 32 | WK XOR keyed BLAKE3(T, `root` ‖ nonce) |
-| 128 | N | inner document XOR XChaCha20(BLAKE3 derive_key(stream context, WK), nonce) |
+| 128 | 8 | inner length N, little-endian, encrypted |
+| 136 | F | front padding, encrypted zeros |
+| 136 + F | N | inner document, encrypted |
+| 136 + F + N | B | back padding, encrypted zeros |
+
+Everything from offset 128 is XORed with XChaCha20(BLAKE3 derive_key(stream
+context, WK), nonce), starting at keystream offset 0. With
+`pad = keyed BLAKE3(WK, "pad" ‖ nonce)`, `F` is the first 8 bytes of `pad`
+(little-endian) modulo 16384, and the total padding `F + B` is
+`16384 + (next 8 bytes mod (max(65536, N / 8) + 1))`, with `B` reduced so the
+document fits the transport's limit (2,097,152,000 bytes, 4,194,304,000 with
+Premium, 52,428,800 through the Bot API). A reader that has opened the prefix
+knows `F` and reads inner byte `i` at offset `136 + F + i`.
 
 WK is the volume's random 32-byte wire key. P is derived from the volume
 password with Argon2id (256 MiB, 4 passes, 4 lanes) over a salt derived from the
@@ -170,8 +182,8 @@ last segment, otherwise 0). This binds order, count, finality, and version.
 `content_sha256` authenticates the complete reconstructed plaintext in addition
 to each segment's AEAD tag.
 
-The supported new-save plaintext maximum is 2,092,860,056 bytes for ordinary
-accounts and 4,189,980,056 bytes for Premium accounts. The corresponding wire
+The supported new-save plaintext maximum is 2,092,843,664 bytes for ordinary
+accounts and 4,189,963,664 bytes for Premium accounts. The corresponding wire
 caps are 2,097,152,000 and 4,194,304,000 bytes. The plaintext bound reserves
 65,536 bytes for the complete TGFV3 header, 4,194,344 bytes for TGFE
 JSON, framing and MAC, 128 bytes for the wire seal (see "Wire seal" below),

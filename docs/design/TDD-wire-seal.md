@@ -48,8 +48,14 @@ offset  length  field
     32      32  password wrap  WK XOR keyed BLAKE3(P, "password" || nonce)
     64      32  recovery wrap  WK XOR keyed BLAKE3(S, "recovery" || nonce)
     96      32  root wrap      WK XOR keyed BLAKE3(T, "root" || nonce)
-   128       …  body           inner XOR XChaCha20(derive_key(stream ctx, WK), nonce)
+   128       8  inner length   ┐
+   136       F  front padding  │ (length ‖ zeros ‖ inner ‖ zeros)
+ 136+F       N  inner          │ XOR XChaCha20(derive_key(stream ctx, WK), nonce)
+136+F+N      B  back padding   ┘
 ```
+
+Padding (`F`, `B`) is specified in [TDD-traffic-shape.md](TDD-traffic-shape.md),
+section 1.
 
 A wrap whose opener the volume lacks (no recovery slot) is filled with
 `keyed BLAKE3(WK, "filler" || label || nonce)`, indistinguishable from a real
@@ -158,8 +164,11 @@ splicing sealed parts onto plaintext ones.
 
 ## Size limits
 
-The plaintext maxima reserve the 128 seal bytes: 2,092,860,056 bytes on
-ordinary accounts and 4,189,980,056 bytes with Premium (128 fewer than 1.0.0).
+The plaintext maxima reserve the 128 seal bytes, the 8-byte length field and
+the largest front padding (16 KiB): 2,092,843,664 bytes on ordinary accounts
+and 4,189,963,664 bytes with Premium (16,520 fewer than 1.0.0). The back
+padding is cut to fit the document limit. Padding is described in
+[TDD-traffic-shape.md](TDD-traffic-shape.md), section 1.
 
 ## Compatibility and migration
 
