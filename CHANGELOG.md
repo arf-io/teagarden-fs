@@ -42,6 +42,27 @@
   restore opens sealed snapshots.
 - Header discovery skips topic documents that are not valid headers instead of
   failing.
+- TeaGarden no longer identifies as the grammers library in Telegram's session
+  list. It sends a device model taken from the computer ("MacBook Pro", "Mac
+  mini", the DMI product name on Linux, or "Desktop"), the operating system and
+  version, TeaGarden's own version and the system language. The profile is
+  created at the first login, stored as `client-profile.json` (mode 0600) next
+  to the session file and reused at every later login. Any field can be
+  replaced with `TEAGARDEN_CLIENT_DEVICE_MODEL`, `_SYSTEM_VERSION`,
+  `_APP_VERSION`, `_SYSTEM_LANG_CODE` and `_LANG_CODE`. TeaGarden does not
+  present itself as an official Telegram client. The language-pack field is
+  sent empty, as grammers sends it. See docs/design/TDD-traffic-shape.md.
+- `teagarden volume add-bot` gives each storage bot an ordinary administrator
+  title (for example "Coordinator" or "Scribe", drawn at random; it used to be
+  empty) and, through the Bot API `setMyName`, a random human-style display
+  name instead of the one chosen in @BotFather. Descriptions are left empty.
+  The command warns when the bot's username contains "teagarden", "storage",
+  "relay", "vault" or "sync", or has the shape `adjective_noun_number_bot`;
+  usernames are chosen in @BotFather and cannot be changed through the API.
+  For a bot added earlier, run `volume add-bot` again with the same token: it
+  changes the title and the name and leaves the recorded token as it was.
+  Telegram limits how often a bot's name can be changed, so a second run soon
+  after the first can be refused at the name step; run it again later.
 
 ## 1.0.0
 

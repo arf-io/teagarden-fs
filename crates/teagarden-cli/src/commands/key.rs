@@ -390,6 +390,7 @@ async fn connect_telegram(channel_ref: Option<ChannelRef>) -> Option<Arc<dyn Blo
                 api_hash,
                 session_path: session_file_path().to_string_lossy().to_string(),
                 channel_ref,
+                client_profile: super::utils::client_profile_overrides(),
                 ..Default::default()
             };
             let client = TelegramClient::new(tg_config);

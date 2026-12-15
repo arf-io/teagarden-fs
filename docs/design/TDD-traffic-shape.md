@@ -99,6 +99,28 @@ profile that changes at each login shows up as a new device each time. Every
 field can be overridden in the configuration. TeaGarden does not present
 itself as an official Telegram client.
 
+Implementation (`crates/teagarden-telegram/src/client_profile.rs`):
+
+- The profile is passed to grammers through
+  `SenderPool::with_configuration`. `create_client` builds the only sender
+  pool; the main client and the part client share its handle, so both send it.
+- macOS: `sysctl -n hw.model` mapped by prefix ("MacBookPro18,3") or, for
+  the "MacNN,N" identifiers of later Apple silicon, by a table of identifiers
+  whose family is known; otherwise the "Model Name" of `system_profiler`, which
+  runs once because the profile is stored. Linux: `/sys/class/dmi/id/product_name`,
+  with firmware placeholders ("To Be Filled By O.E.M.") treated as absent.
+- Overrides are environment variables (read from `.env` like every other
+  setting): `TEAGARDEN_CLIENT_DEVICE_MODEL`, `_SYSTEM_VERSION`, `_APP_VERSION`,
+  `_SYSTEM_LANG_CODE`, `_LANG_CODE`. `TelegramConfig.client_profile` carries
+  them. They are applied each time the profile is loaded and are not written to
+  the file, so removing one returns to the stable generated profile.
+- The language codes can equal grammers' own fallback ("en"), so they are
+  checked for form, not for difference. Device model, system version and app
+  version are checked never to equal grammers' defaults.
+- A `client-profile.json` that exists but cannot be parsed is an error that
+  names the file; it is not regenerated, because that would be a new device.
+- One profile file per session directory.
+
 Not fixable in code: the session list also shows the application name
 registered for the api_id at my.telegram.org. Only the account owner can
 change it there.
@@ -133,6 +155,30 @@ change it there.
   `volume add-bot` warns when it contains "teagarden", "storage", "relay",
   "vault", "sync" or the old generated `{adjective}_{noun}_{number}_bot`
   shape.
+Implementation (`crates/teagarden-telegram/src/bot_identity.rs`,
+`bot_api.rs`, `commands/volume.rs`, `add_bot`):
+
+- The title list is 44 ordinary group-admin titles of at most 16 characters
+  (none contains "bot", "storage", "relay", "vault" or "sync"); one is drawn
+  for each promotion. A bot that was added earlier gets a title and a name
+  by running `volume add-bot` again with its token: the invite tolerates an
+  existing membership, the promotion replaces the title, and the recorded
+  token is left as it was.
+- `add_bot` calls `setMyName` after the Telegram login is confirmed and
+  before the bot is invited and promoted, so group members never see the
+  BotFather name. A `setMyName` failure (for example the Bot API's rate
+  limit on name changes) stops the command before anything has changed in
+  the group. A rerun, which is also how an existing bot is updated, works
+  once the Bot API accepts another name change; until then it fails at the
+  same step. Skipping the call when `getMyName` already returns a name from
+  our lists would avoid that, and is not built. "Leave its description empty" is read as: no
+  `setMyDescription` or `setMyShortDescription` call.
+- The username warning is advisory and never stops the command. Usernames
+  are compared in lower case.
+- Tests observe the `EditAdmin` request that is built (rank, rights) and the
+  `setMyName` form body received by a local HTTP server. The grammers client
+  call that carries the request is not exercised without live Telegram.
+
 - Creating bots automatically through BotFather, as the earlier tgcryptfs
   did, is a separate later change.
 

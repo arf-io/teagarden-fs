@@ -4047,6 +4047,7 @@ pub(crate) async fn connect_user_session() -> Result<TelegramClient> {
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -5455,6 +5456,7 @@ pub(crate) async fn mount_in(
                 api_hash,
                 session_path: session_file_path().to_string_lossy().to_string(),
                 channel_ref,
+                client_profile: super::utils::client_profile_overrides(),
                 ..Default::default()
             };
 
@@ -6967,6 +6969,7 @@ async fn connect_restore_transport(channel_ref: ChannelRef) -> Result<Arc<dyn Bl
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -7735,6 +7738,7 @@ async fn revert_in(
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -9285,6 +9289,7 @@ async fn connect_volume_remote(channel_ref: ChannelRef) -> Result<Arc<dyn Volume
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -9681,18 +9686,37 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
         );
     }
     println!("Token belongs to bot @{} (id {}).", me.username, me.id);
+    // The username is chosen in BotFather and cannot be changed through the API,
+    // so the most we can do is say so. Warn only: the bot still works.
+    if let Some(reason) = teagarden_telegram::bot_identity::username_warning(&me.username) {
+        eprintln!(
+            "warning: {reason}. Group members and Telegram can see it, and a bot's username \
+             cannot be changed. To avoid it, create a new bot in @BotFather with an ordinary \
+             username and add that one instead."
+        );
+    }
 
     let client = TelegramClient::new(TelegramConfig {
         api_id,
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
     if state != AuthState::Authenticated {
         anyhow::bail!("not authenticated with Telegram; run `teagarden auth login` first");
     }
+    // Give the bot a human-style display name before it joins the group, so
+    // members never see the name it was created with. Nothing has changed in
+    // the group yet if this fails, so the command can simply be run again. The
+    // description stays empty: it is not set.
+    let display_name = teagarden_telegram::bot_identity::random_bot_name();
+    teagarden_telegram::bot_api::set_my_name(&token, &display_name)
+        .await
+        .map_err(utils::telegram_err)?;
+    println!("Set the bot's display name to \"{display_name}\".");
     client
         .add_bot_to_group(
             config.telegram_group_id,

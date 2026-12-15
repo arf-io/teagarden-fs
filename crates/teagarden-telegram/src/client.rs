@@ -526,11 +526,22 @@ impl TelegramClient {
                 .map_err(|e| TelegramError::Session(format!("open SQLite session: {e}")))?,
         );
         *self.session.lock().await = Some(Arc::clone(&session));
+        // One profile per installation, stored beside the session and reused at
+        // every login. This is the only sender pool: the part client and the
+        // main client below share its handle, so both send this identity.
+        let profile = crate::client_profile::ClientProfile::load_or_create(
+            &self.config.session_path,
+            &self.config.client_profile,
+        )?;
         let SenderPool {
             runner,
             updates,
             handle,
-        } = SenderPool::new(session, self.config.api_id);
+        } = SenderPool::with_configuration(
+            session,
+            self.config.api_id,
+            profile.connection_params(),
+        );
         let part_client = Client::with_configuration(
             handle.clone(),
             ClientConfiguration {
@@ -1166,33 +1177,15 @@ impl TelegramClient {
             }
         }
 
-        // Promote with the minimum rights (see above). Raw TL, because the
-        // grammers builder has no setter for `other`.
+        // Promote with the minimum rights (see above) and an ordinary
+        // administrator title drawn at random: an empty title is itself a
+        // mark of an automated account.
         client
-            .invoke(&tl::functions::channels::EditAdmin {
-                channel: input_channel,
-                user_id: tl::enums::InputUser::from(bot_ref),
-                admin_rights: tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
-                    change_info: false,
-                    post_messages: true,
-                    edit_messages: false,
-                    delete_messages: false,
-                    ban_users: false,
-                    invite_users: false,
-                    pin_messages: false,
-                    add_admins: false,
-                    anonymous: false,
-                    manage_call: false,
-                    other: true,
-                    manage_topics: false,
-                    post_stories: false,
-                    edit_stories: false,
-                    delete_stories: false,
-                    manage_direct_messages: false,
-                    manage_ranks: false,
-                }),
-                rank: Some(String::new()),
-            })
+            .invoke(&crate::bot_identity::promote_bot_request(
+                input_channel,
+                tl::enums::InputUser::from(bot_ref),
+                crate::bot_identity::random_admin_title(),
+            ))
             .await
             .map_err(|e| {
                 TelegramError::Api(format!("promote @{uname} in the storage group: {e}"))

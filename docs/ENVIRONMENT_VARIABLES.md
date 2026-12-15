@@ -16,6 +16,25 @@ environment unless that key is already set, except `TEAGARDEN_CONFIG_DIR`.
 `--help` does not print the values of `TG_API_ID` or `TG_API_HASH` (clap
 `hide_env_values`).
 
+### Client identity
+
+TeaGarden builds the device name, system version, app version and language that
+Telegram shows in **Settings → Devices** from the computer, once, and stores
+them in `client-profile.json` next to the session file. These variables replace
+single fields each time the profile is loaded; they are not written to the
+file, and an unset or empty variable keeps the stored value. Set them before the
+first login if you want the first entry in Telegram's list to carry them, and
+keep them the same on every command (put them in `.env`), because a profile that
+differs between runs appears as a new device.
+
+| Variable | Replaces | Read in |
+|---|---|---|
+| `TEAGARDEN_CLIENT_DEVICE_MODEL` | `device_model` (for example "MacBook Pro") | `crates/teagarden-telegram/src/client_profile.rs`, `ClientProfileOverrides::from_env` |
+| `TEAGARDEN_CLIENT_SYSTEM_VERSION` | `system_version` (for example "macOS 15.2") | same |
+| `TEAGARDEN_CLIENT_APP_VERSION` | `app_version` (default: TeaGarden's version) | same |
+| `TEAGARDEN_CLIENT_SYSTEM_LANG_CODE` | `system_lang_code` (default: from `LC_ALL`/`LANG`, else `en`) | same |
+| `TEAGARDEN_CLIENT_LANG_CODE` | `lang_code` (same default) | same |
+
 ## Locations
 
 | Variable | Default | Read in |

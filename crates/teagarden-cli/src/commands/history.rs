@@ -67,6 +67,7 @@ async fn history_transport(
             api_hash,
             session_path: utils::session_file_path().to_string_lossy().to_string(),
             channel_ref: None,
+            client_profile: super::utils::client_profile_overrides(),
             ..Default::default()
         },
     );
