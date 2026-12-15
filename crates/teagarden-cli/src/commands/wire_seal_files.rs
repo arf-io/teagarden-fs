@@ -59,8 +59,8 @@ fn candidate_files(input: &Path, is_dir: bool) -> Result<(PathBuf, Vec<PathBuf>)
     if !is_dir {
         files.push(input.to_path_buf());
     }
-    for entry in fs::read_dir(&directory)
-        .with_context(|| format!("read {}", directory.display()))?
+    for entry in
+        fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))?
     {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -77,11 +77,7 @@ fn candidate_files(input: &Path, is_dir: bool) -> Result<(PathBuf, Vec<PathBuf>)
 }
 
 /// Opening keys to try, most specific first.
-fn openers(
-    credential: &[u8],
-    recovery: bool,
-    topic: Option<(i64, i64)>,
-) -> Result<Vec<Opener>> {
+fn openers(credential: &[u8], recovery: bool, topic: Option<(i64, i64)>) -> Result<Vec<Opener>> {
     let mut list: Vec<Opener> = Vec::new();
     if recovery {
         let credential = zeroize::Zeroizing::new(credential.to_vec());
@@ -188,7 +184,10 @@ fn stage_using(
     for opener in openers()? {
         tried += 1;
         let keys = opener()?;
-        if sealed.iter().any(|(_, prefix)| keys.open_prefix(prefix).is_some()) {
+        if sealed
+            .iter()
+            .any(|(_, prefix)| keys.open_prefix(prefix).is_some())
+        {
             chosen = Some(keys);
             break;
         }
@@ -293,7 +292,11 @@ mod tests {
     fn sealed_inputs_open_into_a_private_directory_that_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let name = uuid::Uuid::new_v4().to_string();
-        fs::write(dir.path().join(&name), wire::seal(&keys(), &inner()).unwrap()).unwrap();
+        fs::write(
+            dir.path().join(&name),
+            wire::seal(&keys(), &inner()).unwrap(),
+        )
+        .unwrap();
         fs::write(dir.path().join("header-1.tgh"), b"TGHD plain header").unwrap();
         fs::write(dir.path().join("note.txt"), b"unrelated").unwrap();
         let staged = stage_using(dir.path(), true, fixed(keys), false)
@@ -338,15 +341,21 @@ mod tests {
         assert!(stage_using(dir.path(), true, fixed(keys), false)
             .unwrap()
             .is_none());
-        assert!(stage_using(&dir.path().join("file-1.tgf"), false, fixed(keys), false)
-            .unwrap()
-            .is_none());
+        assert!(
+            stage_using(&dir.path().join("file-1.tgf"), false, fixed(keys), false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn a_password_without_any_topic_is_told_what_to_pass() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("x"), wire::seal(&keys(), &[7u8; 300]).unwrap()).unwrap();
+        fs::write(
+            dir.path().join("x"),
+            wire::seal(&keys(), &[7u8; 300]).unwrap(),
+        )
+        .unwrap();
         let error = stage_using(dir.path(), true, || Ok(Vec::new()), true)
             .err()
             .unwrap();

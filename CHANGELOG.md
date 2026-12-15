@@ -25,9 +25,10 @@
   shared volume.
 - An upload that 1.0.0 left partly sent starts over sealed instead of
   resuming; its earlier parts were plaintext.
-- Republish, revert, slot changes and device revocation refuse before any
-  local change on a computer without the volume's wire-seal keys; restore
-  opens sealed snapshots.
+- Republish, revert, restore-version, slot changes and device revocation
+  refuse before any local change on a computer without the volume's
+  wire-seal keys (on a 1.0.0 volume: until `teagarden volume seal` has run);
+  restore opens sealed snapshots.
 - Header discovery skips topic documents that are not valid headers instead of
   failing.
 

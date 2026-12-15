@@ -722,6 +722,12 @@ async fn restore_version_in(
         recovery_file,
     )?;
     anyhow::ensure!(v.is_tgfv, "volume restore-version requires a TGFV volume");
+    // It publishes a new version: refuse up front without the wire-seal keys.
+    anyhow::ensure!(
+        super::wire_seal::load(&v.base_dir, &v.hierarchy.wrapping, v.volume_id)?.is_some(),
+        "{}",
+        super::wire_seal::NOT_SEALED
+    );
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -1836,10 +1842,7 @@ mod tests {
             .list_topic_documents(999_000_000, 42, None, 100)
             .await
             .unwrap();
-        let restored_doc = docs
-            .iter()
-            .find(|doc| &doc.filename == wire_name)
-            .unwrap();
+        let restored_doc = docs.iter().find(|doc| &doc.filename == wire_name).unwrap();
         let sealed = transport.get_raw(restored_doc.message_id).unwrap();
         assert!(!sealed.windows(4).any(|w| w == b"TGFV"));
         let restored_wire = transport

@@ -4436,7 +4436,9 @@ mod tests {
         assert_eq!(name.len(), 36, "wire name {name:?} is not a UUID");
         assert!(!name.contains('.'), "wire name {name:?} has an extension");
         assert_eq!(
-            uuid::Uuid::parse_str(name).map(|id| id.get_version_num()).ok(),
+            uuid::Uuid::parse_str(name)
+                .map(|id| id.get_version_num())
+                .ok(),
             Some(4),
             "wire name {name:?} is not a random UUID"
         );

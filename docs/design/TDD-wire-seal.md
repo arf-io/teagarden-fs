@@ -135,11 +135,13 @@ splicing sealed parts onto plaintext ones.
   newest, take `wire`, install the full keys and store them.
 - **Mount:** install the local keys; refuse without them and name
   `teagarden volume seal`.
-- **Commands that publish** (republish, revert, slot changes, device
-  revocation, root rotation): require the local keys and refuse before any
-  local change without them, naming `teagarden volume seal`.
-- **Commands that only read** (history, diff, restore, export, device list):
-  install the local keys, or T alone.
+- **Commands that publish** (republish, revert, restore-version, slot
+  changes, device revocation, root rotation): require the local keys and
+  refuse before any local change without them, naming `teagarden volume
+  seal`. On a 1.0.0 volume these worked before sealing and now refuse until
+  `volume seal` has run.
+- **Commands that only read from Telegram** (history, diff, restore, export,
+  device list): install the local keys, or T alone.
 - **`teagarden volume seal`** (volumes created before sealing): on the owner's
   computer, with the password (and recovery sentence for key-protected
   volumes), generate and store keys, finish any pending header revision, then
@@ -215,12 +217,16 @@ These are recorded for the operator to decide on; each needs its own change.
 4. **Group and topic names.** A user-supplied group name is sent as typed;
    the default is three random words. A title shorter than 5 characters is
    padded with a space and 32 hex characters, a recognisable pattern. Topic
-   titles are random words. The group is a forum supergroup with an empty
-   description.
-5. **Structure and timing.** One forum topic per volume, a header document at
+   titles are random words, with the default icon. The group is a forum
+   supergroup with an empty description.
+5. **Bots.** Volumes that use bots (`volume add-bot`) invite each bot into
+   the group and promote it to administrator with an empty rank; the bots
+   are visible members, and Bot API uploads go to api.telegram.org under
+   the bot's token.
+6. **Structure and timing.** One forum topic per volume, a header document at
    creation and at each policy change, and topic polling every 4 s while
    active and every 30 s while idle (`topic_poller::poll_interval`).
-6. **History.** Plaintext documents uploaded by 1.0.0 remain until migrated.
+7. **History.** Plaintext documents uploaded by 1.0.0 remain until migrated.
 
 ## Tests
 

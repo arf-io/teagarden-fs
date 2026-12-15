@@ -10883,7 +10883,9 @@ mod tests {
         let records = fs.flush_chunks_to_transport(5, &data).unwrap();
         assert_eq!(records.len(), 1);
 
-        let raw = transport.get_document(records[0].record.message_id).unwrap();
+        let raw = transport
+            .get_document(records[0].record.message_id)
+            .unwrap();
         assert_ne!(raw, data, "stored bytes must be encrypted, not plaintext");
     }
 

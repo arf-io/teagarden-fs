@@ -1406,12 +1406,8 @@ async fn main() -> anyhow::Result<()> {
                 password_file,
                 recovery_file,
             } => {
-                commands::volume::seal(
-                    &volume,
-                    password_file.as_deref(),
-                    recovery_file.as_deref(),
-                )
-                .await?;
+                commands::volume::seal(&volume, password_file.as_deref(), recovery_file.as_deref())
+                    .await?;
             }
             VolumeAction::Attach {
                 group_topic,

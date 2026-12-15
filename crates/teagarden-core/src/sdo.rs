@@ -2766,6 +2766,25 @@ mod vector_fixture {
 mod header_wire_member_tests {
     use super::*;
 
+    /// Known answer: successors carry the member byte for byte, so its
+    /// format must not drift.
+    #[test]
+    fn header_wire_member_known_answer() {
+        let keys = WireMemberKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        };
+        let member = HeaderWireKeys::seal(
+            &keys,
+            &SymmetricKey::from_bytes([4; 32]),
+            Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        assert_eq!(member.sealed, KAT_MEMBER);
+    }
+    const KAT_MEMBER: &str = "029522512a915e7ccadc0b19fcba1b4496d9083c38cccbd87e53473347c766c2f417de3afcb963bb88e9a2305854aaa3c5a7043011e597652cfbde7cc957e06d26a4b8ffea0edcc5a668ef8c9a1d826a15a9f325ad2bbae40ec928ce2c2176eddd5bd511d913ab8c14";
+
     #[test]
     fn header_wire_member_is_encrypted_bound_and_never_changes() {
         let root = SymmetricKey::from_bytes([4; 32]);
@@ -2785,15 +2804,29 @@ mod header_wire_member_tests {
             (opened.volume, opened.password, opened.recovery),
             ([1; 32], [2; 32], Some([5; 32]))
         );
-        assert!(member.open(&SymmetricKey::from_bytes([6; 32]), volume_id).is_err());
+        assert!(member
+            .open(&SymmetricKey::from_bytes([6; 32]), volume_id)
+            .is_err());
         assert!(member.open(&root, Uuid::from_bytes([7; 16])).is_err());
         let mut tampered = member.clone();
-        let last = if tampered.sealed.ends_with('0') { "1" } else { "0" };
+        let last = if tampered.sealed.ends_with('0') {
+            "1"
+        } else {
+            "0"
+        };
         let end = tampered.sealed.len() - 1;
         tampered.sealed.replace_range(end.., last);
         assert!(tampered.open(&root, volume_id).is_err());
-        assert!(HeaderWireKeys { sealed: "AB".repeat(60) }.check_format().is_err());
-        assert!(HeaderWireKeys { sealed: "ab".repeat(600) }.check_format().is_err());
+        assert!(HeaderWireKeys {
+            sealed: "AB".repeat(60)
+        }
+        .check_format()
+        .is_err());
+        assert!(HeaderWireKeys {
+            sealed: "ab".repeat(600)
+        }
+        .check_format()
+        .is_err());
 
         let mut previous = HeaderDocument::test_fixture();
         previous.wire = Some(member.clone());
@@ -2804,7 +2837,10 @@ mod header_wire_member_tests {
         dropped.wire = None;
         assert!(dropped.require_policy_successor(&previous).is_err());
         // Sealing the same keys again gives the same member; other keys do not.
-        assert_eq!(HeaderWireKeys::seal(&keys, &root, volume_id).unwrap(), member);
+        assert_eq!(
+            HeaderWireKeys::seal(&keys, &root, volume_id).unwrap(),
+            member
+        );
         let mut resealed = next.clone();
         let other = WireMemberKeys {
             volume: [9; 32],

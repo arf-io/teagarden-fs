@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use teagarden_core::crypto::keys::{KeyHierarchy, SymmetricKey};
 use teagarden_core::sdo::{HeaderDocument, HeaderWireKeys, WireMemberKeys};
-use teagarden_core::wire::{self, WireKeys};
 use teagarden_core::volume::manager;
+use teagarden_core::wire::{self, WireKeys};
 use teagarden_telegram::client::BlockTransport;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -171,7 +171,8 @@ pub(crate) fn load(
         teagarden_core::crypto::aead::decrypt(wrapping, &sealed, &local_aad(volume_id))
             .context("the local wire-seal keys do not authenticate for this volume")?,
     );
-    let stored: Stored = serde_json::from_slice(&plain).context("parse the local wire-seal keys")?;
+    let stored: Stored =
+        serde_json::from_slice(&plain).context("parse the local wire-seal keys")?;
     Ok(Some(SealKeys::from_hex(
         &stored.volume_key,
         &stored.password_key,
@@ -181,7 +182,12 @@ pub(crate) fn load(
 
 /// Opening key every member holds: the one derived from the hierarchy root.
 pub(crate) fn root_opener(hierarchy: &KeyHierarchy) -> WireKeys {
-    WireKeys::new(None, None, None, Some(wire::root_key(hierarchy.root.as_bytes())))
+    WireKeys::new(
+        None,
+        None,
+        None,
+        Some(wire::root_key(hierarchy.root.as_bytes())),
+    )
 }
 
 /// Install this computer's keys for a volume on `transport`. Returns whether
@@ -254,8 +260,7 @@ pub(crate) fn credential_openers(
     topic_id: i64,
 ) -> Result<WireKeys> {
     if recovery {
-        let sentence =
-            std::str::from_utf8(credential).context("recovery sentence is not UTF-8")?;
+        let sentence = std::str::from_utf8(credential).context("recovery sentence is not UTF-8")?;
         let secret = sentence_secret(sentence)?;
         Ok(WireKeys::new(
             None,
@@ -311,7 +316,9 @@ mod tests {
         assert!(load(dir.path(), &wrapping, uuid::Uuid::new_v4()).is_err());
         assert!(load(dir.path(), &SymmetricKey::from_bytes([6; 32]), volume_id).is_err());
         let raw = std::fs::read(dir.path().join(LOCAL_FILE)).unwrap();
-        assert!(!raw.windows(64).any(|w| w == hex::encode([1u8; 32]).as_bytes()));
+        assert!(!raw
+            .windows(64)
+            .any(|w| w == hex::encode([1u8; 32]).as_bytes()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -326,8 +333,11 @@ mod tests {
     #[test]
     fn header_member_opens_only_with_the_volume_root() {
         let derive = |root: u8| {
-            teagarden_core::crypto::kdf::derive_hierarchy(SymmetricKey::from_bytes([root; 32]), &[3; 32])
-                .unwrap()
+            teagarden_core::crypto::kdf::derive_hierarchy(
+                SymmetricKey::from_bytes([root; 32]),
+                &[3; 32],
+            )
+            .unwrap()
         };
         let (hierarchy, other) = (derive(1), derive(2));
         let volume_id = uuid::Uuid::new_v4();

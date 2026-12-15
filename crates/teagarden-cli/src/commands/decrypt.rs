@@ -96,10 +96,7 @@ pub fn run_with_volume(
         topic,
     )?;
     let (input, input_meta) = match &staged {
-        Some(staged) => (
-            staged.input.as_path(),
-            fs::symlink_metadata(&staged.input)?,
-        ),
+        Some(staged) => (staged.input.as_path(), fs::symlink_metadata(&staged.input)?),
         None => (input, input_meta),
     };
     let output = Some(output.unwrap_or(default_output.as_path()));

@@ -1439,7 +1439,9 @@ async fn publish_initial_header_in_transaction(
         revocation_cutoffs: Default::default(),
         wire: match owner_signing_key {
             Some(_) => super::wire_seal::load(
-                config_path.parent().context("volume config has no parent")?,
+                config_path
+                    .parent()
+                    .context("volume config has no parent")?,
                 &hierarchy.wrapping,
                 config.volume_id,
             )?
@@ -1716,7 +1718,9 @@ async fn seal_command(
             return Ok("This volume is already sealed on this computer.".into());
         }
         seal::store(base_dir, &opened.hierarchy.wrapping, volume_id, &published)?;
-        return Ok("Fetched the volume's wire-seal keys; this computer now seals what it sends.".into());
+        return Ok(
+            "Fetched the volume's wire-seal keys; this computer now seals what it sends.".into(),
+        );
     }
     let password = password.context(
         "the volume's owner has not sealed it yet; run `teagarden volume seal` on the owner's \
@@ -1771,9 +1775,11 @@ async fn seal_command(
         .await
         .context("publish the sealed header revision")?;
     }
-    Ok("Sealed this volume: every document it sends to Telegram is now sealed under a random \
+    Ok(
+        "Sealed this volume: every document it sends to Telegram is now sealed under a random \
         name. Run `teagarden volume seal` on each other computer that writes to it."
-        .into())
+            .into(),
+    )
 }
 
 /// Print the authenticated installation registry and Telegram authorizations.
@@ -9786,9 +9792,15 @@ mod tests {
             let volume_id = opened.config.volume_id;
             let mut list = vec![
                 ("volume uuid".into(), volume_id.to_string().into_bytes()),
-                ("volume uuid hex".into(), volume_id.simple().to_string().into_bytes()),
+                (
+                    "volume uuid hex".into(),
+                    volume_id.simple().to_string().into_bytes(),
+                ),
                 ("volume uuid raw".into(), volume_id.as_bytes().to_vec()),
-                ("salt hex".into(), hex::encode(opened.config.salt).into_bytes()),
+                (
+                    "salt hex".into(),
+                    hex::encode(opened.config.salt).into_bytes(),
+                ),
                 ("teagarden".into(), b"teagarden".to_vec()),
                 ("TGHD".into(), b"TGHD".to_vec()),
                 ("TGFV".into(), b"TGFV".to_vec()),
@@ -9826,7 +9838,11 @@ mod tests {
             let forbidden = forbidden(opened);
             let mut nonces = std::collections::HashSet::new();
             for document in documents {
-                assert!(is_uuid_name(&document.filename), "listed as {:?}", document.filename);
+                assert!(
+                    is_uuid_name(&document.filename),
+                    "listed as {:?}",
+                    document.filename
+                );
                 let raw = mock.get_raw(document.message_id).unwrap();
                 for (what, needle) in &forbidden {
                     assert!(
@@ -9997,6 +10013,21 @@ mod tests {
             }
         }
 
+        fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    out.extend(walkdir_files(&entry.path()));
+                } else if kind.is_file() && !entry.file_name().to_string_lossy().ends_with(".lock")
+                {
+                    out.push(entry.path());
+                }
+            }
+            out
+        }
+
         #[tokio::test]
         async fn a_volume_without_keys_refuses_to_mount_and_volume_seal_fixes_it() {
             let volumes = tempfile::tempdir().unwrap();
@@ -10017,7 +10048,9 @@ mod tests {
             .unwrap();
             header.wire = None;
             let signer = load_owner_capability(&owner.paths.config_path).unwrap();
-            let legacy = header.encode_v2(&owner.hierarchy.integrity, &signer).unwrap();
+            let legacy = header
+                .encode_v2(&owner.hierarchy.integrity, &signer)
+                .unwrap();
             mock.put_document(
                 document.message_id,
                 header.group_id,
@@ -10025,8 +10058,13 @@ mod tests {
                 "teagarden-header-v1.tgh",
                 legacy,
             );
-            std::fs::remove_file(owner.paths.base_dir.join(super::super::super::wire_seal::LOCAL_FILE))
-                .unwrap();
+            std::fs::remove_file(
+                owner
+                    .paths
+                    .base_dir
+                    .join(super::super::super::wire_seal::LOCAL_FILE),
+            )
+            .unwrap();
 
             let conn = open_sdo_mount_db(&mut owner).unwrap();
             let builder = portable_mount_builder(&owner, conn);
@@ -10035,6 +10073,26 @@ mod tests {
                 Err(error) => format!("{error:#}"),
             };
             assert!(error.contains("teagarden volume seal"), "{error}");
+
+            // A slot change would publish: it refuses before touching anything.
+            let snapshot = |dir: &std::path::Path| {
+                let mut files = std::collections::BTreeMap::new();
+                for entry in walkdir_files(dir) {
+                    files.insert(entry.clone(), std::fs::read(&entry).unwrap());
+                }
+                files
+            };
+            let before = snapshot(&owner.paths.base_dir);
+            let admin = manager::OwnerAdminLock::acquire(&owner.paths.base_dir).unwrap();
+            let error = prepare_slot_header_update(mock.as_ref(), &owner, &admin)
+                .await
+                .unwrap_err();
+            drop(admin);
+            assert!(
+                format!("{error:#}").contains("teagarden volume seal"),
+                "{error:#}"
+            );
+            assert_eq!(snapshot(&owner.paths.base_dir), before);
 
             // Another computer attached before sealing (no keys there either).
             let other_dir = tempfile::tempdir().unwrap();
@@ -10057,7 +10115,9 @@ mod tests {
             )
             .unwrap()
             .is_none());
-            let error = seal_command(mock.as_ref(), &other, None, None).await.unwrap_err();
+            let error = seal_command(mock.as_ref(), &other, None, None)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains("owner"), "{error:#}");
 
             // The owner seals.
@@ -10105,7 +10165,9 @@ mod tests {
                 .unwrap();
 
             // The other computer now fetches the keys without the password.
-            let fetched = seal_command(mock.as_ref(), &other, None, None).await.unwrap();
+            let fetched = seal_command(mock.as_ref(), &other, None, None)
+                .await
+                .unwrap();
             assert!(fetched.contains("Fetched"), "{fetched}");
             let keys = super::super::super::wire_seal::load(
                 &other.paths.base_dir,
@@ -10114,10 +10176,12 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            let published =
-                super::super::super::wire_seal::from_authenticated_header(&sealed, &owner.hierarchy)
-                    .unwrap()
-                    .unwrap();
+            let published = super::super::super::wire_seal::from_authenticated_header(
+                &sealed,
+                &owner.hierarchy,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(keys.volume, published.volume);
 
             // A later owner revision cannot drop the seal.
@@ -13459,9 +13523,7 @@ mod tests {
         target_hash: i64,
     ) -> PathBuf {
         let opened = f.open(b"original-password");
-        bind_opened_topic(f.mock.as_ref(), &opened)
-            .await
-            .unwrap();
+        bind_opened_topic(f.mock.as_ref(), &opened).await.unwrap();
         let (_, header, _) = discover_latest_header(
             f.mock.as_ref(),
             opened.config.telegram_group_id,

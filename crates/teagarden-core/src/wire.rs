@@ -159,8 +159,16 @@ impl WireKeys {
         let nonce: [u8; NONCE_LEN] = prefix[..NONCE_LEN].try_into().expect("24 bytes");
         prefix[NONCE_LEN..NONCE_LEN + CHECK_LEN].copy_from_slice(&check(volume, &nonce));
         let wraps = [
-            (PASSWORD_WRAP, self.password.as_ref(), b"password".as_slice()),
-            (RECOVERY_WRAP, self.recovery.as_ref(), b"recovery".as_slice()),
+            (
+                PASSWORD_WRAP,
+                self.password.as_ref(),
+                b"password".as_slice(),
+            ),
+            (
+                RECOVERY_WRAP,
+                self.recovery.as_ref(),
+                b"recovery".as_slice(),
+            ),
             (ROOT_WRAP, self.root.as_ref(), b"root".as_slice()),
         ];
         for (range, key, label) in wraps {
@@ -197,8 +205,16 @@ impl WireKeys {
             }
         }
         let openers = [
-            (PASSWORD_WRAP, self.password.as_ref(), b"password".as_slice()),
-            (RECOVERY_WRAP, self.recovery.as_ref(), b"recovery".as_slice()),
+            (
+                PASSWORD_WRAP,
+                self.password.as_ref(),
+                b"password".as_slice(),
+            ),
+            (
+                RECOVERY_WRAP,
+                self.recovery.as_ref(),
+                b"recovery".as_slice(),
+            ),
             (ROOT_WRAP, self.root.as_ref(), b"root".as_slice()),
         ];
         for (range, key, label) in openers {
@@ -248,6 +264,14 @@ impl WireStream {
         }
     }
 
+    /// Whether inner bytes `[offset, offset + len)` lie within the keystream.
+    /// No document comes near the limit; a larger range is corrupt or hostile.
+    pub fn range_fits(offset: u64, len: u64) -> bool {
+        offset
+            .checked_add(len)
+            .is_some_and(|end| end <= MAX_KEYSTREAM_BYTES)
+    }
+
     /// XOR the keystream into `buf`, where `buf[0]` is inner-document byte
     /// `offset`. Sealing and opening are the same operation. Fails for ranges
     /// beyond the keystream (256 GiB), far above any document.
@@ -288,6 +312,9 @@ pub fn open(keys: &WireKeys, wire: &[u8]) -> Option<Vec<u8>> {
     Some(inner)
 }
 
+/// Bytes an XChaCha20 keystream covers (2^32 blocks of 64 bytes).
+pub const MAX_KEYSTREAM_BYTES: u64 = 1 << 38;
+
 /// Fixed Argon2id cost of the password opener. It cannot be stored on the wire
 /// (that would be plaintext), so it is part of the format and must not follow
 /// the project's default cost if that ever changes.
@@ -319,7 +346,10 @@ pub(crate) fn password_key_with_params(
     location[8..].copy_from_slice(&topic_id.to_le_bytes());
     let salt = blake3::derive_key(PASSWORD_SALT_CONTEXT, &location);
     let stretched = derive_root_key(password, &salt, params)?;
-    Ok(blake3::derive_key(PASSWORD_KEY_CONTEXT, stretched.as_bytes()))
+    Ok(blake3::derive_key(
+        PASSWORD_KEY_CONTEXT,
+        stretched.as_bytes(),
+    ))
 }
 
 /// Derive the recovery-slot opener from the 32 bytes a recovery-slot sentence
@@ -452,12 +482,21 @@ mod tests {
         let keys = member(true);
         let wire = seal(&keys, &inner).unwrap();
         let stream = keys.open_prefix(&wire).unwrap();
-        for (offset, len) in [(0usize, 4usize), (1, 63), (64, 1), (4095, 2), (9_000, 1_000)] {
+        for (offset, len) in [
+            (0usize, 4usize),
+            (1, 63),
+            (64, 1),
+            (4095, 2),
+            (9_000, 1_000),
+        ] {
             let mut part = wire[SEAL_PREFIX_LEN + offset..SEAL_PREFIX_LEN + offset + len].to_vec();
             stream.apply(offset as u64, &mut part).unwrap();
             assert_eq!(part, inner[offset..offset + len]);
         }
         // Beyond the 256 GiB keystream: an error, not a panic.
+        assert!(WireStream::range_fits(MAX_KEYSTREAM_BYTES - 8, 8));
+        assert!(!WireStream::range_fits(MAX_KEYSTREAM_BYTES - 8, 9));
+        assert!(!WireStream::range_fits(u64::MAX, 1));
         assert!(stream.apply(1 << 38, &mut [0u8; 1]).is_err());
         assert!(stream.apply(u64::MAX, &mut [0u8; 1]).is_err());
     }
@@ -482,8 +521,7 @@ mod tests {
         "62fa22749893f5241cdcf966c8b66b3cfa3e47010178fc623a44c97bd9ac2825";
     const KAT_RECOVERY_KEY: &str =
         "a2be9a38d781ad05ae0185e2baa6ce6d4afe888f24f1ff5edc560ffe15f767c6";
-    const KAT_ROOT_KEY: &str =
-        "99ca2bd1a381840a19d983b55ceb7ae5ab4548354eb9d8837d0da55bd559e9e1";
+    const KAT_ROOT_KEY: &str = "99ca2bd1a381840a19d983b55ceb7ae5ab4548354eb9d8837d0da55bd559e9e1";
 
     #[test]
     fn sealed_bytes_carry_no_plaintext_structure() {

@@ -39,9 +39,17 @@ inventory anything else that makes the app identifiable.
   - TDD corrections.
   Not taken (recorded in the TDD): the seal cutoff for unopenable documents,
   a staging-dir option, and a per-intent seal seed (the reasoning is in the TDD).
-- Full `cargo test --workspace --no-fail-fast`: 1444 passed, 0 failed (mock
-  transports only). `cargo clippy --workspace --tests` (with key-rotation):
-  clean.
+- Full `cargo test --workspace --no-fail-fast` at 218ef0c: 1444 passed,
+  0 failed (mock transports only). After the follow-up commit (range check
+  by arithmetic, restore-version gate, slot-change refusal test, header
+  member known answer): telegram + fuse + cli 579 passed, 0 failed; core
+  `wire::` and `header_wire_member` 12 passed. The slot-change refusal test
+  fails with the guard removed. `cargo clippy --workspace --tests` (with
+  key-rotation): clean.
+- Republish, revert and restore-version on an unsealed 1.0.0 volume used to
+  work and now refuse until `teagarden volume seal` has run (named in the
+  CHANGELOG and TDD). Only the slot-change refusal has its own test; the
+  others share `wire_seal::require` and were not exercised end to end.
 
 ## Next actions, in order
 

@@ -576,7 +576,6 @@ impl MockTransport {
         Ok(slice)
     }
 
-
     async fn store_file_source(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),
@@ -697,7 +696,6 @@ impl MockTransport {
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(DownloadResult { data, message_id })
     }
-
 
     fn stored_part_range(&self, id: i64, offset: u64, len: u64) -> Option<Vec<u8>> {
         let messages = self.part_messages.lock().unwrap();
@@ -827,15 +825,14 @@ impl BlockTransport for MockTransport {
         timeout: std::time::Duration,
     ) -> Result<UploadResult> {
         let inner_size = source.size() as usize;
-        let mut result = if self.wire.keys().is_none()
-            && self.plaintext_uploads.load(Ordering::Relaxed)
-        {
-            self.store_file_source(source, filename, timeout).await?
-        } else {
-            let mut wire = self.wire.prepare_source(source)?;
-            self.store_file_source(wire.as_mut(), filename, timeout)
-                .await?
-        };
+        let mut result =
+            if self.wire.keys().is_none() && self.plaintext_uploads.load(Ordering::Relaxed) {
+                self.store_file_source(source, filename, timeout).await?
+            } else {
+                let mut wire = self.wire.prepare_source(source)?;
+                self.store_file_source(wire.as_mut(), filename, timeout)
+                    .await?
+            };
         result.size = inner_size;
         Ok(result)
     }

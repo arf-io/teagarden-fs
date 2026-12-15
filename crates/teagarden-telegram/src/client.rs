@@ -1828,7 +1828,6 @@ impl TelegramClient {
         .await
     }
 
-
     async fn upload_stream(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),

@@ -170,9 +170,11 @@ impl WireState {
                     TelegramError::Download("range offset overflows a sealed document".into())
                 })?;
                 // Check the range before fetching anything.
-                stream
-                    .apply(offset, &mut vec![0u8; len as usize])
-                    .map_err(|e| TelegramError::Download(e.to_string()))?;
+                if !WireStream::range_fits(offset, u64::from(len)) {
+                    return Err(TelegramError::Download(
+                        "range is beyond any sealed document".into(),
+                    ));
+                }
                 let mut bytes = raw(start, len).await?;
                 stream
                     .apply(offset, &mut bytes)
@@ -414,8 +416,7 @@ mod tests {
         let mut source = SliceSource::new(&inner);
         let first = read_all(&mut source);
         // Same durable ids give the same bytes (resumed uploads).
-        let mut again =
-            SliceSource::with_ids(&inner, source.upload_id(), source.publication_id());
+        let mut again = SliceSource::with_ids(&inner, source.upload_id(), source.publication_id());
         assert_eq!(read_all(&mut again), first);
         assert_eq!(state.open_download(7, first.clone()), inner);
         assert!(!wire::is_plaintext_object(&first));
@@ -451,7 +452,10 @@ mod tests {
                 }
             }
         };
-        let head = state.read_range(1, 0, 4, reader(sealed.clone())).await.unwrap();
+        let head = state
+            .read_range(1, 0, 4, reader(sealed.clone()))
+            .await
+            .unwrap();
         assert_eq!(head, inner[..4]);
         for (offset, len) in [(0u64, 20_000u32), (5, 100), (19_990, 50)] {
             let got = state
@@ -462,11 +466,17 @@ mod tests {
             assert_eq!(got, inner[offset as usize..end]);
         }
         assert_eq!(
-            state.read_range(2, 0, 4, reader(legacy.clone())).await.unwrap(),
+            state
+                .read_range(2, 0, 4, reader(legacy.clone()))
+                .await
+                .unwrap(),
             b"TGFV"
         );
         assert_eq!(
-            state.read_range(2, 6, 6, reader(legacy.clone())).await.unwrap(),
+            state
+                .read_range(2, 6, 6, reader(legacy.clone()))
+                .await
+                .unwrap(),
             b"legacy"
         );
         assert_eq!(state.open_download(3, legacy.clone()), legacy);
