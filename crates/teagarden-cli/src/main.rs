@@ -312,7 +312,7 @@ enum VolumeAction {
         #[arg(long, value_name = "NAME")]
         group_name: Option<String>,
         /// A short note to hide in the storage group's description, encrypted
-        /// and written as ordinary-looking sentences (at most 18 bytes). Read
+        /// and written as ordinary-looking sentences (at most 17 bytes). Read
         /// it back with `teagarden group description`. Applies only when this
         /// command creates the group; to change it later use `group
         /// description --set`. If omitted, the description is random text.
@@ -703,7 +703,7 @@ enum GroupAction {
     /// The group's description looks like ordinary sentences. It carries a short
     /// note, encrypted with a key kept in `group.json` on your computers, so
     /// without that key the sentences are all anyone can read. With no options
-    /// this prints the note, read from Telegram. The note holds at most 18 bytes.
+    /// this prints the note, read from Telegram. The note holds at most 17 bytes.
     Description {
         /// Replace the note with TEXT (an empty TEXT clears it). Needs your
         /// Telegram login.

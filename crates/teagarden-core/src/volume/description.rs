@@ -38,16 +38,24 @@
 //!
 //! # Encryption
 //!
-//! The note is encrypted under a 32-byte description key with a synthetic
-//! nonce: the nonce is the first 12 bytes of a keyed BLAKE3 hash of the note,
-//! it doubles as the authentication tag, and ChaCha20 under a second subkey
-//! turns the note into a keystream-masked ciphertext. The key is never used
+//! Every description is exactly [`codec_capacity`] (30) codec bytes, so it is
+//! always six sentences and the codec's own length byte is always 30: the text
+//! shows neither the note's length nor whether there is a note.
+//!
+//! The note is placed in a fixed-size block, `length byte ++ note ++ random
+//! pad`, and the block is encrypted under a 32-byte description key with a
+//! synthetic nonce: the nonce is the first 12 bytes of a keyed BLAKE3 hash of
+//! the whole block (pad included), it doubles as the authentication tag, and
+//! ChaCha20 under a second subkey masks the block. The key is never used
 //! directly: two BLAKE3 `derive_key` contexts give the MAC key and the cipher
-//! key. The same note under the same key always gives the same `tag ++
-//! ciphertext`, so the leading sentences are the same each time (anyone who
-//! sees two texts can tell that the notes are equal); the codec's random filler
-//! only changes the unused bits at the end of the last sentence. The result,
-//! `tag ++ ciphertext`, is the codec's data.
+//! key. Because the pad is random, the same note gives different text each
+//! time. The pad shrinks as the note grows; a note of the longest length has
+//! no pad, so it gives the same text each time. The codec's data is `tag ++
+//! ciphertext`.
+//!
+//! What stays visible: the word lists and templates are fixed, so the text
+//! marks itself as this codec to anyone who has the lists. It hides the note
+//! and its length, not that the codec is in use.
 //!
 //! The word lists are the format. Changing a word makes every description
 //! written with the old list unreadable, so the lists do not change once a
@@ -58,7 +66,7 @@ use std::sync::OnceLock;
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20;
-use rand::{Rng, RngCore};
+use rand::RngCore;
 use subtle::ConstantTimeEq;
 
 use super::description_words::{ADJECTIVES, NOUNS, VERBS};
@@ -219,9 +227,15 @@ pub fn codec_capacity() -> usize {
         .unwrap_or(0)
 }
 
-/// The longest note [`encode_description`] accepts, in bytes of UTF-8.
-pub fn plaintext_capacity() -> usize {
+/// Size of the encrypted block: the codec payload less the tag.
+fn block_len() -> usize {
     codec_capacity().saturating_sub(TAG_LEN)
+}
+
+/// The longest note [`encode_description`] accepts, in bytes of UTF-8: the
+/// block less its length byte.
+pub fn plaintext_capacity() -> usize {
+    block_len().saturating_sub(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -436,10 +450,22 @@ pub fn check_description(plaintext: &str) -> Result<(), DescriptionError> {
     Ok(())
 }
 
-/// The group description text for `plaintext` under `key`.
+/// `length byte ++ note ++ random pad`, [`block_len`] bytes.
+fn note_block(note: &[u8]) -> Vec<u8> {
+    let mut block = Vec::with_capacity(block_len());
+    block.push(note.len() as u8);
+    block.extend_from_slice(note);
+    let pad_start = block.len();
+    block.resize(block_len(), 0);
+    rand::thread_rng().fill_bytes(&mut block[pad_start..]);
+    block
+}
+
+/// The group description text for `plaintext` under `key`: always six
+/// sentences, [`codec_capacity`] codec bytes.
 ///
-/// With `None` the text carries random bytes of a random length, so a group
-/// without a note still has an ordinary-looking description; it cannot be told
+/// With `None` the text carries random bytes, so a group without a note still
+/// has an ordinary-looking description of the same shape; it cannot be told
 /// from an encrypted note without the key, and with the key it reads as "no
 /// note".
 pub fn encode_description(
@@ -449,13 +475,11 @@ pub fn encode_description(
     match plaintext {
         Some(p) => {
             check_description(p)?;
-            encode_bytes(&seal(key, p.as_bytes()))
+            encode_bytes(&seal(key, &note_block(p.as_bytes())))
         }
         None => {
-            let mut rng = rand::thread_rng();
-            let len = rng.gen_range(TAG_LEN + 1..=codec_capacity());
-            let mut random = vec![0u8; len];
-            rng.fill_bytes(&mut random);
+            let mut random = vec![0u8; codec_capacity()];
+            rand::thread_rng().fill_bytes(&mut random);
             encode_bytes(&random)
         }
     }
@@ -472,7 +496,17 @@ pub fn decode_description(
         return Ok(None);
     }
     let sealed = decode_bytes(about)?;
-    Ok(open(key, &sealed).and_then(|p| String::from_utf8(p).ok()))
+    let Some(block) = open(key, &sealed) else {
+        return Ok(None);
+    };
+    if block.len() != block_len() {
+        return Ok(None);
+    }
+    let len = usize::from(block[0]);
+    if len > plaintext_capacity() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(block[1..=len].to_vec()).ok())
 }
 
 #[cfg(test)]
@@ -491,7 +525,7 @@ mod tests {
         // 6 sentences of at most 41 characters (+5 spaces) fit in 255; 7 do
         // not. 6 x 42 bits = 252 bits = 31 bytes, one of them the length.
         assert_eq!(codec_capacity(), 30);
-        assert_eq!(plaintext_capacity(), 18);
+        assert_eq!(plaintext_capacity(), 17);
     }
 
     #[test]
@@ -630,10 +664,10 @@ mod tests {
         let err = encode_description(&key, Some(&note)).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "the description is 19 bytes; the limit is 18 bytes"
+            "the description is 18 bytes; the limit is 17 bytes"
         );
         assert_eq!(check_description(&note).unwrap_err(), err);
-        assert!(check_description(&"x".repeat(18)).is_ok());
+        assert!(check_description(&"x".repeat(17)).is_ok());
     }
 
     #[test]
@@ -659,10 +693,10 @@ mod tests {
             "a",
             "meet at six",
             "snowed in",
-            "olé, 18 bytes!!!",
-            "exactly 18 bytes!!",
+            "olé, 17 bytes!!!",
+            "exactly 17 bytes!",
         ] {
-            assert!(note.len() <= 18, "{note}");
+            assert!(note.len() <= 17, "{note}");
             let text = encode_description(&key, Some(note)).unwrap();
             assert!(text.len() <= ABOUT_LIMIT);
             assert_eq!(
@@ -702,16 +736,82 @@ mod tests {
     }
 
     #[test]
-    fn same_note_and_key_give_the_same_text_and_other_keys_differ() {
+    fn the_same_note_gives_different_text_each_time() {
         let (k1, k2) = (generate_key(), generate_key());
-        let a = encode_description(&k1, Some("same")).unwrap();
-        // The codec's own filler is random, but the filler follows the data, so
-        // everything before the last sentence is deterministic.
-        let b = encode_description(&k1, Some("same")).unwrap();
-        let common = a.split(". ").next().unwrap();
-        assert!(b.starts_with(common));
-        let c = encode_description(&k2, Some("same")).unwrap();
-        assert_ne!(a.split(". ").next(), c.split(". ").next());
+        for note in ["", "a", "same", "twelve bytes"] {
+            let a = encode_description(&k1, Some(note)).unwrap();
+            let b = encode_description(&k1, Some(note)).unwrap();
+            assert_ne!(a, b, "{note:?}");
+            // Different from the very first sentence: the tag covers the pad.
+            assert_ne!(a.split(". ").next(), b.split(". ").next(), "{note:?}");
+            for t in [&a, &b] {
+                assert_eq!(decode_description(&k1, t).unwrap().as_deref(), Some(note));
+            }
+            let c = encode_description(&k2, Some(note)).unwrap();
+            assert_ne!(a.split(". ").next(), c.split(". ").next());
+        }
+    }
+
+    #[test]
+    fn a_note_with_no_room_for_a_pad_is_the_known_exception() {
+        // The longest note fills the block, so nothing varies. Recorded in the
+        // module docs and the TDD; this pins it.
+        let key = generate_key();
+        let note = "x".repeat(plaintext_capacity());
+        let a = encode_description(&key, Some(&note)).unwrap();
+        let b = encode_description(&key, Some(&note)).unwrap();
+        assert_eq!(
+            a.split(". ").take(5).collect::<Vec<_>>(),
+            b.split(". ").take(5).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            decode_description(&key, &a).unwrap().as_deref(),
+            Some(note.as_str())
+        );
+    }
+
+    #[test]
+    fn without_the_key_the_length_is_always_30_whatever_the_note() {
+        let key = generate_key();
+        let mut texts: Vec<String> = Vec::new();
+        for n in 0..=plaintext_capacity() {
+            texts.push(encode_description(&key, Some(&"n".repeat(n))).unwrap());
+        }
+        for _ in 0..20 {
+            texts.push(encode_description(&key, None).unwrap());
+        }
+        for text in texts {
+            // No key: the public codec alone gives the length byte and the data.
+            let bytes = decode_bytes(&text).unwrap();
+            assert_eq!(bytes.len(), 30, "{text}");
+            assert_eq!(bytes.len(), codec_capacity());
+            // The length byte is the constant 30: read it from the raw bits.
+            let sentences = text.matches('.').count();
+            assert_eq!(sentences, 6, "{text}");
+            assert!(text.len() <= ABOUT_LIMIT);
+        }
+    }
+
+    #[test]
+    fn a_17_byte_note_works_and_18_is_refused_clearly() {
+        let key = generate_key();
+        let note = "seventeen bytes!!";
+        assert_eq!(note.len(), 17);
+        let text = encode_description(&key, Some(note)).unwrap();
+        assert_eq!(
+            decode_description(&key, &text).unwrap().as_deref(),
+            Some(note)
+        );
+        let err = encode_description(&key, Some("eighteen bytes!!!!!")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the description is 19 bytes; the limit is 17 bytes"
+        );
+        let err = encode_description(&key, Some(&"y".repeat(18))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the description is 18 bytes; the limit is 17 bytes"
+        );
     }
 
     #[test]
@@ -724,7 +824,7 @@ mod tests {
             assert_eq!(decode_description(&key, &text).unwrap(), None);
             lengths.insert(text.len());
         }
-        assert!(lengths.len() > 10, "text length varies");
+        assert!(lengths.len() > 5, "text length varies");
         assert_eq!(decode_description(&key, "").unwrap(), None);
     }
 

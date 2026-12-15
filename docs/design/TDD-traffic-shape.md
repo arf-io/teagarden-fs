@@ -140,27 +140,40 @@ carries 2 + 5 x 8 = 42 bits:
   plurals read as English.
 - Payload: `[length byte] ++ data`, most significant bit first, over as many
   sentences as it needs; the unused bits of the last sentence are random filler.
+  The description layer always passes 30 bytes, so the length byte is 30; the
+  codec itself carries any length up to 30.
 - Capacity: the encoder promises that any payload fits in 255 characters, so
   the bound comes from the longest word of each list: the longest sentence is
   41 characters (template 2), six sentences are at most 251 characters, seven
   could reach 293. Six sentences hold 252 bits, which is **30 bytes** of codec
   payload after the length byte. Typical text is shorter than the bound.
-- Encryption: plaintext, tag and ciphertext. Two BLAKE3 `derive_key` subkeys
-  of the 32-byte description key (MAC and cipher). The tag is the first 12 bytes
-  of keyed BLAKE3 of the plaintext; it is the nonce of ChaCha20 (IETF) under
-  the cipher subkey, and it is checked in constant time on decrypt. The codec
-  payload is `tag ++ ciphertext`, so the longest description is **18 bytes**
-  (30 - 12). A longer one is refused with "the description is N bytes; the
-  limit is 18 bytes", before Telegram is contacted.
-- The same note and key give the same payload, so the leading sentences repeat
-  and show that two notes are equal; only the unused bits at the end of the
-  last sentence are random. An 8-byte note fills four sentences exactly, so its
-  text is identical each time: `set_group_about` treats Telegram's
-  `CHAT_ABOUT_NOT_MODIFIED` as success. The number of sentences shows a note's
-  length to within about 5 bytes; descriptions are not padded to one length.
-- No description: the codec carries 13 to 30 random bytes. Reading with the
-  key, they fail the tag check, which the CLI reports as "no description is
-  set"; the same report covers a wrong key and edited text.
+- Fixed length: a description is always exactly 30 codec bytes, so it is
+  always six sentences and the codec's length byte is the constant 30. A reader
+  with the public word lists and no key sees the same length for every note and
+  for no note at all.
+- Encryption: the note goes in a fixed 18-byte block, `length byte ++ note ++
+  random pad`. Two BLAKE3 `derive_key` subkeys of the 32-byte description key
+  (MAC and cipher). The tag is the first 12 bytes of keyed BLAKE3 of the whole
+  block, pad included; it is the nonce of ChaCha20 (IETF) under the cipher
+  subkey, and it is checked in constant time on decrypt. The codec payload is
+  `tag ++ ciphertext` (12 + 18 = 30), so the longest note is **17 bytes**. A
+  longer one is refused with "the description is N bytes; the limit is 17
+  bytes", before Telegram is contacted.
+- Equal notes: the pad is random and covered by the tag, so the same note gives
+  different text each time (setting the same note again changes the text). The
+  pad is 17 minus the note's length bytes long, so a 17-byte note has none and
+  its text repeats exactly, and a 16-byte note has a one-byte pad (256
+  variants). Those notes can show equality across texts. `set_group_about`
+  still treats Telegram's `CHAT_ABOUT_NOT_MODIFIED` as success for the repeat
+  case.
+- No description: the codec carries 30 random bytes. Reading with the key, they
+  fail the tag check, which the CLI reports as "no description is set"; the same
+  report covers a wrong key and edited text.
+- Residual: the word lists and templates are fixed and public to anyone who has
+  this source, so the text still marks itself as this codec. The design hides
+  the note and its length, not that the codec is in use. Changing that would
+  mean per-identity word orders or templates, which the frozen format does not
+  have.
 - Key: 32 random bytes as hex in `group.json` (`description_key`, absent from
   older files, which still load). Made when the group is created and saved in
   the same write as the group id; made on first `group description --set` for

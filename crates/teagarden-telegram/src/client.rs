@@ -1020,7 +1020,7 @@ impl TelegramClient {
             .map(|_| ())
             .or_else(|e| {
                 // Setting the text the group already has is not a failure
-                // (a short note makes the same text every time).
+                // (a note with no room for a pad makes the same text every time).
                 if is_about_not_modified(&e.to_string()) {
                     Ok(())
                 } else {
