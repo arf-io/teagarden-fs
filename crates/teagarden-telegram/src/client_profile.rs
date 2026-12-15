@@ -719,8 +719,10 @@ mod tests {
             system_lang_code: Some("de".into()),
             lang_code: Some("fr".into()),
         };
-        let applied =
-            ClientProfile::load_or_create_with(&path, &overrides, || unreachable!()).unwrap();
+        let applied = ClientProfile::load_or_create_with(&path, &overrides, || {
+            panic!("the detector must not run when a profile is stored")
+        })
+        .unwrap();
         assert_eq!(applied.device_model, "Studio Laptop");
         assert_eq!(applied.system_version, "Debian 12");
         assert_eq!(applied.app_version, "3.4.5");
@@ -738,11 +740,16 @@ mod tests {
             lang_code: Some("it".into()),
             ..ClientProfileOverrides::default()
         };
-        let partial = ClientProfile::load_or_create_with(&path, &one, || unreachable!()).unwrap();
+        let partial = ClientProfile::load_or_create_with(&path, &one, || {
+            panic!("the detector must not run when a profile is stored")
+        })
+        .unwrap();
         assert_eq!(partial.device_model, generated.device_model);
         assert_eq!(partial.lang_code, "it");
-        let back =
-            ClientProfile::load_or_create_with(&path, &no_overrides(), || unreachable!()).unwrap();
+        let back = ClientProfile::load_or_create_with(&path, &no_overrides(), || {
+            panic!("the detector must not run when a profile is stored")
+        })
+        .unwrap();
         assert_eq!(back, generated);
 
         // Overrides given on the very first login shape what is sent but not

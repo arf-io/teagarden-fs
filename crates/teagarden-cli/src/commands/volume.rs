@@ -9675,8 +9675,9 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
     // so the most we can do is say so. Warn only: the bot still works.
     if let Some(reason) = teagarden_telegram::bot_identity::username_warning(&me.username) {
         eprintln!(
-            "warning: {reason}. Group members and Telegram can see it. Rename the bot's \
-             username in @BotFather (/setusername) to an ordinary one before relying on it."
+            "warning: {reason}. Group members and Telegram can see it, and a bot's username \
+             cannot be changed. To avoid it, create a new bot in @BotFather with an ordinary \
+             username and add that one instead."
         );
     }
 

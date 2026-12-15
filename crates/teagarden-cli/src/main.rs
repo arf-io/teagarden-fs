@@ -613,7 +613,8 @@ enum VolumeAction {
     /// from the command line, and is never printed. A username that contains
     /// "teagarden", "storage", "relay", "vault" or "sync", or looks like
     /// adjective_noun_number_bot, produces a warning: the username is chosen
-    /// in @BotFather and cannot be changed here.
+    /// in @BotFather and cannot be changed afterwards. Running the command
+    /// again for a bot that is already added updates its title and name.
     /// A bot serves legacy and block transport volumes in the group.
     /// TGFV uploads use the user session. Optional: volumes work with your
     /// own login alone.

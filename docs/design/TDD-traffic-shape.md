@@ -159,12 +159,18 @@ Implementation (`crates/teagarden-telegram/src/bot_identity.rs`,
 
 - The title list is 44 ordinary group-admin titles of at most 16 characters
   (none contains "bot", "storage", "relay", "vault" or "sync"); one is drawn
-  for each promotion. Bots that were added earlier keep their empty title.
+  for each promotion. A bot that was added earlier gets a title and a name
+  by running `volume add-bot` again with its token: the invite tolerates an
+  existing membership, the promotion replaces the title, and the recorded
+  token is left as it was.
 - `add_bot` calls `setMyName` after the Telegram login is confirmed and
   before the bot is invited and promoted, so group members never see the
   BotFather name. A `setMyName` failure (for example the Bot API's rate
-  limit) stops the command before anything has changed in the group; running
-  it again is safe. "Leave its description empty" is read as: no
+  limit on name changes) stops the command before anything has changed in
+  the group. A rerun, which is also how an existing bot is updated, works
+  once the Bot API accepts another name change; until then it fails at the
+  same step. Skipping the call when `getMyName` already returns a name from
+  our lists would avoid that, and is not built. "Leave its description empty" is read as: no
   `setMyDescription` or `setMyShortDescription` call.
 - The username warning is advisory and never stops the command. Usernames
   are compared in lower case.

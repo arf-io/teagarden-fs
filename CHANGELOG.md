@@ -39,9 +39,8 @@
   to the session file and reused at every later login. Any field can be
   replaced with `TEAGARDEN_CLIENT_DEVICE_MODEL`, `_SYSTEM_VERSION`,
   `_APP_VERSION`, `_SYSTEM_LANG_CODE` and `_LANG_CODE`. TeaGarden does not
-  present itself as an official Telegram client. Sessions that already exist
-  keep their old entry in Telegram's list until you log in again. See
-  docs/design/TDD-traffic-shape.md.
+  present itself as an official Telegram client. The language-pack field is
+  sent empty, as grammers sends it. See docs/design/TDD-traffic-shape.md.
 - `teagarden volume add-bot` gives each storage bot an ordinary administrator
   title (for example "Coordinator" or "Scribe", drawn at random; it used to be
   empty) and, through the Bot API `setMyName`, a random human-style display
@@ -49,8 +48,10 @@
   The command warns when the bot's username contains "teagarden", "storage",
   "relay", "vault" or "sync", or has the shape `adjective_noun_number_bot`;
   usernames are chosen in @BotFather and cannot be changed through the API.
-  Bots added earlier keep their empty title and name until they are removed
-  and added again.
+  For a bot added earlier, run `volume add-bot` again with the same token: it
+  changes the title and the name and leaves the recorded token as it was.
+  Telegram limits how often a bot's name can be changed, so a second run soon
+  after the first can be refused at the name step; run it again later.
 
 ## 1.0.0
 
