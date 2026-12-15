@@ -13,6 +13,8 @@
 pub mod bot_api;
 /// Real grammers-backed Telegram client and the `BlockTransport` trait.
 pub mod client;
+/// The client identity sent in `initConnection`, stored once per installation.
+pub mod client_profile;
 /// Error type and `Result` alias for the transport layer.
 pub mod error;
 mod session;

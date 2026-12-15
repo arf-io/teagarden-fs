@@ -514,11 +514,22 @@ impl TelegramClient {
                 .map_err(|e| TelegramError::Session(format!("open SQLite session: {e}")))?,
         );
         *self.session.lock().await = Some(Arc::clone(&session));
+        // One profile per installation, stored beside the session and reused at
+        // every login. This is the only sender pool: the part client and the
+        // main client below share its handle, so both send this identity.
+        let profile = crate::client_profile::ClientProfile::load_or_create(
+            &self.config.session_path,
+            &self.config.client_profile,
+        )?;
         let SenderPool {
             runner,
             updates,
             handle,
-        } = SenderPool::new(session, self.config.api_id);
+        } = SenderPool::with_configuration(
+            session,
+            self.config.api_id,
+            profile.connection_params(),
+        );
         let part_client = Client::with_configuration(
             handle.clone(),
             ClientConfiguration {

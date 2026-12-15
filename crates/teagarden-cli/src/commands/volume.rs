@@ -4047,6 +4047,7 @@ pub(crate) async fn connect_user_session() -> Result<TelegramClient> {
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -5440,6 +5441,7 @@ pub(crate) async fn mount_in(
                 api_hash,
                 session_path: session_file_path().to_string_lossy().to_string(),
                 channel_ref,
+                client_profile: super::utils::client_profile_overrides(),
                 ..Default::default()
             };
 
@@ -6952,6 +6954,7 @@ async fn connect_restore_transport(channel_ref: ChannelRef) -> Result<Arc<dyn Bl
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -7720,6 +7723,7 @@ async fn revert_in(
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -9270,6 +9274,7 @@ async fn connect_volume_remote(channel_ref: ChannelRef) -> Result<Arc<dyn Volume
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -9672,6 +9677,7 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;

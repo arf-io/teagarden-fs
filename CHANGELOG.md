@@ -31,6 +31,17 @@
   restore opens sealed snapshots.
 - Header discovery skips topic documents that are not valid headers instead of
   failing.
+- TeaGarden no longer identifies as the grammers library in Telegram's session
+  list. It sends a device model taken from the computer ("MacBook Pro", "Mac
+  mini", the DMI product name on Linux, or "Desktop"), the operating system and
+  version, TeaGarden's own version and the system language. The profile is
+  created at the first login, stored as `client-profile.json` (mode 0600) next
+  to the session file and reused at every later login. Any field can be
+  replaced with `TEAGARDEN_CLIENT_DEVICE_MODEL`, `_SYSTEM_VERSION`,
+  `_APP_VERSION`, `_SYSTEM_LANG_CODE` and `_LANG_CODE`. TeaGarden does not
+  present itself as an official Telegram client. Sessions that already exist
+  keep their old entry in Telegram's list until you log in again. See
+  docs/design/TDD-traffic-shape.md.
 
 ## 1.0.0
 

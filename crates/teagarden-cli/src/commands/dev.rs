@@ -223,6 +223,7 @@ async fn real_transport_for(channel_ref: ChannelRef) -> Result<Arc<TelegramClien
             .to_string_lossy()
             .to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(cfg);
@@ -290,6 +291,7 @@ pub async fn create(
             .to_string_lossy()
             .to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let boot = TelegramClient::new(boot_cfg);

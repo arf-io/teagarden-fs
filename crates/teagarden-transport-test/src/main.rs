@@ -114,6 +114,7 @@ async fn main() -> Result<()> {
             access_hash,
             topic_id,
         }),
+        client_profile: teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
     };
 
     let client = Arc::new(TelegramClient::new(config));

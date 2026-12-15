@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
             access_hash: group_hash,
             topic_id,
         }),
+        client_profile: teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
     };
 
     // ── Phase 1: create a throwaway topic (config.channel_ref is immutable, so
