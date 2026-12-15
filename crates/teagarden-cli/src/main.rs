@@ -320,7 +320,7 @@ enum VolumeAction {
         #[arg(long, value_name = "HEX")]
         owner_public_key: Option<String>,
     },
-    /// Seal what a volume sends to Telegram (volumes created before 1.1).
+    /// Seal what a volume sends to Telegram (volumes created with 1.0.0).
     ///
     /// On the owner's computer this gives the volume its wire-seal keys and
     /// publishes them in the sealed header; on any other computer it fetches

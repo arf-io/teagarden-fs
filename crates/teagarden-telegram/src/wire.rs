@@ -184,6 +184,15 @@ impl WireState {
             .cloned()
     }
 
+    /// Drop what is known about a message's seal, for a message whose bytes
+    /// were replaced.
+    pub fn forget(&self, message_id: i64) {
+        self.streams
+            .lock()
+            .expect("wire stream cache")
+            .remove(&message_id);
+    }
+
     fn remember(&self, message_id: i64, stream: Option<WireStream>) {
         let mut streams = self.streams.lock().expect("wire stream cache");
         if streams.len() >= STREAM_CACHE_LIMIT && !streams.contains_key(&message_id) {

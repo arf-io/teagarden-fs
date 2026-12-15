@@ -4430,6 +4430,18 @@ mod tests {
         );
     }
 
+    /// What Telegram receives: the transport replaces every label with a
+    /// random UUIDv4 and no extension.
+    fn assert_wire_name(name: &str) {
+        assert_eq!(name.len(), 36, "wire name {name:?} is not a UUID");
+        assert!(!name.contains('.'), "wire name {name:?} has an extension");
+        assert_eq!(
+            uuid::Uuid::parse_str(name).map(|id| id.get_version_num()).ok(),
+            Some(4),
+            "wire name {name:?} is not a random UUID"
+        );
+    }
+
     #[test]
     fn upload_names_are_random_12_hex_without_extension() {
         let names: std::collections::HashSet<String> =
@@ -4452,7 +4464,7 @@ mod tests {
         d.checkpoint().await.unwrap();
         assert!(t.message_count() >= 2); // ≥1 segment + the head
 
-        // (1) filenames: 12 random hex characters, no role marker, no id, no extension
+        // (1) filenames: random UUIDs, no role marker, no id, no extension
         let names = t.uploaded_filenames();
         assert!(!names.is_empty());
         for name in &names {
@@ -4461,7 +4473,7 @@ mod tests {
             assert!(!lower.contains("head"), "filename leaks role: {name}");
             assert!(!lower.contains("dev"), "filename leaks role: {name}");
             assert!(!lower.ends_with(".bin"), "filename leaks format: {name}");
-            assert_upload_name(name);
+            assert_wire_name(name);
         }
 
         // (2) document BODIES: no plaintext format magics anywhere. (ASCII magics
@@ -4860,7 +4872,7 @@ mod tests {
         assert_eq!(rep.compacted, vec![1]);
 
         for name in t.uploaded_filenames() {
-            assert_upload_name(&name);
+            assert_wire_name(&name);
         }
         for mid in 1..=1000i64 {
             if let Some(body) = t.get_raw(mid) {

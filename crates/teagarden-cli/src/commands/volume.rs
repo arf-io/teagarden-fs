@@ -1200,6 +1200,9 @@ pub(crate) async fn create_command(
 
         let recovery_secret = super::wire_seal::sentence_secret(pc.recovery_sentence.as_str())
             .context("decode the new recovery sentence for the wire seal")?;
+        #[cfg(test)]
+        tests::CREATED_RECOVERY_SENTENCE
+            .with(|slot| *slot.borrow_mut() = Some(pc.recovery_sentence.as_str().to_owned()));
         let seal = super::wire_seal::SealKeys::generate(
             password.as_bytes(),
             Some(&recovery_secret),
@@ -9733,6 +9736,383 @@ fn harden_process() {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Test seam: the recovery sentence the last protected create printed.
+        pub(super) static CREATED_RECOVERY_SENTENCE: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// End-to-end checks that nothing a volume sends to Telegram is readable
+    /// or named after the product, over the mock transport.
+    mod wire_acceptance {
+        use super::*;
+
+        fn is_uuid_name(name: &str) -> bool {
+            name.len() == 36 && !name.contains('.') && uuid::Uuid::parse_str(name).is_ok()
+        }
+
+        /// Byte strings that must never appear in anything uploaded.
+        fn forbidden(opened: &manager::OpenVolumeResult) -> Vec<(String, Vec<u8>)> {
+            let volume_id = opened.config.volume_id;
+            let mut list = vec![
+                ("volume uuid".into(), volume_id.to_string().into_bytes()),
+                ("volume uuid hex".into(), volume_id.simple().to_string().into_bytes()),
+                ("volume uuid raw".into(), volume_id.as_bytes().to_vec()),
+                ("salt hex".into(), hex::encode(opened.config.salt).into_bytes()),
+                ("teagarden".into(), b"teagarden".to_vec()),
+                ("TGHD".into(), b"TGHD".to_vec()),
+                ("TGFV".into(), b"TGFV".to_vec()),
+                ("TGKU".into(), b"TGKU".to_vec()),
+                ("TGFE".into(), b"TGFE".to_vec()),
+                ("json member".into(), b"\"volume_id\"".to_vec()),
+                ("json object".into(), b"{\"format\"".to_vec()),
+            ];
+            if let Some(owner) = &opened.config.sdo_owner_public_key {
+                list.push(("owner key".into(), owner.as_bytes().to_vec()));
+            }
+            let group = opened.config.telegram_group_id.to_string();
+            if group.len() >= 6 {
+                list.push(("group id".into(), group.into_bytes()));
+            }
+            list
+        }
+
+        /// Every document in the topic is UUID-named, carries none of the
+        /// forbidden strings, and shares no nonce with another.
+        async fn assert_topic_opaque(mock: &MockTransport, opened: &manager::OpenVolumeResult) {
+            for name in mock.uploaded_filenames() {
+                assert!(is_uuid_name(&name), "upload named {name:?}");
+            }
+            let documents = mock
+                .list_topic_documents(
+                    opened.config.telegram_group_id,
+                    opened.config.telegram_topic_id,
+                    None,
+                    1000,
+                )
+                .await
+                .unwrap();
+            assert!(!documents.is_empty());
+            let forbidden = forbidden(opened);
+            let mut nonces = std::collections::HashSet::new();
+            for document in documents {
+                assert!(is_uuid_name(&document.filename), "listed as {:?}", document.filename);
+                let raw = mock.get_raw(document.message_id).unwrap();
+                for (what, needle) in &forbidden {
+                    assert!(
+                        !raw.windows(needle.len()).any(|w| w == needle.as_slice()),
+                        "document {} carries the {what} in clear",
+                        document.message_id
+                    );
+                }
+                assert!(
+                    nonces.insert(raw[..24].to_vec()),
+                    "two documents share a seal nonce"
+                );
+            }
+        }
+
+        async fn create(
+            mock: &MockTransport,
+            cfg: &std::path::Path,
+            volumes: &std::path::Path,
+            protected: bool,
+        ) -> manager::OpenVolumeResult {
+            let (id, _) = create_command(
+                mock,
+                &cfg.join("group.json"),
+                volumes,
+                "wire-acceptance",
+                "original-password",
+                None,
+                protected,
+                None,
+            )
+            .await
+            .unwrap();
+            teagarden_mfa::unlock::open_volume(
+                &id,
+                &teagarden_mfa::unlock::UnlockInputs {
+                    password: Some(b"original-password"),
+                    ..Default::default()
+                },
+                volumes,
+            )
+            .unwrap()
+        }
+
+        async fn upload_file_object(mock: &MockTransport, opened: &manager::OpenVolumeResult) {
+            let (_, header, header_wire) = discover_latest_header(
+                mock,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+                &opened.hierarchy.integrity,
+                opened.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut metadata =
+                legacy_v2_logical_metadata(&teagarden_core::sdo::SdoObjectMetadata::test_fixture());
+            metadata.path = Some("notes/secret-plan.txt".into());
+            metadata.size = 11;
+            let object = teagarden_core::sdo::SdoFileObjectV3::encode(
+                header.volume_id,
+                0,
+                &opened.hierarchy.meta,
+                metadata,
+                b"hello world",
+            )
+            .unwrap();
+            let object =
+                teagarden_core::sdo::ObjectEnvelope::seal(&object, &header_wire, &opened.hierarchy)
+                    .unwrap();
+            let mut source = teagarden_telegram::transfer::SliceSource::with_ids(&object, 7, 9);
+            mock.upload_file_source(
+                &mut source,
+                "teagarden-file-v3.tgf",
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_new_volume_sends_nothing_readable_and_attaches_with_each_credential() {
+            for protected in [false, true] {
+                let volumes = tempfile::tempdir().unwrap();
+                let cfg = tempfile::tempdir().unwrap();
+                let mock = Arc::new(MockTransport::new_unbound());
+                let owner = create(mock.as_ref(), cfg.path(), volumes.path(), protected).await;
+                let keys = super::super::super::wire_seal::load(
+                    &owner.paths.base_dir,
+                    &owner.hierarchy.wrapping,
+                    owner.config.volume_id,
+                )
+                .unwrap()
+                .expect("create stores the wire-seal keys");
+                assert_eq!(keys.recovery.is_some(), protected);
+                upload_file_object(mock.as_ref(), &owner).await;
+                assert_topic_opaque(mock.as_ref(), &owner).await;
+
+                // The header is sealed, yet carries the keys to members.
+                let (_, header, _) = discover_latest_header(
+                    mock.as_ref(),
+                    owner.config.telegram_group_id,
+                    owner.config.telegram_topic_id,
+                    &owner.hierarchy.integrity,
+                    owner.config.sdo_owner_public_key.as_deref(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(header.wire.as_ref().unwrap().volume_key, hex::encode(keys.volume));
+
+                // A fresh computer: password attach, and for a protected
+                // volume the recovery sentence too.
+                let mut credentials = vec![(b"original-password".to_vec(), false)];
+                if protected {
+                    let sentence = CREATED_RECOVERY_SENTENCE
+                        .with(|slot| slot.borrow_mut().take())
+                        .expect("protected create records its sentence for tests");
+                    credentials.push((sentence.into_bytes(), true));
+                }
+                for (credential, recovery) in credentials {
+                    // Attach replaces the transport's keys with the
+                    // credential's openers, as on a fresh computer.
+                    mock.clear_channel_binding();
+                    let fresh = tempfile::tempdir().unwrap();
+                    let mut attached = attach_command(
+                        mock.as_ref(),
+                        owner.config.telegram_group_id,
+                        owner.config.telegram_topic_id,
+                        &credential,
+                        recovery,
+                        fresh.path(),
+                        owner.config.sdo_owner_public_key.as_deref(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("attach (recovery={recovery}): {e:#}"));
+                    let stored = super::super::super::wire_seal::load(
+                        &attached.paths.base_dir,
+                        &attached.hierarchy.wrapping,
+                        attached.config.volume_id,
+                    )
+                    .unwrap()
+                    .expect("attach stores the wire-seal keys");
+                    assert_eq!(stored.volume, keys.volume);
+                    // The attached computer sees the sealed file object.
+                    let scan = scan_topic_sdo_objects(
+                        mock.as_ref(),
+                        header.group_id,
+                        header.topic_id,
+                        &header,
+                        &attached.hierarchy,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!scan.records.is_empty(), "the sealed file object is found");
+                    let conn = open_sdo_mount_db(&mut attached).unwrap();
+                    let builder = portable_mount_builder(&attached, conn);
+                    prepare_sdo_mount(mock.clone(), &attached, builder, None)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_volume_without_keys_refuses_to_mount_and_volume_seal_fixes_it() {
+            let volumes = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let mock = Arc::new(MockTransport::new_unbound());
+            let mut owner = create(mock.as_ref(), cfg.path(), volumes.path(), false).await;
+            // Make it look like a 1.0.0 volume: a plaintext header without
+            // `wire`, and no keys on this computer.
+            let (document, mut header, _) = discover_latest_header(
+                mock.as_ref(),
+                owner.config.telegram_group_id,
+                owner.config.telegram_topic_id,
+                &owner.hierarchy.integrity,
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            header.wire = None;
+            let signer = load_owner_capability(&owner.paths.config_path).unwrap();
+            let legacy = header.encode_v2(&owner.hierarchy.integrity, &signer).unwrap();
+            mock.put_document(
+                document.message_id,
+                header.group_id,
+                header.topic_id,
+                "teagarden-header-v1.tgh",
+                legacy,
+            );
+            std::fs::remove_file(owner.paths.base_dir.join(super::super::super::wire_seal::LOCAL_FILE))
+                .unwrap();
+
+            let conn = open_sdo_mount_db(&mut owner).unwrap();
+            let builder = portable_mount_builder(&owner, conn);
+            let error = match prepare_sdo_mount(mock.clone(), &owner, builder, None).await {
+                Ok(_) => panic!("mount must refuse a volume without wire-seal keys"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(error.contains("teagarden volume seal"), "{error}");
+
+            // Another computer attached before sealing (no keys there either).
+            let other_dir = tempfile::tempdir().unwrap();
+            mock.clear_channel_binding();
+            let other = attach_command(
+                mock.as_ref(),
+                header.group_id,
+                header.topic_id,
+                b"original-password",
+                false,
+                other_dir.path(),
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap();
+            assert!(super::super::super::wire_seal::load(
+                &other.paths.base_dir,
+                &other.hierarchy.wrapping,
+                other.config.volume_id
+            )
+            .unwrap()
+            .is_none());
+            let error = seal_command(mock.as_ref(), &other, None, None).await.unwrap_err();
+            assert!(format!("{error:#}").contains("owner"), "{error:#}");
+
+            // The owner seals.
+            let mut owner = teagarden_mfa::unlock::open_volume(
+                &owner.config.volume_id.to_string(),
+                &teagarden_mfa::unlock::UnlockInputs {
+                    password: Some(b"original-password"),
+                    ..Default::default()
+                },
+                volumes.path(),
+            )
+            .unwrap();
+            seal_command(mock.as_ref(), &owner, Some(b"original-password"), None)
+                .await
+                .unwrap();
+            let sealed_header_bytes = {
+                let documents = mock
+                    .list_topic_documents(header.group_id, header.topic_id, None, 100)
+                    .await
+                    .unwrap();
+                let newest = documents.iter().map(|d| d.message_id).max().unwrap();
+                mock.get_raw(newest).unwrap()
+            };
+            assert!(!sealed_header_bytes.windows(4).any(|w| w == b"TGHD"));
+            let (_, sealed, _) = discover_latest_header(
+                mock.as_ref(),
+                header.group_id,
+                header.topic_id,
+                &owner.hierarchy.integrity,
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(sealed.revision > header.revision);
+            assert!(sealed.wire.is_some());
+            let again = seal_command(mock.as_ref(), &owner, Some(b"original-password"), None)
+                .await
+                .unwrap();
+            assert!(again.contains("already sealed"), "{again}");
+            let conn = open_sdo_mount_db(&mut owner).unwrap();
+            let builder = portable_mount_builder(&owner, conn);
+            prepare_sdo_mount(mock.clone(), &owner, builder, None)
+                .await
+                .unwrap();
+
+            // The other computer now fetches the keys without the password.
+            let fetched = seal_command(mock.as_ref(), &other, None, None).await.unwrap();
+            assert!(fetched.contains("Fetched"), "{fetched}");
+            let keys = super::super::super::wire_seal::load(
+                &other.paths.base_dir,
+                &other.hierarchy.wrapping,
+                other.config.volume_id,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(hex::encode(keys.volume), sealed.wire.unwrap().volume_key);
+
+            // A later owner revision cannot drop the seal.
+            let mut dropped = sealed_header_clone(mock.as_ref(), &owner).await;
+            dropped.wire = None;
+            assert!(publish_signed_header_update(
+                mock.as_ref(),
+                &owner.config,
+                &owner.hierarchy,
+                &owner.paths.config_path,
+                owner.config.sdo_header_revision_published,
+                dropped,
+            )
+            .await
+            .is_err());
+        }
+
+        async fn sealed_header_clone(
+            mock: &MockTransport,
+            opened: &manager::OpenVolumeResult,
+        ) -> HeaderDocument {
+            discover_latest_header(
+                mock,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+                &opened.hierarchy.integrity,
+                opened.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+        }
+    }
+
     #[test]
     #[cfg(feature = "key-rotation")]
     fn rotation_key_package_is_decryptable_only_by_the_intended_device() {
@@ -11221,11 +11601,18 @@ mod tests {
                 .list_topic_documents(config.telegram_group_id, topic, None, 100)
                 .await
                 .unwrap();
-            let header_doc = headers
-                .iter()
-                .find(|doc| doc.filename == "teagarden-header-v1.tgh")
-                .expect("volume creation uploads a named portable header");
-            let raw_header = mock.get_raw(header_doc.message_id).unwrap();
+            // The header goes out sealed under a random UUID name.
+            let header_doc = headers.last().expect("volume creation uploads its header");
+            assert!(
+                uuid::Uuid::parse_str(&header_doc.filename).is_ok()
+                    && !header_doc.filename.contains('.'),
+                "header uploaded as {:?}",
+                header_doc.filename
+            );
+            let sealed = mock.get_raw(header_doc.message_id).unwrap();
+            assert!(!sealed.windows(4).any(|w| w == b"TGHD"));
+            assert!(!sealed.windows(id.len()).any(|w| w == id.as_bytes()));
+            let raw_header = mock.get_document(header_doc.message_id).unwrap();
             assert_eq!(&raw_header[..4], b"TGHD");
             let opened = if protected {
                 teagarden_mfa::unlock::open_volume(
@@ -11329,6 +11716,7 @@ mod tests {
         .await?
         .unwrap();
         header.format = 1;
+        header.wire = None;
         header.owner_public_key = None;
         header.key_generation = None;
         mock.put_document(
@@ -14127,6 +14515,7 @@ mod tests {
             forged.revision += 1;
             let bytes = if downgrade {
                 forged.format = 1;
+                forged.wire = None;
                 forged.owner_public_key = None;
                 forged.key_generation = None;
                 forged.encode(&opened.hierarchy.integrity).unwrap()
@@ -14197,6 +14586,7 @@ mod tests {
             forged.revision += 1;
             let bytes = if downgrade {
                 forged.format = 1;
+                forged.wire = None;
                 forged.owner_public_key = None;
                 forged.key_generation = None;
                 forged.encode(&opened.hierarchy.integrity).unwrap()
@@ -14528,10 +14918,13 @@ mod tests {
             .unwrap();
         let newest = pages
             .iter()
-            .filter(|document| document.filename == "teagarden-header-v1.tgh")
+            .filter(|document| {
+                mock.get_document(document.message_id)
+                    .is_some_and(|bytes| bytes.starts_with(b"TGHD"))
+            })
             .max_by_key(|document| document.message_id)
             .unwrap();
-        let bytes = mock.get_raw(newest.message_id).unwrap();
+        let bytes = mock.get_document(newest.message_id).unwrap();
         let header = HeaderDocument::decode(&bytes, &opened.hierarchy.integrity).unwrap();
         assert_eq!(header.format, 2);
         assert_eq!(header.revision, 2);
@@ -14599,8 +14992,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let bytes = mock.get_raw(message_id).unwrap();
+        // The retry publishes exactly the pending header, under a fresh seal.
+        let bytes = mock.get_document(message_id).unwrap();
         assert_eq!(bytes, exact_pending_bytes);
+        assert_ne!(mock.get_raw(message_id).unwrap(), exact_pending_bytes);
         let published = HeaderDocument::decode(&bytes, &opened.hierarchy.integrity).unwrap();
         assert_eq!(published.format, 2);
         assert_eq!(published.revision, 3);
@@ -14684,7 +15079,7 @@ mod tests {
         assert!(cursor >= uploaded);
         let mut announcement_clock = None;
         for id in 1..=100 {
-            if let Some(wire) = mock.get_raw(id) {
+            if let Some(wire) = mock.get_document(id) {
                 if wire.get(..4) == Some(b"TGFV") && wire.get(4..6) == Some(&[3, 0]) {
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
@@ -15420,8 +15815,8 @@ mod tests {
         }
         assert!(header.device_authorities.contains_key(&joined.config.sdo_author_device_id.unwrap()));
         let documents = f.mock.list_topic_documents(header.group_id, header.topic_id, None, 100).await.unwrap();
-        let join_update = documents.iter().filter(|doc| doc.filename == "teagarden-device-handoff-v1.tgk")
-            .filter_map(|doc| decode_device_handoff(&f.mock.get_raw(doc.message_id).unwrap(), header.volume_id, header.owner_public_key.as_deref().unwrap()).ok())
+        let join_update = documents.iter().filter(|doc| f.mock.get_document(doc.message_id).is_some_and(|bytes| bytes.starts_with(b"TGKU")))
+            .filter_map(|doc| decode_device_handoff(&f.mock.get_document(doc.message_id).unwrap(), header.volume_id, header.owner_public_key.as_deref().unwrap()).ok())
             .find(|update| update.installation_id == joined.config.sdo_author_device_id.unwrap()).unwrap();
         let root = unwrap_device_key_update(header.volume_id, &join_update, &join_private).unwrap();
         assert!(root == *current.hierarchy.root.as_bytes());
@@ -15765,7 +16160,10 @@ mod tests {
             .unwrap();
         let handoffs: Vec<_> = documents
             .iter()
-            .filter(|document| document.filename == "teagarden-device-handoff-v1.tgk")
+            .filter(|document| {
+                mock.get_document(document.message_id)
+                    .is_some_and(|bytes| bytes.starts_with(b"TGKU"))
+            })
             .collect();
         assert_eq!(handoffs.len(), devices.len());
         for (installation, pair) in devices {
@@ -15773,7 +16171,7 @@ mod tests {
                 .iter()
                 .map(|document| {
                     decode_device_handoff(
-                        &mock.get_raw(document.message_id).unwrap(),
+                        &mock.get_document(document.message_id).unwrap(),
                         header.volume_id,
                         header.owner_public_key.as_deref().unwrap(),
                     )

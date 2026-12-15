@@ -22,7 +22,7 @@ const LOCAL_AAD: &[u8] = b"teagarden.wire.local.v1";
 pub(crate) const NOT_SEALED: &str = "this volume has no wire-seal keys on this computer, so \
      nothing can be published to Telegram without exposing plaintext framing. Run \
      `teagarden volume seal VOLUME` once: on the owner's computer it seals a volume created \
-     before 1.1; on any other computer it fetches the keys from the sealed header";
+     with 1.0.0; on any other computer it fetches the keys from the sealed header";
 
 /// The keys every member of a sealed volume holds. The root opener is not
 /// stored: each member derives it from the hierarchy root.

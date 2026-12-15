@@ -72,9 +72,8 @@ async fn document_enumeration_is_newest_first_paginated_and_scoped_to_group_and_
 async fn document_upload_failure_is_not_reported_as_success() {
     let transport = MockTransport::new();
     transport.set_fail_uploads_after(0);
-    let err = transport
-        .upload_block(b"TGHD header", "teagarden-header-v1.tgh")
-        .await;
+    // Opaque bytes: a plaintext header is refused before any upload.
+    let err = transport.upload_block(b"opaque document", "header").await;
     assert!(err.is_err());
 }
 
@@ -174,9 +173,8 @@ async fn topic_page_backfill_crosses_the_hundred_message_boundary() {
 async fn stored_document_with_lost_upload_ack_is_still_an_error() {
     let transport = MockTransport::new();
     transport.withhold_upload_acks(1);
-    let err = transport
-        .upload_block(b"TGHD header", "teagarden-header-v1.tgh")
-        .await;
+    // Opaque bytes: a plaintext header is refused before any upload.
+    let err = transport.upload_block(b"opaque document", "header").await;
     assert!(err.is_err());
     assert_eq!(transport.message_count(), 1);
 }

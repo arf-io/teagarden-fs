@@ -275,6 +275,7 @@ impl MockTransport {
         filename: &str,
         data: Vec<u8>,
     ) {
+        self.wire.forget(message_id);
         self.part_messages.lock().unwrap().remove(&message_id);
         self.messages.lock().unwrap().insert(message_id, data);
         self.topic_messages
@@ -490,11 +491,19 @@ impl MockTransport {
     }
 
     /// Returns the raw stored bytes for a message ID, or `None` if absent.
+    /// These are the bytes Telegram holds: sealed when keys were installed.
     pub fn get_raw(&self, message_id: i64) -> Option<Vec<u8>> {
         if let Some(parts) = self.part_messages.lock().unwrap().get(&message_id) {
             return Some(parts.iter().flat_map(|p| p.iter().copied()).collect());
         }
         self.messages.lock().unwrap().get(&message_id).cloned()
+    }
+
+    /// The document a reader with the installed keys sees: the stored bytes,
+    /// opened when they are sealed for these keys.
+    pub fn get_document(&self, message_id: i64) -> Option<Vec<u8>> {
+        self.get_raw(message_id)
+            .map(|raw| self.wire.open_download(message_id, raw))
     }
 }
 
