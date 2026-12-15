@@ -16,10 +16,19 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, RwLock};
 
-use teagarden_core::wire::{self, WireKeys, WireStream, SEAL_PREFIX_LEN};
+use teagarden_core::wire::{
+    self, WireKeys, WireLayout, WireStream, LENGTH_FIELD_LEN, MAX_FRONT_PAD, SEAL_PREFIX_LEN,
+};
 
 use crate::error::{Result, TelegramError};
 use crate::transfer::UploadSource;
+
+/// MIME type of every uploaded document: what Telegram's apps send for a file
+/// whose type they do not recognise.
+pub const DOCUMENT_MIME_TYPE: &str = "application/octet-stream";
+
+/// Largest document the Bot API accepts through `sendDocument` (50 MB).
+pub const BOT_API_DOCUMENT_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// The name every uploaded document carries on the wire: a fresh random UUID,
 /// no extension. The caller's label is never sent.
@@ -30,14 +39,48 @@ pub fn wire_document_name() -> String {
 /// Upper bound on remembered per-message seal classifications.
 const STREAM_CACHE_LIMIT: usize = 4096;
 
+/// What is known about one sealed message: its keystream and inner length.
+#[derive(Clone)]
+struct Opened {
+    stream: WireStream,
+    inner_len: u64,
+}
+
+/// Open the prefix and inner-length field at the start of `head`.
+fn open_head(keys: &WireKeys, head: &[u8]) -> Option<Opened> {
+    let stream = keys.open_prefix(head)?;
+    let inner_len = stream.inner_len(head.get(SEAL_PREFIX_LEN..)?).ok()?;
+    Some(Opened { stream, inner_len })
+}
+
+/// Bytes at the start of a sealed document that hold the prefix, the length
+/// field and the largest front padding.
+const HEAD_LEN: u64 = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + MAX_FRONT_PAD;
+
 /// Installed seal keys plus the per-message classification cache.
 #[derive(Default)]
 pub struct WireState {
     keys: RwLock<Option<Arc<WireKeys>>>,
-    streams: Mutex<HashMap<i64, Option<WireStream>>>,
+    streams: Mutex<HashMap<i64, Option<Opened>>>,
+    /// The transport's document size limit; `None` follows the user-session
+    /// limits (`wire::default_document_cap`).
+    cap: Option<u64>,
 }
 
 impl WireState {
+    /// State for a transport whose documents may not exceed `cap` bytes.
+    pub fn with_document_cap(cap: u64) -> Self {
+        Self {
+            cap: Some(cap),
+            ..Self::default()
+        }
+    }
+
+    fn cap_for(&self, inner_len: u64) -> u64 {
+        self.cap
+            .unwrap_or_else(|| wire::default_document_cap(inner_len))
+    }
+
     /// Install (or replace) the keys for this transport's volume.
     pub fn install(&self, keys: WireKeys) -> Result<()> {
         if !keys.can_open() {
@@ -68,7 +111,7 @@ impl WireState {
                             .into(),
                     ));
                 }
-                let sealed = wire::seal(&keys, data)
+                let sealed = wire::seal(&keys, data, self.cap_for(data.len() as u64))
                     .map_err(|e| TelegramError::Upload(format!("wire seal: {e}")))?;
                 Ok(std::borrow::Cow::Owned(sealed))
             }
@@ -89,7 +132,8 @@ impl WireState {
                 source
                     .begin_sealed()
                     .map_err(|e| TelegramError::Upload(format!("prepare sealed upload: {e}")))?;
-                Ok(Box::new(SealedSource::new(&keys, source)?))
+                let cap = self.cap_for(source.size());
+                Ok(Box::new(SealedSource::new(&keys, source, cap)?))
             }
             None => Ok(Box::new(GuardedSource::new(source))),
         }
@@ -101,13 +145,20 @@ impl WireState {
         let Some(keys) = self.keys() else {
             return raw;
         };
-        match keys.open_prefix(&raw) {
-            Some(stream) => {
-                let mut inner = raw[SEAL_PREFIX_LEN..].to_vec();
-                if stream.apply(0, &mut inner).is_err() {
+        match open_head(&keys, &raw) {
+            Some(opened) => {
+                let start = opened.stream.inner_start();
+                let inner = start.checked_add(opened.inner_len).and_then(|end| {
+                    raw.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+                });
+                // A truncated document is returned as it is; its inner
+                // format's own authentication rejects it.
+                let Some(inner) = inner else { return raw };
+                let mut inner = inner.to_vec();
+                if opened.stream.apply(0, &mut inner).is_err() {
                     return raw;
                 }
-                self.remember(message_id, Some(stream));
+                self.remember(message_id, Some(opened));
                 inner
             }
             None => {
@@ -133,50 +184,63 @@ impl WireState {
         let Some(keys) = self.keys() else {
             return raw(offset, len).await;
         };
-        let stream = match self.cached(message_id) {
+        let opened = match self.cached(message_id) {
             Some(known) => known,
             None if offset == 0 => {
-                // One request covers the seal prefix and the requested start.
-                let want = len.checked_add(SEAL_PREFIX_LEN as u32).ok_or_else(|| {
-                    TelegramError::Download("range too large for a sealed document".into())
-                })?;
+                // One request covers the prefix, the length field, the largest
+                // front padding and the requested start.
+                let want = u32::try_from(HEAD_LEN)
+                    .ok()
+                    .and_then(|head| len.checked_add(head))
+                    .ok_or_else(|| {
+                        TelegramError::Download("range too large for a sealed document".into())
+                    })?;
                 let mut bytes = raw(0, want).await?;
-                let stream = keys.open_prefix(&bytes);
-                self.remember(message_id, stream.clone());
-                return Ok(match stream {
-                    Some(stream) => {
-                        let mut inner = bytes.split_off(SEAL_PREFIX_LEN.min(bytes.len()));
-                        stream
+                let opened = open_head(&keys, &bytes);
+                self.remember(message_id, opened.clone());
+                return match opened {
+                    Some(opened) => {
+                        let start = (opened.stream.inner_start() as usize).min(bytes.len());
+                        let take = (len as u64).min(opened.inner_len) as usize;
+                        let end = (start + take).min(bytes.len());
+                        let mut inner = bytes[start..end].to_vec();
+                        opened
+                            .stream
                             .apply(0, &mut inner)
                             .map_err(|e| TelegramError::Download(e.to_string()))?;
-                        inner
+                        Ok(inner)
                     }
                     None => {
                         bytes.truncate(len as usize);
-                        bytes
+                        Ok(bytes)
                     }
-                });
+                };
             }
             None => {
-                let prefix = raw(0, SEAL_PREFIX_LEN as u32).await?;
-                let stream = keys.open_prefix(&prefix);
-                self.remember(message_id, stream.clone());
-                stream
+                let head = raw(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
+                let opened = open_head(&keys, &head);
+                self.remember(message_id, opened.clone());
+                opened
             }
         };
-        match stream {
-            Some(stream) => {
-                let start = offset.checked_add(SEAL_PREFIX_LEN as u64).ok_or_else(|| {
-                    TelegramError::Download("range offset overflows a sealed document".into())
-                })?;
+        match opened {
+            Some(opened) => {
                 // Check the range before fetching anything.
                 if !WireStream::range_fits(offset, u64::from(len)) {
                     return Err(TelegramError::Download(
                         "range is beyond any sealed document".into(),
                     ));
                 }
+                // Bytes past the inner document are padding: a read there
+                // ends where the document ends, as on an unsealed one.
+                if offset >= opened.inner_len {
+                    return Ok(Vec::new());
+                }
+                let len = u64::from(len).min(opened.inner_len - offset) as u32;
+                let start = opened.stream.inner_start() + offset;
                 let mut bytes = raw(start, len).await?;
-                stream
+                opened
+                    .stream
                     .apply(offset, &mut bytes)
                     .map_err(|e| TelegramError::Download(e.to_string()))?;
                 Ok(bytes)
@@ -195,7 +259,7 @@ impl WireState {
         Ok(())
     }
 
-    fn cached(&self, message_id: i64) -> Option<Option<WireStream>> {
+    fn cached(&self, message_id: i64) -> Option<Option<Opened>> {
         self.streams
             .lock()
             .expect("wire stream cache")
@@ -212,7 +276,7 @@ impl WireState {
             .remove(&message_id);
     }
 
-    fn remember(&self, message_id: i64, stream: Option<WireStream>) {
+    fn remember(&self, message_id: i64, stream: Option<Opened>) {
         let mut streams = self.streams.lock().expect("wire stream cache");
         if streams.len() >= STREAM_CACHE_LIMIT && !streams.contains_key(&message_id) {
             streams.clear();
@@ -236,12 +300,13 @@ pub struct SealedSource<'a> {
     inner: &'a mut (dyn UploadSource + 'a),
     prefix: [u8; SEAL_PREFIX_LEN],
     stream: WireStream,
+    layout: WireLayout,
     position: u64,
 }
 
 impl<'a> SealedSource<'a> {
-    /// Seal `inner` with `keys`.
-    pub fn new(keys: &WireKeys, inner: &'a mut (dyn UploadSource + 'a)) -> Result<Self> {
+    /// Seal `inner` with `keys`, padded within `cap` bytes.
+    pub fn new(keys: &WireKeys, inner: &'a mut (dyn UploadSource + 'a), cap: u64) -> Result<Self> {
         if !keys.can_seal() {
             return Err(TelegramError::Upload(
                 "this computer has only opening keys for the volume's wire seal and \
@@ -259,10 +324,14 @@ impl<'a> SealedSource<'a> {
         let stream = keys
             .open_prefix(&prefix)
             .ok_or_else(|| TelegramError::Upload("wire seal prefix does not open".into()))?;
+        let layout = stream
+            .layout(inner.size(), cap)
+            .map_err(|e| TelegramError::Upload(format!("wire seal: {e}")))?;
         Ok(Self {
             inner,
             prefix,
             stream,
+            layout,
             position: 0,
         })
     }
@@ -274,6 +343,9 @@ impl Read for SealedSource<'_> {
             return Ok(0);
         }
         let prefix_len = SEAL_PREFIX_LEN as u64;
+        if self.position >= self.layout.total_len() {
+            return Ok(0);
+        }
         if self.position < prefix_len {
             let start = self.position as usize;
             let n = out.len().min(SEAL_PREFIX_LEN - start);
@@ -281,10 +353,48 @@ impl Read for SealedSource<'_> {
             self.position += n as u64;
             return Ok(n);
         }
-        let n = self.inner.read(out)?;
-        self.stream
-            .apply(self.position - prefix_len, &mut out[..n])
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let seal_err = |e: teagarden_core::error::CoreError| io::Error::other(e.to_string());
+        // Body regions: length field, front padding, inner, back padding.
+        let body = self.position - prefix_len;
+        let inner_from = LENGTH_FIELD_LEN + self.layout.front;
+        let inner_to = inner_from + self.layout.inner;
+        let body_end = inner_to + self.layout.back;
+        let n = if body < LENGTH_FIELD_LEN {
+            let field = self
+                .stream
+                .length_field(self.layout.inner)
+                .map_err(seal_err)?;
+            let from = body as usize;
+            let n = out.len().min(field.len() - from);
+            out[..n].copy_from_slice(&field[from..from + n]);
+            n
+        } else if (inner_from..inner_to).contains(&body) {
+            let room = out.len().min((inner_to - body) as usize);
+            let n = self.inner.read(&mut out[..room])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upload source ended before its declared size",
+                ));
+            }
+            self.stream
+                .apply_body(body, &mut out[..n])
+                .map_err(seal_err)?;
+            n
+        } else {
+            // Padding: keystream over zeros.
+            let region_end = if body < inner_from {
+                inner_from
+            } else {
+                body_end
+            };
+            let n = out.len().min((region_end - body) as usize);
+            out[..n].fill(0);
+            self.stream
+                .apply_body(body, &mut out[..n])
+                .map_err(seal_err)?;
+            n
+        };
         self.position += n as u64;
         Ok(n)
     }
@@ -292,7 +402,7 @@ impl Read for SealedSource<'_> {
 
 impl UploadSource for SealedSource<'_> {
     fn size(&self) -> u64 {
-        self.inner.size() + SEAL_PREFIX_LEN as u64
+        self.layout.total_len()
     }
     fn upload_id(&self) -> i64 {
         self.inner.upload_id()
@@ -400,8 +510,11 @@ mod tests {
         let state = WireState::default();
         state.install(keys()).unwrap();
         let read_all = |source: &mut SliceSource<'_>| {
-            let mut sealed = SealedSource::new(&keys(), source).unwrap();
-            assert_eq!(sealed.size(), inner.len() as u64 + SEAL_PREFIX_LEN as u64);
+            let mut sealed = SealedSource::new(&keys(), source, wire::MAX_DOCUMENT_LEN).unwrap();
+            let size = sealed.size();
+            let least = inner.len() as u64 + SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN;
+            assert!(size >= least + wire::MIN_TOTAL_PAD, "{size}");
+            assert!(size <= wire::max_sealed_len(inner.len() as u64), "{size}");
             let mut out = Vec::new();
             let mut chunk = vec![0u8; 512 * 1024 + 3];
             loop {
@@ -411,6 +524,7 @@ mod tests {
                 }
                 out.extend_from_slice(&chunk[..n]);
             }
+            assert_eq!(out.len() as u64, size);
             out
         };
         let mut source = SliceSource::new(&inner);
@@ -438,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn range_reads_open_sealed_and_pass_legacy_documents() {
         let inner: Vec<u8> = (0..20_000u32).map(|i| (i * 13) as u8).collect();
-        let sealed = wire::seal(&keys(), &inner).unwrap();
+        let sealed = wire::seal(&keys(), &inner, wire::MAX_DOCUMENT_LEN).unwrap();
         let legacy = b"TGFV\x03\x00legacy body".to_vec();
         let state = WireState::default();
         state.install(keys()).unwrap();
@@ -480,5 +594,36 @@ mod tests {
             b"legacy"
         );
         assert_eq!(state.open_download(3, legacy.clone()), legacy);
+
+        // A first read at a nonzero offset opens the head, then reads the range.
+        for (id, offset) in [(4i64, 777u64), (5, 19_999), (6, 0)] {
+            let got = state
+                .read_range(id, offset, 10, reader(sealed.clone()))
+                .await
+                .unwrap();
+            let end = (offset as usize + 10).min(inner.len());
+            assert_eq!(got, inner[offset as usize..end]);
+        }
+        // Past the inner end there is nothing, not padding.
+        assert!(state
+            .read_range(1, 20_000, 10, reader(sealed.clone()))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_capped_transport_never_sends_more_than_its_limit() {
+        let cap = 100_000u64;
+        let state = WireState::with_document_cap(cap);
+        state.install(keys()).unwrap();
+        let near = vec![7u8; (cap - wire::SEAL_RESERVED_LEN) as usize];
+        for _ in 0..20 {
+            let sealed = state.prepare_upload(&near).unwrap();
+            assert!(sealed.len() as u64 <= cap, "{}", sealed.len());
+            assert_eq!(state.open_download(9, sealed.into_owned()), near);
+        }
+        let over = vec![7u8; cap as usize];
+        assert!(state.prepare_upload(&over).is_err());
     }
 }
