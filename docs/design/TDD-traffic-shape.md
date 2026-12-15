@@ -1,0 +1,178 @@
+# TDD: traffic shape and client identity
+
+Solution-Design: docs/SECURITY_MODEL.md
+
+Status: in progress (December 2026). Follows
+[TDD-wire-seal.md](TDD-wire-seal.md), which made every document's content and
+name opaque. This document covers what an observer can still learn from the
+shape of the traffic and from how the client presents itself, and what
+changes for each.
+
+## Problem
+
+After the wire seal, Telegram and members of the group still see:
+
+1. document sizes that follow content sizes (small files cluster near the
+   7.7 KB TGFE overhead; block-device segments are exactly 8 MiB);
+2. an empty MIME type on every document;
+3. grammers' default connection parameters at every login (device model
+   "<OS> <bitness>", app version "0.10.0", the library's locale defaults);
+4. group titles from one generator, short titles padded with 32 hex
+   characters, and empty descriptions;
+5. bots promoted to administrator with an empty title, named however the
+   user named them in BotFather;
+6. topic polling every 4 s while active and 30 s while idle, one topic per
+   volume, and standalone header documents at policy changes.
+
+The operator's requirement (15 December 2026): every document is randomly
+sized with random padding at both ends; the client does not identify as the
+library; group names vary and carry descriptions that hide an encrypted
+description in English text; bots get real titles and unpredictable names;
+updates arrive by push instead of polling; files may spread over several
+topics.
+
+## 1. Padding (part of the wire seal format)
+
+The seal has not been released, so padding goes into the v1 format instead
+of a later v2.
+
+```text
+offset            length  field
+0                 128     seal prefix (unchanged: nonce, check, three wraps)
+128               8       inner length, little-endian u64     ┐
+136               F       front padding                         │ all XOR the
+136 + F           N       inner document                        │ seal keystream
+136 + F + N       B       back padding                          ┘
+```
+
+- The padding bytes are keystream over zeros: pseudorandom, no extra
+  randomness needed.
+- `F` and `B` come from `keyed BLAKE3(WK, "pad" ‖ nonce)`. `F` depends only on
+  that value, so a reader that has opened the prefix knows `F` and reads any
+  inner range at `136 + F + offset` without another request. `B` also
+  depends on `N` and the size cap. A streamed resume derives the same `F`
+  and `B` from the same seed, so retries stay byte-identical, and the total
+  size is known before the first part is sent.
+- Distribution: `F` is uniform in [0, 16 KiB). The total padding `F + B` is
+  uniform in [16 KiB, 16 KiB + max(64 KiB, N / 8)]. Average overhead:
+  about 48 KiB on small documents, 6.25 % plus 16 KiB on large ones. A 7.7 KB
+  file object goes out as anything from about 24 KB to 88 KB.
+- Cap: the padded document never exceeds the transport's document limit
+  (2,097,152,000 bytes for user sessions, 4,194,304,000 with Premium; the
+  Bot API transport's own limit). `B` shrinks to fit; `F` always fits because
+  the plaintext maxima reserve `8 + 16 KiB` more than before.
+- The 8-byte inner length is encrypted with the rest of the body. Reading a
+  whole document uses it; range reads do not need it.
+
+Block-device segments (`teagarden-dev`) are not sealed today: the block
+device uses an unkeyed transport and reads segment tails. Sealing and
+padding them is a separate step (section 7).
+
+## 2. MIME type
+
+Documents go up as `application/octet-stream`. That is what Telegram Desktop
+and the mobile apps send for a file whose type they do not recognise, and
+Telegram does not process it (no thumbnail, no media conversion). An empty
+MIME type is something ordinary clients do not send. Claiming an image,
+audio or video type would make Telegram try to process the bytes and fail
+visibly. The UUID filename with no extension remains: it is unusual, but the
+operator requires a UUID name.
+
+## 3. Client identity
+
+TeaGarden sets every `initConnection` field itself instead of grammers'
+defaults:
+
+- `device_model`: the host's hardware model name as the operating system
+  reports it (for example "MacBook Pro", "Mac mini", a DMI product name on
+  Linux), falling back to "Desktop".
+- `system_version`: the operating system name and version ("macOS 15.2",
+  "Ubuntu 24.04", "Linux 6.8").
+- `app_version`: the TeaGarden version.
+- `system_lang_code` and `lang_code`: from the system locale, falling back to
+  "en".
+
+The profile is created once per installation, stored next to the session
+(`client-profile.json`, mode 0600) and reused at every login, because a
+profile that changes at each login shows up as a new device each time. Every
+field can be overridden in the configuration. TeaGarden does not present
+itself as an official Telegram client.
+
+Not fixable in code: the session list also shows the application name
+registered for the api_id at my.telegram.org. Only the account owner can
+change it there.
+
+## 4. Groups and topics
+
+- Default group titles come from several templates (word pairs, "The …",
+  possessives, a word and a year, a place and an activity), not one
+  three-word pattern. A title the user types is sent as typed; the
+  32-hex-character suffix for short titles is removed.
+- Topic titles keep their random words; the topic icon colour is chosen at
+  random from Telegram's six topic colours instead of always the default.
+- Group description: an English-looking text that carries an encrypted
+  description. The plaintext (a description the user gives, or nothing) is
+  encrypted under a per-identity description key kept in `group.json`, with a
+  synthetic nonce, and the ciphertext is encoded as sentences from a small
+  grammar: templates such as "Quiet otters gather beside the old harbor at
+  dawn." whose slots each select one of 256 words of the right kind. The
+  template choice also carries bits. Without the key the text reads as odd
+  prose; with it, `teagarden group description` shows the plaintext. The
+  255-character limit allows a short description (about 20 bytes); a longer
+  one is refused with its limit. When there is no description, the text
+  encodes random bytes so every group has one.
+
+## 5. Bots
+
+- Each bot is promoted with a non-empty administrator title (rank, up to 16
+  characters) drawn from a varied list.
+- TeaGarden sets each bot's display name (Bot API `setMyName`) to a random
+  human-style name, and leaves its description empty.
+- The username is chosen in BotFather and cannot be changed through the API.
+  `volume add-bot` warns when it contains "teagarden", "storage", "relay",
+  "vault", "sync" or the old generated `{adjective}_{noun}_{number}_bot`
+  shape.
+- Creating bots automatically through BotFather, as the earlier tgcryptfs
+  did, is a separate later change.
+
+## 6. Updates, headers and topics
+
+- Updates: the user session already opens grammers' update stream and drops
+  it. The watcher reads that stream and wakes on new messages in the volume's
+  topics; a resynchronisation at a random interval of several minutes covers
+  missed updates. The fixed 4 s / 30 s polling goes away.
+- Headers: every file object's TGFE trailer already carries the complete
+  header, so the header travels with every file. With sealing and padding, a
+  standalone header document is indistinguishable from any other document.
+  Standalone headers stay, because header discovery and policy changes made
+  without a file upload depend on them.
+- Topics: a volume may own several topics, and each document goes into one
+  chosen at random, including metadata snapshots and journal deltas. The
+  header records the volume's topics. Discovery, history, journal replay
+  and the watcher read every topic of the volume. This is the largest change
+  here and comes last; it gets its own section in this document when it is
+  built.
+
+## 7. Block-device segments
+
+The block device writes exactly 8 MiB segments through an unkeyed transport
+and reads their tails. To seal and pad them it needs its own wire keys, and
+its tail reads must locate the inner end through the stored inner length.
+Until that is built, block-device segments keep their fixed size; this is a
+known exception to section 1.
+
+## Tests
+
+Each section is tested where it is built:
+
+- padding: known answers, size distribution bounds, the cap, byte-identical
+  resumes, and range reads at random offsets;
+- MIME: the value each transport sends;
+- identity: the parameters passed to the connection;
+- groups: template variety, the description codec round trip and its
+  capacity limit, the absence of the hex suffix;
+- bots: the rank and display name sent;
+- updates: the watcher wakes on a pushed message without waiting for a
+  timer.
+
+Live Telegram is not used by these tests.

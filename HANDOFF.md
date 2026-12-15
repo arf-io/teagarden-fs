@@ -62,9 +62,9 @@ inventory anything else that makes the app identifiable.
 
 ## Pending operator decisions
 
-- Migration of documents already in Telegram: old plaintext headers and file
-  objects stay until deleted. Re-uploading them sealed and deleting the old
-  ones is destructive and was not done.
+- Old plaintext documents: the operator deleted them (15 December 2026).
+  Volumes whose 1.0.0 documents were deleted cannot be attached, sealed or
+  restored from Telegram; only their local directories hold data.
 - Remaining signals (sizes/padding, empty MIME type, grammers InitConnection
   identity, group naming, polling timing): listed in the TDD; each needs its
   own change.

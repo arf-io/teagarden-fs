@@ -226,7 +226,14 @@ These are recorded for the operator to decide on; each needs its own change.
 6. **Structure and timing.** One forum topic per volume, a header document at
    creation and at each policy change, and topic polling every 4 s while
    active and every 30 s while idle (`topic_poller::poll_interval`).
-7. **History.** Plaintext documents uploaded by 1.0.0 remain until migrated.
+7. **History.** Plaintext documents uploaded by 1.0.0 remain until deleted.
+   The operator deleted theirs on 15 December 2026. A 1.0.0 volume whose
+   header and file documents were deleted cannot be attached, sealed or
+   restored from Telegram any more; only its local volume directory holds
+   its data.
+
+The traffic-shape signals (1 to 6) are addressed in
+[TDD-traffic-shape.md](TDD-traffic-shape.md).
 
 ## Tests
 
