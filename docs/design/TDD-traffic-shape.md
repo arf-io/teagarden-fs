@@ -256,12 +256,132 @@ Implementation (`crates/teagarden-telegram/src/bot_identity.rs`,
   standalone header document is indistinguishable from any other document.
   Standalone headers stay, because header discovery and policy changes made
   without a file upload depend on them.
-- Topics: a volume may own several topics, and each document goes into one
-  chosen at random, including metadata snapshots and journal deltas. The
-  header records the volume's topics. Discovery, history, journal replay
-  and the watcher read every topic of the volume. This is the largest change
-  here and comes last; it gets its own section in this document when it is
-  built.
+- Topics: a volume may own several topics, and each file object, metadata
+  snapshot and journal delta goes into one chosen at random. The design is in
+  "Several topics per volume" below.
+
+### Several topics per volume (`feat/multi-topic`)
+
+The operator's request (15 December 2026): "One topic per volume makes it easy
+to parse. but I mean we can have multiple topics, and the files can go into any
+one of the topics randomly, along with the rebuildable journal/sqldb that can
+be used to recover a drive from the remote."
+
+**Home topic.** `VolumeConfig.telegram_topic_id` stays the volume's home topic.
+`volume attach GROUP_ID:TOPIC_ID` names it. Headers (TGHD, standalone) and the
+password and key derivations stay bound to it: `wire::password_key` is salted
+by `(group_id, home topic)`, `derive_hierarchy_v1` takes the home topic, and
+`discover_latest_header` reads only the home topic. Headers are sealed and
+padded, so a header in the home topic looks like every other document. The
+other documents of a volume (file objects, snapshots, deltas, device handoffs)
+may be in any topic of the set; nothing in their seal names the topic they sit
+in, so they open wherever they are.
+
+**Topic set.**
+- Header member `extra_topics` (TGHD, both formats): the topic ids other than
+  home, strictly ascending, each greater than 1 (General is never a volume
+  topic), none equal to home, at most 16. The strict order is the canonical
+  form, so the same set always encodes to the same bytes and a pending header
+  revision is retried only with unchanged bytes. The member is absent when
+  empty (`skip_serializing_if`), so a volume with no extra topics produces
+  exactly the header bytes it did before this change.
+- Config field `extra_topic_ids` in `volume.json`, same rule: absent when
+  empty. `compute_config_integrity` hashes the serialized config, so an
+  always-present field would change the MAC of every existing config and lock
+  old volumes out. A test opens a literal config JSON written before this
+  change.
+- A header without the member means "home topic only". Headers decode with
+  `deny_unknown_fields`, so a binary older than this change cannot attach a
+  volume that has extra topics. It fails to parse the header; it does not read
+  a partial volume.
+- `require_policy_successor`: the new set must contain every topic of the
+  previous set. A replayed older header cannot make readers stop reading a
+  topic that still holds data. Topics may be added later by publishing a new
+  header; none can be dropped.
+- `volume create` draws 1 to 3 extra topics at random and creates each with
+  `allocate_topic` (random title, random icon colour). The set is written to
+  the config before the first header is built, so the first header already
+  carries it. `volume delete` deletes every topic of the set.
+- Attach reads the header from the home topic, takes the set from the
+  authenticated header, then scans all topics. The set goes into the new local
+  config.
+
+**Writes.** Each transport holds an upload topic set, installed by the CLI
+with the same call that installs the wire keys (`set_upload_topics`). Without
+a set a transport uploads to its one selected topic, as before, so devices and
+old volumes are unchanged. With a set:
+- `upload_block`, `upload_file_object`, `upload_file_source` and
+  `sync_metadata` choose a topic uniformly at random from the set for each
+  upload (file objects, metadata snapshots and journal deltas).
+- `upload_home` is a separate method, for documents that must be in the home
+  topic: standalone headers. Its default is `upload_block`; transports with a
+  set override it. The choice is by method, never by the filename label, which
+  is for logs only.
+- MTProto sends use `top_msg_id`/`reply_to_msg_id` of the chosen topic; Bot API
+  posts use it as `message_thread_id`. The chooser sits in each transport, so a
+  `MultiTransport` forwards the set to every session and each session picks
+  for its own uploads.
+- A read of a topic used to rebind the transport's selected topic as a side
+  effect. With several topics read in turn the last one read would become the
+  upload route. A read now binds only when nothing is selected or the group
+  differs.
+
+**Reads.** `topic_poller::list_set_page` pages the union of the set newest
+first: each topic is asked for the same page, the pages are merged by message
+id (ids are channel-wide and increasing, so the merge is the true order) and
+cut to `limit`; the page is exhausted only when every topic is and nothing is
+left over. With a one-topic set it is the existing single call. The watcher,
+mount-time scan, attach, history, restore, export and device-transition reads
+all page through it. Journal replay and snapshot restore fetch by message id
+(`parent_msg_id`, `metadata_snapshot_id`), which is channel-wide, so they need
+no change.
+
+**Cursor.** The persisted cursor is one message id (`sdo_poll_cursor`), and the
+mount refuses a cursor that moves backwards. Per-topic cursors would change
+that table and the mount's apply path. The scheme used instead keeps one
+cursor and fixes the race:
+
+> Reading topics one after another with one cursor loses messages. Read B
+> (newest 480), then A (newest 500); message 490 lands in B between the two
+> reads; the cursor becomes 500 and 490 is never read.
+
+Rule: the first page of a read of a set is taken in two passes. Pass 1 asks
+each topic for its newest id above the cursor; M is the largest. Pass 2 reads
+every topic with exclusive upper bound M + 1. The batch's high-water id, and
+the next cursor, is M.
+
+Proof that nothing at or below M is missed. Message ids are assigned in
+increasing order channel-wide (one counter for the supergroup), and a message
+is readable once assigned: the same assumption `collect_topic_batch` makes for
+one topic when it fixes its high-water id. M was observed in pass 1, so every
+message with id <= M was already assigned when pass 2 began. A message that
+lands during or after pass 1 and is not in pass 1's view has an id above the
+newest id seen in its own topic, but it may still be at or below M (the 490
+case). Pass 2 starts after pass 1 ended and reads each topic up to M, so it
+sees 490. Messages assigned after M was observed have ids greater than M and
+are read next time, because the cursor is M. The cost is one extra request per
+topic on the first page of a read (N requests, limit 1), only when the set has
+more than one topic.
+
+The same two-pass first page serves the mount-time scan, where the cursor
+that the watcher starts from is the scan's high-water id.
+
+**Watcher.** `TopicWake::watch` is per `(channel, topic)`. The watcher takes a
+`Notify` for every topic of the set before its first read and waits on all of
+them each round with `select_all`, so a push in any topic wakes it. Resync
+timers are unchanged.
+
+**Tests** (against `MockTransport`): uploads spread over every topic and stay
+inside the set; header round trip and absence; a config and header written
+before this change work unchanged; the cursor race with a message injected
+between the reads; a read does not rebind the upload topic; headers always land
+in the home topic; fresh-computer attach and read-back across 3 topics; a push
+in any topic wakes the watcher. Each guard was removed once to see its test
+fail; the results are in the commit messages.
+
+Not verified without live Telegram: that `GetReplies` for a topic honours the
+`max_id` bound the way the mock does (it is the same field the existing
+single-topic read already sends).
 
 ## 7. Block-device segments
 
