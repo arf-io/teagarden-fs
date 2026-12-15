@@ -85,8 +85,9 @@ TeaGarden sets every `initConnection` field itself instead of grammers'
 defaults:
 
 - `device_model`: the host's hardware model name as the operating system
-  reports it (for example "MacBook Pro", "Mac mini", a DMI product name on
-  Linux), falling back to "Desktop".
+  reports it (for example "MacBook Pro", "Mac mini", a product family such as
+  "ThinkPad" derived from the DMI product name on Linux), falling back to
+  "Desktop".
 - `system_version`: the operating system name and version ("macOS 15.2",
   "Ubuntu 24.04", "Linux 6.8").
 - `app_version`: the TeaGarden version.
@@ -120,6 +121,40 @@ Implementation (`crates/teagarden-telegram/src/client_profile.rs`):
 - A `client-profile.json` that exists but cannot be parsed is an error that
   names the file; it is not regenerated, because that would be a new device.
 - One profile file per session directory.
+- Host facts are read defensively. `sysctl`, `sw_vers` and `system_profiler`
+  run by absolute path (`/usr/sbin/sysctl`, `/usr/bin/sw_vers`,
+  `/usr/sbin/system_profiler`) with an empty environment and `LC_ALL=C`;
+  command output and `/sys`, `/proc` and `/etc/os-release` reads are bounded
+  (16 KiB), stripped of control characters and each field is capped at 64
+  characters.
+- Linux DMI `product_name` is never sent as it is. It is mapped to a product
+  family (ThinkPad, EliteBook, OptiPlex, XPS, Surface, "MacBook Pro" for
+  Linux on Apple hardware, and a few more); anything else becomes "Desktop".
+  That covers hypervisor strings ("QEMU Standard PC", "KVM", "VirtualBox",
+  "VMware Virtual Platform"), board names, SKUs such as "20XW0055GE" and
+  firmware placeholders, each of which would identify the host or its
+  virtualisation.
+- The profile file is stored by hard link of a private temporary file. On a
+  filesystem without hard links (FAT, some SMB and NFS mounts) it falls back to
+  a rename that is not allowed to replace an existing file: the check and the
+  rename run under an exclusive lock file
+  (`client-profile.json.lock`, created with `create_new`; a lock older than
+  30 seconds is treated as left by a crash). A process that finds the file
+  already there reads and uses it, so racing first logins still agree.
+
+What the profile does not hide:
+
+- `app_version` is the crate version ("1.0.0"). It is the same for every
+  TeaGarden installation of that release, so it remains a per-product mark in
+  the account's session list. This is deliberate: the alternative is to send
+  a version that belongs to an official Telegram client, which TeaGarden does
+  not do. `TEAGARDEN_CLIENT_APP_VERSION` can replace it, at the cost of
+  presenting a number that is not TeaGarden's.
+- The Bot API HTTP clients (`bot_api.rs`, `BotApiTransport::with_api_base`
+  and `short_lived_client`) are built without a `User-Agent`, and their TLS
+  hello is the one rustls produces. The profile covers only the MTProto
+  `initConnection`; Telegram and anything on the path can still see a
+  rustls/reqwest client on the Bot API route.
 
 Not fixable in code: the session list also shows the application name
 registered for the api_id at my.telegram.org. Only the account owner can

@@ -36,7 +36,7 @@
   failing.
 - TeaGarden no longer identifies as the grammers library in Telegram's session
   list. It sends a device model taken from the computer ("MacBook Pro", "Mac
-  mini", the DMI product name on Linux, or "Desktop"), the operating system and
+  mini", a product family such as "ThinkPad" on Linux, or "Desktop"; virtual machine and board strings are never sent), the operating system and
   version, TeaGarden's own version and the system language. The profile is
   created at the first login, stored as `client-profile.json` (mode 0600) next
   to the session file and reused at every later login. Any field can be
