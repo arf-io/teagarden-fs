@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 use teagarden_core::crypto::keys::{KeyHierarchy, SymmetricKey};
-use teagarden_core::sdo::{HeaderDocument, HeaderWireKeys};
+use teagarden_core::sdo::{HeaderDocument, HeaderWireKeys, WireMemberKeys};
 use teagarden_core::wire::{self, WireKeys};
 use teagarden_core::volume::manager;
 use teagarden_telegram::client::BlockTransport;
@@ -60,24 +60,56 @@ impl SealKeys {
         })
     }
 
-    /// The header member that carries these keys to other members.
-    pub(crate) fn to_header(&self) -> HeaderWireKeys {
-        HeaderWireKeys {
-            volume_key: hex::encode(self.volume),
-            password_key: hex::encode(self.password),
-            recovery_key: self.recovery.map(hex::encode),
-        }
+    /// The header member that carries these keys to other members,
+    /// encrypted so only someone who unlocks the volume can read it.
+    pub(crate) fn to_header(
+        &self,
+        hierarchy: &KeyHierarchy,
+        volume_id: uuid::Uuid,
+    ) -> Result<HeaderWireKeys> {
+        HeaderWireKeys::seal(
+            &WireMemberKeys {
+                volume: self.volume,
+                password: self.password,
+                recovery: self.recovery,
+            },
+            &hierarchy.root,
+            volume_id,
+        )
+        .context("encrypt the header's wire-seal keys")
     }
 
     /// Keys from an authenticated header's member.
-    pub(crate) fn from_header(member: &HeaderWireKeys) -> Result<Self> {
-        let (volume, password, recovery) = member
-            .decode()
-            .context("decode the header's wire-seal keys")?;
+    pub(crate) fn from_header(
+        member: &HeaderWireKeys,
+        hierarchy: &KeyHierarchy,
+        volume_id: uuid::Uuid,
+    ) -> Result<Self> {
+        let keys = member
+            .open(&hierarchy.root, volume_id)
+            .context("open the header's wire-seal keys")?;
         Ok(Self {
-            volume,
-            password,
-            recovery,
+            volume: keys.volume,
+            password: keys.password,
+            recovery: keys.recovery,
+        })
+    }
+
+    fn from_hex(volume: &str, password: &str, recovery: Option<&str>) -> Result<Self> {
+        fn key(value: &str) -> Result<[u8; 32]> {
+            anyhow::ensure!(
+                value.len() == 64 && !value.bytes().any(|b| b.is_ascii_uppercase()),
+                "a wire-seal key must be 64 lowercase hex characters"
+            );
+            hex::decode(value)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .context("a wire-seal key is not hexadecimal")
+        }
+        Ok(Self {
+            volume: key(volume)?,
+            password: key(password)?,
+            recovery: recovery.map(key).transpose()?,
         })
     }
 
@@ -140,11 +172,11 @@ pub(crate) fn load(
             .context("the local wire-seal keys do not authenticate for this volume")?,
     );
     let stored: Stored = serde_json::from_slice(&plain).context("parse the local wire-seal keys")?;
-    Ok(Some(SealKeys::from_header(&HeaderWireKeys {
-        volume_key: stored.volume_key,
-        password_key: stored.password_key,
-        recovery_key: stored.recovery_key,
-    })?))
+    Ok(Some(SealKeys::from_hex(
+        &stored.volume_key,
+        &stored.password_key,
+        stored.recovery_key.as_deref(),
+    )?))
 }
 
 /// Opening key every member holds: the one derived from the hierarchy root.
@@ -245,8 +277,15 @@ pub(crate) fn credential_openers(
 }
 
 /// The keys an authenticated header carries, if it is sealed.
-pub(crate) fn from_authenticated_header(header: &HeaderDocument) -> Result<Option<SealKeys>> {
-    header.wire.as_ref().map(SealKeys::from_header).transpose()
+pub(crate) fn from_authenticated_header(
+    header: &HeaderDocument,
+    hierarchy: &KeyHierarchy,
+) -> Result<Option<SealKeys>> {
+    header
+        .wire
+        .as_ref()
+        .map(|member| SealKeys::from_header(member, hierarchy, header.volume_id))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -285,15 +324,29 @@ mod tests {
     }
 
     #[test]
-    fn header_member_round_trips() {
-        let keys = SealKeys {
-            volume: [7; 32],
-            password: [8; 32],
-            recovery: None,
+    fn header_member_opens_only_with_the_volume_root() {
+        let derive = |root: u8| {
+            teagarden_core::crypto::kdf::derive_hierarchy(SymmetricKey::from_bytes([root; 32]), &[3; 32])
+                .unwrap()
         };
-        let back = SealKeys::from_header(&keys.to_header()).unwrap();
-        assert_eq!(back.volume, [7; 32]);
-        assert_eq!(back.password, [8; 32]);
-        assert!(back.recovery.is_none());
+        let (hierarchy, other) = (derive(1), derive(2));
+        let volume_id = uuid::Uuid::new_v4();
+        for recovery in [None, Some([9; 32])] {
+            let keys = SealKeys {
+                volume: [7; 32],
+                password: [8; 32],
+                recovery,
+            };
+            let member = keys.to_header(&hierarchy, volume_id).unwrap();
+            for secret in [[7u8; 32], [8; 32], [9; 32]] {
+                assert!(!member.sealed.contains(&hex::encode(secret)));
+            }
+            let back = SealKeys::from_header(&member, &hierarchy, volume_id).unwrap();
+            assert_eq!(back.volume, [7; 32]);
+            assert_eq!(back.password, [8; 32]);
+            assert_eq!(back.recovery, recovery);
+            assert!(SealKeys::from_header(&member, &other, volume_id).is_err());
+            assert!(SealKeys::from_header(&member, &hierarchy, uuid::Uuid::new_v4()).is_err());
+        }
     }
 }

@@ -209,6 +209,16 @@ pub(crate) fn load_or_create_device_keypair(
     Ok((private, public))
 }
 
+/// [`bind_opened_topic`] for a command that will publish: refuses before any
+/// local change when this computer has no wire-seal keys for the volume.
+async fn bind_opened_topic_to_publish(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+) -> Result<i64> {
+    super::wire_seal::require(transport, opened)?;
+    bind_opened_topic(transport, opened).await
+}
+
 /// Resolve the authenticated account's group peer before requiring a channel
 /// cache. `connect_user_session` intentionally starts without a selected topic.
 /// Installs this computer's wire-seal keys for the volume first, so every
@@ -358,7 +368,7 @@ pub(crate) async fn rotate_root_command<T: ForumAdmin + 'static>(
     opened: &manager::OpenVolumeResult,
     password: &[u8],
 ) -> Result<()> {
-    let access_hash = bind_opened_topic(transport.as_ref(), opened).await?;
+    let access_hash = bind_opened_topic_to_publish(transport.as_ref(), opened).await?;
     revoke_device_with_transport(
         transport,
         access_hash,
@@ -1433,7 +1443,8 @@ async fn publish_initial_header_in_transaction(
                 &hierarchy.wrapping,
                 config.volume_id,
             )?
-            .map(|keys| keys.to_header()),
+            .map(|keys| keys.to_header(hierarchy, config.volume_id))
+            .transpose()?,
             None => None,
         },
     };
@@ -1503,7 +1514,7 @@ pub(super) async fn prepare_slot_header_update(
         !opened.config.sdo_header_pending,
         "portable header publication is pending; mount to repair it before changing slots"
     );
-    bind_opened_topic(transport, opened).await?;
+    bind_opened_topic_to_publish(transport, opened).await?;
     let (_, header, wire) = discover_latest_header(
         transport,
         opened.config.telegram_group_id,
@@ -1539,7 +1550,7 @@ pub(super) async fn publish_slot_header_update_in_transaction(
     admin: &manager::OwnerAdminLock,
 ) -> Result<()> {
     admin.require_config(&opened.paths.config_path)?;
-    bind_opened_topic(transport, opened).await?;
+    bind_opened_topic_to_publish(transport, opened).await?;
     load_owner_capability(&opened.paths.config_path)
         .context("global slot changes require the owner capability")?;
     let (_, mut header, _) = discover_latest_header(
@@ -1696,7 +1707,7 @@ async fn seal_command(
         "authenticated header belongs to another volume"
     );
     let local = seal::load(base_dir, &opened.hierarchy.wrapping, volume_id)?;
-    if let Some(published) = seal::from_authenticated_header(&header)? {
+    if let Some(published) = seal::from_authenticated_header(&header, &opened.hierarchy)? {
         if let Some(local) = &local {
             anyhow::ensure!(
                 local.volume == published.volume,
@@ -1748,7 +1759,7 @@ async fn seal_command(
         .context("volume has no authenticated current header")?;
     policy::observe(&current.paths.config_path, &header)?;
     if header.wire.is_none() {
-        header.wire = Some(keys.to_header());
+        header.wire = Some(keys.to_header(&opened.hierarchy, volume_id)?);
         publish_signed_header_update(
             transport,
             &current.config,
@@ -2154,7 +2165,7 @@ pub async fn attach_command(
     if header.group_id != group_id || header.topic_id != topic_id {
         anyhow::bail!("authenticated TGHD header belongs to another Telegram topic");
     }
-    let seal = super::wire_seal::from_authenticated_header(&header)?;
+    let seal = super::wire_seal::from_authenticated_header(&header, &hierarchy)?;
     if let Some(keys) = &seal {
         transport
             .install_wire_keys(keys.wire_keys(&hierarchy))
@@ -3951,8 +3962,19 @@ async fn scan_header_topic(
                 .await
                 .with_context(|| format!("download TGHD candidate {}", document.message_id))?
                 .data;
-            let header = super::decrypt::parse_header_json(&bytes)
-                .with_context(|| format!("parse TGHD candidate {}", document.message_id))?;
+            // Anyone who can post in the topic can post a malformed header;
+            // skip it rather than let it stop every command.
+            let header = match super::decrypt::parse_header_json(&bytes) {
+                Ok(header) => header,
+                Err(error) => {
+                    tracing::warn!(
+                        message_id = document.message_id,
+                        error = %format!("{error:#}"),
+                        "skipping a topic document that is not a valid header"
+                    );
+                    continue;
+                }
+            };
             if header.group_id != group_id || header.topic_id != topic_id {
                 continue;
             }
@@ -5397,6 +5419,10 @@ pub(crate) async fn mount_in(
                 anyhow::bail!("Not authenticated with Telegram. Run `teagarden auth login` first.");
             }
 
+            // Key handoffs are sealed documents: open them with this
+            // computer's keys before looking for one.
+            #[cfg(feature = "key-rotation")]
+            super::wire_seal::install(&client, &result)?;
             #[cfg(feature = "key-rotation")]
             refresh_device_transition(&client, &mut result)
                 .await
@@ -6970,6 +6996,8 @@ pub(crate) async fn restore_in(
         topic_id: result.config.telegram_topic_id,
     })
     .await?;
+    // Downloads only: sealed snapshots open with whatever keys this computer has.
+    super::wire_seal::install(transport.as_ref(), &result)?;
     restore_core(
         result,
         transport.as_ref(),
@@ -7327,6 +7355,7 @@ pub(crate) async fn republish_in(
         topic_id: result.config.telegram_topic_id,
     })
     .await?;
+    super::wire_seal::require(transport.as_ref(), &result)?;
     republish_core(
         result,
         transport.as_ref(),
@@ -7665,6 +7694,7 @@ async fn revert_in(
     }
 
     let transport: Arc<dyn BlockTransport> = Arc::new(client);
+    super::wire_seal::require(transport.as_ref(), &result)?;
     let (new_version, size) = revert_core(result, transport, path, target_version).await?;
     println!(
         "Reverted '{path}' to version {target_version} (new version {new_version}, {size} bytes). \
@@ -9906,7 +9936,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-                assert_eq!(header.wire.as_ref().unwrap().volume_key, hex::encode(keys.volume));
+                let published = super::super::super::wire_seal::from_authenticated_header(
+                    &header,
+                    &owner.hierarchy,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(published.volume, keys.volume);
 
                 // A fresh computer: password attach, and for a protected
                 // volume the recovery sentence too.
@@ -10078,7 +10114,11 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(hex::encode(keys.volume), sealed.wire.unwrap().volume_key);
+            let published =
+                super::super::super::wire_seal::from_authenticated_header(&sealed, &owner.hierarchy)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(keys.volume, published.volume);
 
             // A later owner revision cannot drop the seal.
             let mut dropped = sealed_header_clone(mock.as_ref(), &owner).await;

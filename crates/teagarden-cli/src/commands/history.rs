@@ -1043,7 +1043,7 @@ mod tests {
             header.volume_id,
         )
         .unwrap()
-        .map(|keys| keys.to_header());
+        .map(|keys| keys.to_header(&opened.hierarchy, header.volume_id).unwrap());
         assert!(header.wire.is_some());
         let generation = u64::from(cfg!(feature = "key-rotation"));
         header.key_generation = Some(generation);

@@ -7,6 +7,47 @@ the 16 raw UUID bytes in network byte order. JSON is UTF-8. Readers must reject
 unknown versions, unknown JSON members, duplicate members, trailing bytes, and
 lengths that do not exactly match the input.
 
+## Wire seal
+
+Every document a volume uploads to Telegram is sealed, and its Telegram
+filename is a random UUIDv4 with no extension. The formats below describe the
+inner document; on the wire each one is wrapped as:
+
+| Offset | Length | Meaning |
+| ---: | ---: | --- |
+| 0 | 24 | nonce: keyed BLAKE3(WK, `nonce` ‖ seed), first 24 bytes |
+| 24 | 8 | check: keyed BLAKE3(WK, `check` ‖ nonce), first 8 bytes |
+| 32 | 32 | WK XOR keyed BLAKE3(P, `password` ‖ nonce) |
+| 64 | 32 | WK XOR keyed BLAKE3(S, `recovery` ‖ nonce), or derived filler |
+| 96 | 32 | WK XOR keyed BLAKE3(T, `root` ‖ nonce) |
+| 128 | N | inner document XOR XChaCha20(BLAKE3 derive_key(stream context, WK), nonce) |
+
+WK is the volume's random 32-byte wire key. P is derived from the volume
+password with Argon2id (256 MiB, 4 passes, 4 lanes) over a salt derived from the
+Telegram group and topic ids; S from the 32 bytes a recovery-slot sentence
+decodes to; T from the 32-byte hierarchy root (also what an exported-root
+sentence decodes to). A reader tries WK, then each opener it holds: an opener
+recovers a candidate WK from its wrap, which is accepted when it reproduces the
+check. Documents no installed key opens are read as they are, so documents
+uploaded before sealing remain readable. The seal adds no authentication; the
+inner formats authenticate themselves. Derivation contexts and the exact
+construction are in `crates/teagarden-core/src/wire.rs`; the design is in
+[design/TDD-wire-seal.md](design/TDD-wire-seal.md).
+
+A sealed TGHD2 header carries the wire keys every writer needs in an optional
+`wire` member, `{"sealed": HEX}`. `HEX` is lowercase hexadecimal of a 24-byte
+nonce followed by the XChaCha20-Poly1305 encryption of WK ‖ P ‖ `00`, or
+WK ‖ P ‖ `01` ‖ S's opener key for a key-protected volume with a recovery slot.
+The key is HKDF-SHA256 of the hierarchy root with info
+`teagarden.header.wire.v1`; the associated data is that context followed by
+the 16 raw volume UUID bytes. The nonce is the first 24 bytes of keyed BLAKE3
+over the plaintext and the volume UUID bytes, keyed with HKDF-SHA256 of the
+hierarchy root with info `teagarden.header.wire.nonce.v1`, so the same keys
+always give the same member. The header, and every copy of it in TGFE
+envelopes and exports, therefore reveals the wire keys only to someone who can
+unlock the volume. TGHD1 must not carry `wire`. Once a revision carries
+`wire`, every later revision must carry the identical member.
+
 ## TGHD volume header
 
 ### TGHD format 1 (legacy)

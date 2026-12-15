@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- Every document a volume sends to Telegram is sealed and named with a random
+  UUID. Telegram no longer sees `teagarden-*.tgh`/`.tgf`/`.tgk` names, format
+  magics, the volume UUID, group and topic ids, salt, KDF cost, slot labels,
+  owner key or header JSON. See docs/OBJECT_FORMAT.md ("Wire seal") and
+  docs/design/TDD-wire-seal.md.
+- Transports refuse to upload a plaintext header, file object or handoff when
+  no wire-seal keys are installed.
+- New `teagarden volume seal` for volumes created with 1.0.0: run it on the
+  owner's computer (password, and the recovery sentence for key-protected
+  volumes), then on every other computer. Mount refuses a volume that has no
+  wire-seal keys on the computer and names this command. Documents uploaded
+  by 1.0.0 stay in Telegram unchanged until deleted.
+- `teagarden decrypt` opens documents saved straight from Telegram. With a
+  password it needs the volume's `--volume GROUP_ID:TOPIC_ID` (or a volume
+  attached on the computer); a recovery or exported-root sentence needs
+  nothing more.
+- The supported new-save plaintext maxima are 128 bytes smaller to make room
+  for the seal: 2,092,860,056 bytes on ordinary accounts and 4,189,980,056
+  bytes with Premium.
+- 1.0.0 cannot read sealed documents: upgrade every computer before sealing a
+  shared volume.
+- An upload that 1.0.0 left partly sent starts over sealed instead of
+  resuming; its earlier parts were plaintext.
+- Republish, revert, slot changes and device revocation refuse before any
+  local change on a computer without the volume's wire-seal keys; restore
+  opens sealed snapshots.
+- Header discovery skips topic documents that are not valid headers instead of
+  failing.
+
 ## 1.0.0
 
 TeaGarden provides a personal encrypted filesystem backed by the user's own

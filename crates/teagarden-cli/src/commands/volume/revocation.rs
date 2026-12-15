@@ -277,7 +277,7 @@ pub(super) async fn command_in_transaction<T: ForumAdmin + 'static>(
         Some(installation_id) != opened.config.sdo_author_device_id,
         "cannot revoke this owner installation from itself; use another owner installation"
     );
-    let access_hash = bind_opened_topic(client.as_ref(), opened).await?;
+    let access_hash = bind_opened_topic_to_publish(client.as_ref(), opened).await?;
     let (_, mut header, _) = discover_latest_header(
         client.as_ref(),
         opened.config.telegram_group_id,

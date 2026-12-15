@@ -7679,6 +7679,56 @@ mod tests {
         assert_eq!(std::fs::read_dir(fs.spool_root()).unwrap().count(), 0);
     }
 
+    /// An upload left in flight by a release without the wire seal has parts
+    /// on Telegram that are plaintext. Resuming it under the seal must start
+    /// over rather than splice sealed parts onto them.
+    #[test]
+    fn an_upload_acknowledged_without_the_seal_restarts_under_it() {
+        let (mut fs, transport, _runtime) = audit_portable_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        fs.transient_spool_root = directory.path().join("spools");
+        transport.set_file_part_window(4);
+        transport.fail_file_part_once(17);
+        let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
+        let bytes = vec![0x53; 20 * 1024 * 1024];
+        fs.write_impl(2, fh, 1000, 0, &bytes).unwrap();
+        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        let held = fs.handles.spool(true, fh).unwrap();
+        let mut spool = held.lock().unwrap();
+        assert!(spool.intent.sealed);
+        assert!(!spool.intent.acknowledged.is_empty());
+        // What a 1.0.0 intent reads as: acknowledged parts, no seal.
+        spool.intent.sealed = false;
+        spool.save().unwrap();
+        let parts = spool
+            .intent
+            .plan
+            .as_ref()
+            .unwrap()
+            .wire_len()
+            .div_ceil(512 * 1024) as usize;
+        let before = transport.file_upload_metrics().2;
+        drop(spool);
+        drop(held);
+        fs.handles.remove_spool(true, fh);
+        assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert!(
+            transport.file_upload_metrics().2 - before >= parts,
+            "every part is sent again under the seal"
+        );
+        assert_eq!(transport.message_count(), 1);
+        let raw = transport.get_raw(1).unwrap();
+        assert!(!raw.windows(4).any(|w| w == b"TGFV"));
+        let object = teagarden_core::sdo::SdoFileObjectV3::decode(
+            &transport.get_document(1).unwrap(),
+            uuid::Uuid::from_bytes([0x61; 16]),
+            0,
+            &fs.meta_key,
+        )
+        .unwrap();
+        assert_eq!(object.content, bytes);
+    }
+
     #[test]
     fn upload_queue_is_bounded_by_resident_bytes_not_four_requests() {
         let (fs, transport, rt) = setup_cryptfs_with_transport();

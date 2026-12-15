@@ -63,8 +63,8 @@ impl WireState {
             Some(keys) => {
                 if !keys.can_seal() {
                     return Err(TelegramError::Upload(
-                        "this installation has only opening keys for the volume's wire seal; \
-                         it cannot publish documents"
+                        "this computer has only opening keys for the volume's wire seal and \
+                         cannot publish; run `teagarden volume seal VOLUME`"
                             .into(),
                     ));
                 }
@@ -83,7 +83,14 @@ impl WireState {
         source: &'a mut (dyn UploadSource + 'a),
     ) -> Result<Box<dyn UploadSource + 'a>> {
         match self.keys() {
-            Some(keys) => Ok(Box::new(SealedSource::new(&keys, source)?)),
+            Some(keys) => {
+                // Parts an earlier, unsealed attempt acknowledged are
+                // plaintext on Telegram's side: the source restarts first.
+                source
+                    .begin_sealed()
+                    .map_err(|e| TelegramError::Upload(format!("prepare sealed upload: {e}")))?;
+                Ok(Box::new(SealedSource::new(&keys, source)?))
+            }
             None => Ok(Box::new(GuardedSource::new(source))),
         }
     }
@@ -97,7 +104,9 @@ impl WireState {
         match keys.open_prefix(&raw) {
             Some(stream) => {
                 let mut inner = raw[SEAL_PREFIX_LEN..].to_vec();
-                stream.apply(0, &mut inner);
+                if stream.apply(0, &mut inner).is_err() {
+                    return raw;
+                }
                 self.remember(message_id, Some(stream));
                 inner
             }
@@ -137,7 +146,9 @@ impl WireState {
                 return Ok(match stream {
                     Some(stream) => {
                         let mut inner = bytes.split_off(SEAL_PREFIX_LEN.min(bytes.len()));
-                        stream.apply(0, &mut inner);
+                        stream
+                            .apply(0, &mut inner)
+                            .map_err(|e| TelegramError::Download(e.to_string()))?;
                         inner
                     }
                     None => {
@@ -158,8 +169,14 @@ impl WireState {
                 let start = offset.checked_add(SEAL_PREFIX_LEN as u64).ok_or_else(|| {
                     TelegramError::Download("range offset overflows a sealed document".into())
                 })?;
+                // Check the range before fetching anything.
+                stream
+                    .apply(offset, &mut vec![0u8; len as usize])
+                    .map_err(|e| TelegramError::Download(e.to_string()))?;
                 let mut bytes = raw(start, len).await?;
-                stream.apply(offset, &mut bytes);
+                stream
+                    .apply(offset, &mut bytes)
+                    .map_err(|e| TelegramError::Download(e.to_string()))?;
                 Ok(bytes)
             }
             None => raw(offset, len).await,
@@ -225,8 +242,8 @@ impl<'a> SealedSource<'a> {
     pub fn new(keys: &WireKeys, inner: &'a mut (dyn UploadSource + 'a)) -> Result<Self> {
         if !keys.can_seal() {
             return Err(TelegramError::Upload(
-                "this installation has only opening keys for the volume's wire seal; \
-                 it cannot publish documents"
+                "this computer has only opening keys for the volume's wire seal and \
+                 cannot publish; run `teagarden volume seal VOLUME`"
                     .into(),
             ));
         }
@@ -263,7 +280,9 @@ impl Read for SealedSource<'_> {
             return Ok(n);
         }
         let n = self.inner.read(out)?;
-        self.stream.apply(self.position - prefix_len, &mut out[..n]);
+        self.stream
+            .apply(self.position - prefix_len, &mut out[..n])
+            .map_err(|e| io::Error::other(e.to_string()))?;
         self.position += n as u64;
         Ok(n)
     }

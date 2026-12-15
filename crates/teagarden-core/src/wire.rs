@@ -175,7 +175,7 @@ impl WireKeys {
                 // the seed so retries stay byte-identical.
                 None => {
                     let filler = keyed(volume, &[b"filler".as_slice(), label, &nonce]);
-                    prefix[range].copy_from_slice(&filler);
+                    prefix[range].copy_from_slice(filler.as_slice());
                 }
             }
         }
@@ -249,11 +249,14 @@ impl WireStream {
     }
 
     /// XOR the keystream into `buf`, where `buf[0]` is inner-document byte
-    /// `offset`. Sealing and opening are the same operation.
-    pub fn apply(&self, offset: u64, buf: &mut [u8]) {
+    /// `offset`. Sealing and opening are the same operation. Fails for ranges
+    /// beyond the keystream (256 GiB), far above any document.
+    pub fn apply(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let out_of_range =
+            || CoreError::Encryption("wire seal range is beyond the keystream".into());
         let mut cipher = XChaCha20::new((&self.stream_key).into(), (&self.nonce).into());
-        cipher.seek(offset);
-        cipher.apply_keystream(buf);
+        cipher.try_seek(offset).map_err(|_| out_of_range())?;
+        cipher.try_apply_keystream(buf).map_err(|_| out_of_range())
     }
 }
 
@@ -273,7 +276,7 @@ pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8]) -> Result<Vec<
     let mut wire = Vec::with_capacity(SEAL_PREFIX_LEN + inner.len());
     wire.extend_from_slice(&prefix);
     wire.extend_from_slice(inner);
-    stream.apply(0, &mut wire[SEAL_PREFIX_LEN..]);
+    stream.apply(0, &mut wire[SEAL_PREFIX_LEN..])?;
     Ok(wire)
 }
 
@@ -281,14 +284,20 @@ pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8]) -> Result<Vec<
 pub fn open(keys: &WireKeys, wire: &[u8]) -> Option<Vec<u8>> {
     let stream = keys.open_prefix(wire)?;
     let mut inner = wire[SEAL_PREFIX_LEN..].to_vec();
-    stream.apply(0, &mut inner);
+    stream.apply(0, &mut inner).ok()?;
     Some(inner)
 }
 
 /// Fixed Argon2id cost of the password opener. It cannot be stored on the wire
-/// (that would be plaintext), so it is part of the format.
+/// (that would be plaintext), so it is part of the format and must not follow
+/// the project's default cost if that ever changes.
 pub fn password_kdf_params() -> Argon2Params {
-    Argon2Params::default()
+    Argon2Params {
+        memory_kib: 262_144,
+        iterations: 4,
+        parallelism: 4,
+        output_len: 32,
+    }
 }
 
 /// Derive the password opener from the volume password and the volume's
@@ -332,12 +341,12 @@ pub fn is_plaintext_object(prefix: &[u8]) -> bool {
         .any(|magic| prefix.get(..4) == Some(magic.as_slice()))
 }
 
-fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+fn keyed(key: &[u8; 32], parts: &[&[u8]]) -> zeroize::Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new_keyed(key);
     for part in parts {
         hasher.update(part);
     }
-    *hasher.finalize().as_bytes()
+    zeroize::Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 fn check(volume: &[u8; 32], nonce: &[u8; NONCE_LEN]) -> [u8; CHECK_LEN] {
@@ -346,7 +355,8 @@ fn check(volume: &[u8; 32], nonce: &[u8; NONCE_LEN]) -> [u8; CHECK_LEN] {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    use subtle::ConstantTimeEq as _;
+    a.ct_eq(b).into()
 }
 
 #[cfg(test)]
@@ -444,10 +454,36 @@ mod tests {
         let stream = keys.open_prefix(&wire).unwrap();
         for (offset, len) in [(0usize, 4usize), (1, 63), (64, 1), (4095, 2), (9_000, 1_000)] {
             let mut part = wire[SEAL_PREFIX_LEN + offset..SEAL_PREFIX_LEN + offset + len].to_vec();
-            stream.apply(offset as u64, &mut part);
+            stream.apply(offset as u64, &mut part).unwrap();
             assert_eq!(part, inner[offset..offset + len]);
         }
+        // Beyond the 256 GiB keystream: an error, not a panic.
+        assert!(stream.apply(1 << 38, &mut [0u8; 1]).is_err());
+        assert!(stream.apply(u64::MAX, &mut [0u8; 1]).is_err());
     }
+
+    /// Known answers: the format must not drift. A change here breaks every
+    /// sealed volume's documents.
+    #[test]
+    fn known_answers() {
+        let keys = WireKeys::new(Some([1; 32]), Some([2; 32]), Some([3; 32]), Some([4; 32]));
+        let sealed = seal_with_seed(&keys, b"seed", b"TGFV inner").unwrap();
+        assert_eq!(hex::encode(&sealed), KAT_SEALED);
+        assert_eq!(
+            hex::encode(password_key(b"correct horse", 5_676_181_807, 4).unwrap()),
+            KAT_PASSWORD_KEY
+        );
+        assert_eq!(hex::encode(recovery_key(&[5; 32])), KAT_RECOVERY_KEY);
+        assert_eq!(hex::encode(root_key(&[6; 32])), KAT_ROOT_KEY);
+    }
+    const KAT_SEALED: &str =
+        "314f54ed07924e6140754ff0332c4c9e5a2e02a6ad1a23c5375023bdc7c7943d97e98f7fe7e9418485042a9dc59da4b7da033a1afea50c8cd084789135e060db881c686ec9f8e0070f8a5c99bc3d6c2cb3eb7ead1a8be3587040c12200d5c5325543b28ea139968990e734ca51a11003bda13526311f2490879329140ab61de0d517dffffdb526978a5e";
+    const KAT_PASSWORD_KEY: &str =
+        "62fa22749893f5241cdcf966c8b66b3cfa3e47010178fc623a44c97bd9ac2825";
+    const KAT_RECOVERY_KEY: &str =
+        "a2be9a38d781ad05ae0185e2baa6ce6d4afe888f24f1ff5edc560ffe15f767c6";
+    const KAT_ROOT_KEY: &str =
+        "99ca2bd1a381840a19d983b55ceb7ae5ab4548354eb9d8837d0da55bd559e9e1";
 
     #[test]
     fn sealed_bytes_carry_no_plaintext_structure() {

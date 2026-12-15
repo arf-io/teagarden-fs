@@ -1,0 +1,82 @@
+# HANDOFF: fix/opaque-wire-objects
+
+Updated 2026-12-15. Branch `fix/opaque-wire-objects` from `main` at b84a430,
+worktree `/Users/hedon/teagarden-fs-wt/claude-20261215-0955`.
+
+## Request
+
+The operator found documents in Telegram named `teagarden-header-v1.tgh` and
+`teagarden-file-v3.tgf` with cleartext structure inside. Requirement: every
+document sent is wrapped in a UUID name and nothing travels in clear text; also
+inventory anything else that makes the app identifiable.
+
+## Done
+
+- `teagarden-core::wire`: the wire seal. Format: docs/OBJECT_FORMAT.md
+  ("Wire seal"). Design, limitations and the signal inventory:
+  docs/design/TDD-wire-seal.md.
+- Every transport seals uploads, opens downloads (including range reads),
+  names every document with a random UUIDv4, and refuses plaintext TGHD, TGFV
+  and TGKU uploads when no keys are installed.
+- CLI: keys are created on `volume create`, carried encrypted in the TGHD2
+  `wire` member (XChaCha20-Poly1305 under HKDF of the hierarchy root,
+  deterministic nonce), learned on `volume attach`, stored per computer in
+  `wire-seal.bin`. Mount and every publishing command refuse without them;
+  read-only commands open with what is there.
+- New `teagarden volume seal` for 1.0.0 volumes (owner first, then each other
+  computer).
+- `teagarden decrypt` opens sealed downloads (`--volume GROUP_ID:TOPIC_ID` with
+  a password; sentences need nothing more).
+- Plaintext maxima reduced by the 128 seal bytes; docs and CLI help updated.
+- Security review (`security_audit` agent) applied. Changes made:
+  - in-flight 1.0.0 uploads restart sealed;
+  - restore, republish, revert, slot changes, revocation and root rotation install or require the keys;
+  - fixed Argon2 cost for P, plus known-answer tests;
+  - a keystream range error instead of a panic;
+  - `subtle` comparison, and zeroized pads;
+  - header discovery skips malformed candidates;
+  - offline decrypt warns about unopened files;
+  - TDD corrections.
+  Not taken (recorded in the TDD): the seal cutoff for unopenable documents,
+  a staging-dir option, and a per-intent seal seed (the reasoning is in the TDD).
+- Full `cargo test --workspace --no-fail-fast`: 1444 passed, 0 failed (mock
+  transports only). `cargo clippy --workspace --tests` (with key-rotation):
+  clean.
+
+## Next actions, in order
+
+1. Open the PR. The remote has no `integration` branch, so the policy route
+   (feature → integration → main) needs the operator to create
+   `integration` from `main`, or to name the target. Do not merge.
+2. Live Telegram test (not done): create, attach on a second computer,
+   mount, write, `volume seal` on a 1.0.0 volume, decrypt a raw download,
+   and look at the documents in a Telegram client.
+
+## Pending operator decisions
+
+- Migration of documents already in Telegram: old plaintext headers and file
+  objects stay until deleted. Re-uploading them sealed and deleting the old
+  ones is destructive and was not done.
+- Remaining signals (sizes/padding, empty MIME type, grammers InitConnection
+  identity, group naming, polling timing): listed in the TDD; each needs its
+  own change.
+- Seal cutoff (TDD "Known limitations"): whether unopenable documents posted
+  after sealing should be treated as foreign.
+
+## Gotchas
+
+- `CARGO_TARGET_DIR=$HOME/.cache/teagarden-target-claude` (off the NFS pool).
+  A full `cargo test --workspace` takes about 15 minutes.
+- Mock `uploaded_filenames()` returns wire (UUID) names; caller labels are in
+  `uploaded_labels()`. `mock.get_raw` returns sealed bytes, `get_document`
+  the opened bytes; `put_document` writes raw bytes past the seal (legacy
+  fixtures) and forgets the cached classification.
+- Tests that fake a 1.0.0 upload through a transport need
+  `mock.allow_plaintext_uploads(true)` or `put_document`.
+- Header members must be deterministic: a pending header revision is
+  retried only if its bytes are unchanged.
+- The `tdd_needs_sdd.py` hook strips a leading `../` from the
+  `Solution-Design:` value; use a repo-root-relative path. Reported to the
+  operator.
+- No Asana tools were connected in this session; no Asana task exists for
+  this work.

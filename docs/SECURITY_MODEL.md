@@ -7,10 +7,14 @@ its own credential envelope. The owner signs the TGHD2 volume header. See
 
 While a file is being written, its local spool stores encrypted, authenticated blocks under a key derived from the volume hierarchy and intent ID; only bounded working buffers hold plaintext in memory.
 
-Telegram can observe your account and network address, group and topic titles,
-message timing, document sizes and counts. TGHD contains public framing and TGFV
-has a public prefix; traffic is not padded. Local configuration, session files
-and owner signing capability need filesystem protection. The owner public key
+Every document a volume sends is sealed and named with a random UUID: Telegram
+sees no product name, magic, version, volume identifier, salt, owner key or JSON
+(see [OBJECT_FORMAT.md](OBJECT_FORMAT.md#wire-seal)). Telegram can still observe
+your account and network address, group and topic titles, message timing,
+document sizes and counts; traffic is not padded. Documents uploaded by 1.0.0,
+before sealing, stay in Telegram in their old plaintext framing until deleted.
+Local configuration, session files, the wire-seal keys (`wire-seal.bin`) and
+owner signing capability need filesystem protection. The owner public key
 should be copied through a trusted channel and pinned on attach; a password alone
 does not independently identify the owner.
 

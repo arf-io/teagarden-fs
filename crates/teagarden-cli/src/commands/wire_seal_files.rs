@@ -135,7 +135,9 @@ fn open_into(keys: &WireKeys, source: &Path, target: &Path) -> Result<()> {
         if n == 0 {
             break;
         }
-        stream.apply(offset, &mut buffer[..n]);
+        stream
+            .apply(offset, &mut buffer[..n])
+            .context("document is larger than any sealed document can be")?;
         output.write_all(&buffer[..n])?;
         offset += n as u64;
     }
@@ -193,6 +195,19 @@ fn stage_using(
     }
     let Some(keys) = chosen else {
         if is_dir && !plain.is_empty() {
+            // A mixed directory: the plain documents go through unchanged.
+            // Say what is left out rather than drop it silently.
+            let unopened = sealed
+                .iter()
+                .filter(|(path, _)| path.extension().is_none_or(|ext| ext != "json"))
+                .count();
+            if unopened > 0 {
+                eprintln!(
+                    "warning: {unopened} file(s) in {} look sealed but did not open with this \
+                     credential; they were left out",
+                    input.display()
+                );
+            }
             return Ok(None);
         }
         if topic_hint && tried == 0 {

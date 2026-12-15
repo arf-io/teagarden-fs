@@ -209,6 +209,10 @@ pub(crate) struct Intent {
     pub acknowledged: BTreeSet<usize>,
     pub confirmed: Option<i64>,
     pub file_hash: [u8; 32],
+    /// Whether this upload's acknowledged parts were sent through a wire
+    /// seal. Intents written before sealing existed read as `false`.
+    #[serde(default)]
+    pub sealed: bool,
 }
 struct HashWorker {
     sender: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -268,6 +272,7 @@ impl WriteSpool {
                 acknowledged: BTreeSet::new(),
                 confirmed: None,
                 file_hash: [0; 32],
+                sealed: false,
             },
             intent_path: root.join(format!("{stem}.intent")),
             key,
@@ -689,6 +694,18 @@ impl UploadSource for SpoolUpload<'_> {
     }
     fn acknowledge(&mut self, n: usize) -> io::Result<()> {
         self.spool.ack(n)
+    }
+    fn begin_sealed(&mut self) -> io::Result<()> {
+        if self.spool.intent.sealed {
+            return Ok(());
+        }
+        // Parts acknowledged by an unsealed attempt are plaintext on
+        // Telegram's side; start the upload over under the seal.
+        if !self.spool.intent.acknowledged.is_empty() {
+            self.spool.restart_upload()?;
+        }
+        self.spool.intent.sealed = true;
+        self.spool.save()
     }
     fn local_write_meter(
         &self,
