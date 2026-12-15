@@ -216,8 +216,15 @@ pub trait ForumAdmin: BlockTransport + Send + Sync {
     /// Select the `(group, topic)` used by subsequent document uploads on this session.
     fn select_topic(&self, group_id: i64, access_hash: i64, topic_id: i64) -> Result<()>;
 
-    /// Create the shared forum supergroup; returns `(group_id, group_access_hash)`.
-    async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)>;
+    /// Create the shared forum supergroup with description `about`; returns
+    /// `(group_id, group_access_hash)`.
+    async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)>;
+
+    /// Replace the group's description (`messages.editChatAbout`).
+    async fn set_group_about(&self, group_id: i64, access_hash: i64, about: &str) -> Result<()>;
+
+    /// Read the group's current description (`channels.getFullChannel`).
+    async fn group_about(&self, group_id: i64, access_hash: i64) -> Result<String>;
 
     /// Create a topic in the group; returns its topic id (root message id).
     async fn create_topic(&self, group_id: i64, group_access_hash: i64, title: &str)
@@ -936,7 +943,7 @@ impl TelegramClient {
     /// Create the shared TeaGarden supergroup **forum** (one per TeaGarden identity).
     /// Returns `(group_id, group_access_hash)`. The caller persists these app-wide
     /// (e.g. `~/.config/teagarden/group.json`) and reuses the group for every volume.
-    pub async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
+    pub async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)> {
         let title = forum_group_title(title);
 
         let guard = self.inner.lock().await;
@@ -954,7 +961,7 @@ impl TelegramClient {
                 for_import: false,
                 forum: true,
                 title: title.clone(),
-                about: String::new(),
+                about: about.to_string(),
                 geo_point: None,
                 address: None,
                 ttl_period: None,
@@ -991,6 +998,46 @@ impl TelegramClient {
 
         tracing::info!(group_id, title = %title, "Created shared TeaGarden forum supergroup");
         Ok((group_id, access_hash))
+    }
+
+    /// Replace the shared group's description.
+    pub async fn set_group_about(
+        &self,
+        group_id: i64,
+        group_access_hash: i64,
+        about: &str,
+    ) -> Result<()> {
+        let client = self.connected_client().await?;
+        client
+            .invoke(&tl::functions::messages::EditChatAbout {
+                peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: group_id,
+                    access_hash: group_access_hash,
+                }),
+                about: about.to_string(),
+            })
+            .await
+            .map_err(|e| TelegramError::Api(format!("set group description: {e}")))?;
+        Ok(())
+    }
+
+    /// Read the shared group's current description.
+    pub async fn group_about(&self, group_id: i64, group_access_hash: i64) -> Result<String> {
+        let client = self.connected_client().await?;
+        let full = client
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                    channel_id: group_id,
+                    access_hash: group_access_hash,
+                }),
+            })
+            .await
+            .map_err(|e| TelegramError::Api(format!("read group description: {e}")))?;
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(c) => Ok(c.about),
+            tl::enums::ChatFull::Full(c) => Ok(c.about),
+        }
     }
 
     /// Create a forum **topic** in the shared group for a volume. Returns the topic id
@@ -1610,8 +1657,16 @@ impl ForumAdmin for TelegramClient {
         Ok(())
     }
 
-    async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
-        TelegramClient::create_forum_group(self, title).await
+    async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)> {
+        TelegramClient::create_forum_group(self, title, about).await
+    }
+
+    async fn set_group_about(&self, group_id: i64, access_hash: i64, about: &str) -> Result<()> {
+        TelegramClient::set_group_about(self, group_id, access_hash, about).await
+    }
+
+    async fn group_about(&self, group_id: i64, access_hash: i64) -> Result<String> {
+        TelegramClient::group_about(self, group_id, access_hash).await
     }
 
     async fn create_topic(

@@ -14,6 +14,7 @@ Usage: teagarden [OPTIONS] [VOLUME] [MOUNTPOINT] [COMMAND]
 Commands:
   auth         Authenticate with Telegram
   volume       Volume management (create, mount, unmount, list, delete, info)
+  group        The shared Telegram storage group (its hidden description)
   device       Manage multi-computer installations in a portable volume
   configure    Interactive setup wizard
   status       Show system status
@@ -201,12 +202,13 @@ Create a new encrypted volume, stored as its own topic in your private Telegram 
 Usage: teagarden volume create [OPTIONS]
 
 Options:
-  -n, --name <NAME>           Human-readable name (auto-generated "noun verb adverb" if omitted)
-  -v, --verbose               Enable verbose logging (sets RUST_LOG=debug)
-      --password-file <PATH>  Read the password from this file instead of prompting (use `-` for stdin)
-      --key-protection        Root the volume in a key-slot vault: its keys derive from a random master key that only an enrolled slot can unwrap. Key slots — any one enrolled slot opens the volume (like LUKS). The passphrase becomes one slot and a recovery co-slot is auto-enrolled (its sentence is printed once). Add device slots with `keyslot enroll`; remove slots (e.g. the passphrase) with `keyslot remove-slot`
-      --group-name <NAME>     Name for the shared Telegram storage group, created once on your first volume and reused by every volume after (has no effect if the group already exists). If omitted, a random name that reads like an ordinary group title is used (the form varies), so it reveals nothing about your data. A name you give is sent as typed
-  -h, --help                  Print help
+  -n, --name <NAME>               Human-readable name (auto-generated "noun verb adverb" if omitted)
+  -v, --verbose                   Enable verbose logging (sets RUST_LOG=debug)
+      --password-file <PATH>      Read the password from this file instead of prompting (use `-` for stdin)
+      --key-protection            Root the volume in a key-slot vault: its keys derive from a random master key that only an enrolled slot can unwrap. Key slots — any one enrolled slot opens the volume (like LUKS). The passphrase becomes one slot and a recovery co-slot is auto-enrolled (its sentence is printed once). Add device slots with `keyslot enroll`; remove slots (e.g. the passphrase) with `keyslot remove-slot`
+      --group-name <NAME>         Name for the shared Telegram storage group, created once on your first volume and reused by every volume after (has no effect if the group already exists). If omitted, a random name that reads like an ordinary group title is used (the form varies), so it reveals nothing about your data. A name you give is sent as typed
+      --group-description <TEXT>  A short note to hide in the storage group's description, encrypted and written as ordinary-looking sentences (at most 18 bytes). Read it back with `teagarden group description`. Applies only when this command creates the group; to change it later use `group description --set`. If omitted, the description is random text
+  -h, --help                      Print help
 ```
 
 ### teagarden volume attach
@@ -587,6 +589,42 @@ Arguments:
 Options:
       --bot-id <ID>
           The bot's numeric id: the part of its token before ':' (printed by `volume add-bot`)
+
+  -v, --verbose
+          Enable verbose logging (sets RUST_LOG=debug)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### teagarden group
+
+```text
+The shared Telegram storage group (its hidden description)
+
+Usage: teagarden group [OPTIONS] <COMMAND>
+
+Commands:
+  description  Show or set the description hidden in the storage group's about text
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose  Enable verbose logging (sets RUST_LOG=debug)
+  -h, --help     Print help
+```
+
+### teagarden group description
+
+```text
+Show or set the description hidden in the storage group's about text.
+
+The group's description looks like ordinary sentences. It carries a short note, encrypted with a key kept in `group.json` on your computers, so without that key the sentences are all anyone can read. With no options this prints the note, read from Telegram. The note holds at most 18 bytes.
+
+Usage: teagarden group description [OPTIONS]
+
+Options:
+      --set <TEXT>
+          Replace the note with TEXT (an empty TEXT clears it). Needs your Telegram login
 
   -v, --verbose
           Enable verbose logging (sets RUST_LOG=debug)
@@ -1069,6 +1107,7 @@ Options:
       --dir <PATH>                 Directory for local device state (default: under the registry)
       --password-file <PATH>       Read the device credential from this file (`-` for stdin)
       --group-name <NAME>          Name for the shared Telegram storage group (see `volume create --group-name`; same group, shared with volumes)
+      --group-description <TEXT>   A short note to hide in the storage group's description (see `volume create --group-description`)
   -h, --help                       Print help
 ```
 

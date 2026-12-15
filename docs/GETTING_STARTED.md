@@ -126,7 +126,9 @@ volume prints that the password is the only way in, and names `teagarden key
 export` and `volume create --key-protection`.
 
 On your first volume, TeaGarden creates a private Telegram group to hold all your
-volumes and devices. Its title is random unless you pass `--group-name`. Each
+volumes and devices. Its title is random unless you pass `--group-name`, and its description is
+English-looking text that hides an encrypted note (see
+[USER_GUIDE.md](USER_GUIDE.md#the-storage-group-and-its-description)). Each
 volume gets a topic in that group with a random title; the volume's name is kept
 only on your computer.
 
