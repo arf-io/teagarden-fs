@@ -552,7 +552,7 @@ Options:
 ```text
 Add a storage bot created in @BotFather for parallel uploads in legacy and block transport.
 
-Validates the token with the Bot API (getMe), makes the bot an administrator of the volume's storage group with post rights only (using your own Telegram login), and records the token as the next TELEGRAM_BOT_TOKEN_N in the config .env (mode 0600). The token is read from a file or stdin, never from the command line, and is never printed. A bot serves legacy and block transport volumes in the group. TGFV uploads use the user session. Optional: volumes work with your own login alone.
+Validates the token with the Bot API (getMe), gives the bot a random human-style display name (setMyName; its description stays empty), makes the bot an administrator of the volume's storage group with post rights only and an ordinary administrator title (using your own Telegram login), and records the token as the next TELEGRAM_BOT_TOKEN_N in the config .env (mode 0600). The token is read from a file or stdin, never from the command line, and is never printed. A username that contains "teagarden", "storage", "relay", "vault" or "sync", or looks like adjective_noun_number_bot, produces a warning: the username is chosen in @BotFather and cannot be changed here. A bot serves legacy and block transport volumes in the group. TGFV uploads use the user session. Optional: volumes work with your own login alone.
 
 Usage: teagarden volume add-bot [OPTIONS] --token-file <PATH|-> <VOLUME>
 

@@ -42,6 +42,15 @@
   present itself as an official Telegram client. Sessions that already exist
   keep their old entry in Telegram's list until you log in again. See
   docs/design/TDD-traffic-shape.md.
+- `teagarden volume add-bot` gives each storage bot an ordinary administrator
+  title (for example "Coordinator" or "Scribe", drawn at random; it used to be
+  empty) and, through the Bot API `setMyName`, a random human-style display
+  name instead of the one chosen in @BotFather. Descriptions are left empty.
+  The command warns when the bot's username contains "teagarden", "storage",
+  "relay", "vault" or "sync", or has the shape `adjective_noun_number_bot`;
+  usernames are chosen in @BotFather and cannot be changed through the API.
+  Bots added earlier keep their empty title and name until they are removed
+  and added again.
 
 ## 1.0.0
 

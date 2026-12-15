@@ -154,6 +154,24 @@ change it there.
   `volume add-bot` warns when it contains "teagarden", "storage", "relay",
   "vault", "sync" or the old generated `{adjective}_{noun}_{number}_bot`
   shape.
+Implementation (`crates/teagarden-telegram/src/bot_identity.rs`,
+`bot_api.rs`, `commands/volume.rs`, `add_bot`):
+
+- The title list is 44 ordinary group-admin titles of at most 16 characters
+  (none contains "bot", "storage", "relay", "vault" or "sync"); one is drawn
+  for each promotion. Bots that were added earlier keep their empty title.
+- `add_bot` calls `setMyName` after the Telegram login is confirmed and
+  before the bot is invited and promoted, so group members never see the
+  BotFather name. A `setMyName` failure (for example the Bot API's rate
+  limit) stops the command before anything has changed in the group; running
+  it again is safe. "Leave its description empty" is read as: no
+  `setMyDescription` or `setMyShortDescription` call.
+- The username warning is advisory and never stops the command. Usernames
+  are compared in lower case.
+- Tests observe the `EditAdmin` request that is built (rank, rights) and the
+  `setMyName` form body received by a local HTTP server. The grammers client
+  call that carries the request is not exercised without live Telegram.
+
 - Creating bots automatically through BotFather, as the earlier tgcryptfs
   did, is a separate later change.
 

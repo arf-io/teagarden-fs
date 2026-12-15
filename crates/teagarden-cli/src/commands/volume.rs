@@ -9671,6 +9671,14 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
         );
     }
     println!("Token belongs to bot @{} (id {}).", me.username, me.id);
+    // The username is chosen in BotFather and cannot be changed through the API,
+    // so the most we can do is say so. Warn only: the bot still works.
+    if let Some(reason) = teagarden_telegram::bot_identity::username_warning(&me.username) {
+        eprintln!(
+            "warning: {reason}. Group members and Telegram can see it. Rename the bot's \
+             username in @BotFather (/setusername) to an ordinary one before relying on it."
+        );
+    }
 
     let client = TelegramClient::new(TelegramConfig {
         api_id,
@@ -9684,6 +9692,15 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
     if state != AuthState::Authenticated {
         anyhow::bail!("not authenticated with Telegram; run `teagarden auth login` first");
     }
+    // Give the bot a human-style display name before it joins the group, so
+    // members never see the name it was created with. Nothing has changed in
+    // the group yet if this fails, so the command can simply be run again. The
+    // description stays empty: it is not set.
+    let display_name = teagarden_telegram::bot_identity::random_bot_name();
+    teagarden_telegram::bot_api::set_my_name(&token, &display_name)
+        .await
+        .map_err(utils::telegram_err)?;
+    println!("Set the bot's display name to \"{display_name}\".");
     client
         .add_bot_to_group(
             config.telegram_group_id,

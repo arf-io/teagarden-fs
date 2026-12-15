@@ -11,6 +11,8 @@
 /// Bot-HTTP-API transport for parallel block uploads: uploads through the Bot HTTP
 /// API, which does not need an MTProto access hash.
 pub mod bot_api;
+/// Administrator titles, display names and username checks for storage bots.
+pub mod bot_identity;
 /// Real grammers-backed Telegram client and the `BlockTransport` trait.
 pub mod client;
 /// The client identity sent in `initConnection`, stored once per installation.
