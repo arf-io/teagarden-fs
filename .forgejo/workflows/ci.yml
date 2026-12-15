@@ -1,0 +1,155 @@
+# CI on git.arf.io (Forgejo Actions, runner ci-runner-3001 on demonic).
+#
+# The GitHub workflow in .github/workflows/ci.yml cannot run here:
+# - its runner labels (ubuntu-24.04, macos-15) do not exist on this forge;
+# - Forgejo fetches `uses:` actions from data.forgejo.org, and that fetch fails
+#   on this instance (see the wiki page "git.arf.io -- Augments Bulk
+#   Migration"), so every step here is a plain `run:` and the checkout is a
+#   native `git fetch` of the pushed commit.
+#
+# Forgejo reads .forgejo/workflows and ignores .github/workflows when this
+# directory exists; GitHub ignores this directory. The two workflows run the
+# same checks, except:
+# - no macOS job (no macOS runner here);
+# - FUSE mount tests skip: job containers have no /dev/fuse;
+# - the install-script job is GitHub-only (it needs sudo on a hosted VM).
+#
+# The runner box has 8 GiB of RAM, so the two feature sets run one after the
+# other and cargo uses at most 4 jobs.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_NET_RETRY: "5"
+  RUSTFLAGS: "-D warnings"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        features: [default, key-rotation]
+    steps:
+      - name: Check out the pushed commit
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          # The token goes in through the environment, not argv.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          for attempt in 1 2 3 4; do
+            git fetch -q --depth=1 origin "$GITHUB_SHA" && break
+            sleep 10
+          done
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+
+      - name: System packages
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential clang libclang-dev pkg-config fuse3 curl ca-certificates git ripgrep \
+            swtpm swtpm-tools tpm2-tools softhsm2 opensc tang jose clevis socat
+
+      - name: Rust toolchain
+        run: |
+          set -eux
+          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
+
+      - name: Format
+        if: matrix.features == 'default'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy and tests with software TPM, SoftHSM and Tang
+        env:
+          FEATURE_SET: ${{ matrix.features }}
+          TEAGARDEN_REQUIRE_TPM: "1"
+          TEAGARDEN_REQUIRE_HSM: "1"
+          TEAGARDEN_REQUIRE_TANG: "1"
+        run: |
+          set -eu
+          export PATH="$PATH:/usr/libexec"
+          features=""
+          if [ "$FEATURE_SET" = key-rotation ]; then
+            features="--features key-rotation"
+          fi
+          cargo clippy --workspace --all-targets --locked $features -- -D warnings
+          cargo test --workspace --all-targets --locked --no-fail-fast $features
+          cargo test --workspace --doc --locked $features
+
+      - name: CLI help snapshot is current
+        if: matrix.features == 'default'
+        run: bash scripts/check-docs-help.sh
+
+      - name: No unclassified stubs
+        if: matrix.features == 'default'
+        run: bash scripts/check-stubs.sh
+
+  dependencies:
+    name: Dependency advisories and licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the pushed commit
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          for attempt in 1 2 3 4; do
+            git fetch -q --depth=1 origin "$GITHUB_SHA" && break
+            sleep 10
+          done
+          git checkout -q FETCH_HEAD
+
+      # cargo-deny reads the dependency graph through `cargo metadata`.
+      - name: Rust toolchain
+        run: |
+          set -eux
+          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # The same cargo-deny release and checksum as the GitHub workflow.
+      - name: cargo-deny check
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          archive="$tmp/cargo-deny.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+          printf '%s  %s\n' 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$tmp" --strip-components=1 cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny
+          "$tmp/cargo-deny" --all-features --manifest-path ./Cargo.toml --log-level warn check
