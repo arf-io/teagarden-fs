@@ -5050,6 +5050,125 @@ mod tests {
         assert_eq!(t.read_count(), 4, "warm read costs 0 RTT");
     }
 
+    /// With the device's seal keys installed, every segment, head and checkpoint
+    /// goes up sealed and randomly padded, so no two documents share a size and
+    /// none is the segment size. Ranged reads still fetch only the seal head, the
+    /// tail probe and one record, and a fresh machine recovers from the head.
+    #[tokio::test]
+    async fn sealed_segments_are_padded_and_still_read_ranged_and_recover() {
+        let wire_root = [9u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let t = Arc::new(MockTransport::new());
+        t.install_wire_keys(teagarden_core::wire::device_keys(&wire_root))
+            .unwrap();
+        let mut d = TeaGardenDevice::create(
+            Arc::clone(&t),
+            keys(),
+            [7u8; 16],
+            1024,
+            dir.path(),
+            ranged_config(),
+        )
+        .unwrap();
+        let data: Vec<u8> = (0..128 * BS as usize).map(|i| (i / 7) as u8).collect();
+        d.write_at(0, &data).await.unwrap();
+        d.close().await.unwrap();
+        let head = d.checkpoint().await.unwrap();
+        drop(d);
+
+        let opener = teagarden_core::wire::device_keys(&wire_root);
+        let mut sizes = Vec::new();
+        for id in t.message_ids() {
+            let raw = t.get_raw(id).unwrap();
+            let inner = teagarden_core::wire::open(&opener, &raw)
+                .unwrap_or_else(|| panic!("message {id} is not sealed"));
+            assert!(
+                raw.len() >= inner.len() + 16 * 1024,
+                "message {id} is not padded"
+            );
+            sizes.push(raw.len());
+        }
+        assert!(sizes.len() >= 3, "{sizes:?}");
+        let count = sizes.len();
+        sizes.sort_unstable();
+        sizes.dedup();
+        assert_eq!(sizes.len(), count, "two documents share a size");
+
+        let mut d = reopen(&t, &dir, ranged_config());
+        t.reset_counters();
+        let r = d.read_at(0, 1).await.unwrap();
+        assert_eq!(&r[..], &data[..BS as usize]);
+        // Seal head (prefix and inner length), tail probe, one sealed record.
+        let sealed_rec = 8192 + 40;
+        assert_eq!(t.read_count(), 3);
+        assert_eq!(
+            t.bytes_served(),
+            teagarden_core::wire::SEAL_PREFIX_LEN as u64
+                + teagarden_core::wire::LENGTH_FIELD_LEN
+                + 64 * 1024
+                + sealed_rec
+        );
+        let r = d.read_at(10, 1).await.unwrap();
+        assert_eq!(&r[..], &data[10 * BS as usize..11 * BS as usize]);
+        assert_eq!(t.read_count(), 4, "the seal head is read once per document");
+        drop(d);
+
+        let fresh = tempfile::tempdir().unwrap();
+        let mut r = TeaGardenDevice::recover_from_head(
+            Arc::clone(&t),
+            keys(),
+            [7u8; 16],
+            fresh.path(),
+            head,
+            ranged_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.read_at(0, 128).await.unwrap(), data);
+    }
+
+    /// A device written before it had seal keys keeps reading its unsealed
+    /// segments once the keys are installed, and seals what it writes next.
+    #[tokio::test]
+    async fn unsealed_segments_still_read_after_the_device_starts_sealing() {
+        let wire_root = [9u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, t) = dev(&dir, 1024, ranged_config()).await;
+        let old: Vec<u8> = (0..64 * BS as usize).map(|i| (i / 5) as u8).collect();
+        d.write_at(0, &old).await.unwrap();
+        d.close().await.unwrap();
+        drop(d);
+        let unsealed = t.message_ids();
+        let opener = teagarden_core::wire::device_keys(&wire_root);
+        assert!(unsealed.iter().all(|id| teagarden_core::wire::open(
+            &opener,
+            &t.get_raw(*id).unwrap()
+        )
+        .is_none()));
+
+        t.install_wire_keys(teagarden_core::wire::device_keys(&wire_root))
+            .unwrap();
+        let mut d = reopen(&t, &dir, ranged_config());
+        let r = d.read_at(3, 1).await.unwrap();
+        assert_eq!(&r[..], &old[3 * BS as usize..4 * BS as usize]);
+        let new: Vec<u8> = vec![0x5c; 64 * BS as usize];
+        d.write_at(64, &new).await.unwrap();
+        d.close().await.unwrap();
+        let sealed: Vec<i64> = t
+            .message_ids()
+            .into_iter()
+            .filter(|id| !unsealed.contains(id))
+            .collect();
+        assert!(!sealed.is_empty());
+        for id in sealed {
+            assert!(teagarden_core::wire::open(&opener, &t.get_raw(id).unwrap()).is_some());
+        }
+        drop(d);
+        let mut d = reopen(&t, &dir, ranged_config());
+        assert_eq!(&d.read_at(0, 64).await.unwrap()[..], &old[..]);
+        assert_eq!(&d.read_at(64, 64).await.unwrap()[..], &new[..]);
+    }
+
     // TC-INT-5: with promotion disabled, lone random reads NEVER pull the
     // whole segment — amplification stays bounded by the heuristic.
     #[tokio::test]

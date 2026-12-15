@@ -40,10 +40,12 @@ use serde::{Deserialize, Serialize};
 
 use teagarden_core::crypto::kdf;
 use teagarden_core::crypto::keys::Argon2Params;
+use teagarden_core::wire::WireKeys;
 use teagarden_dev::adapter::BlockDeviceAdapter;
 use teagarden_dev::cache::CacheConfig;
 use teagarden_dev::device::{DeviceConfig, DeviceKeys, TeaGardenDevice};
 use teagarden_dev::DeviceDirGuard;
+use teagarden_telegram::client::BlockTransport as _;
 use teagarden_telegram::client::{ForumAdmin, TelegramClient};
 use teagarden_telegram::types::{AuthState, ChannelRef, TelegramConfig};
 
@@ -181,7 +183,7 @@ fn read_credential(password_file: Option<&str>) -> Result<utils::SecretString> {
 /// **GOTCHA (documented because it looks like a hang):** `Argon2Params::default()`
 /// is 256 MiB / t=4 / p=4. In a DEBUG build this takes minutes and looks like the
 /// process has frozen. Use a `--release` binary for anything interactive.
-fn derive_keys(credential: &str, salt: &[u8; 32]) -> Result<(DeviceKeys, [u8; 16])> {
+fn derive_keys(credential: &str, salt: &[u8; 32]) -> Result<(DeviceKeys, [u8; 16], WireKeys)> {
     derive_keys_with(credential, salt, &Argon2Params::default())
 }
 
@@ -190,27 +192,34 @@ fn derive_keys_with(
     credential: &str,
     salt: &[u8; 32],
     params: &Argon2Params,
-) -> Result<(DeviceKeys, [u8; 16])> {
+) -> Result<(DeviceKeys, [u8; 16], WireKeys)> {
     let root =
         kdf::derive_root_key(credential.as_bytes(), salt, params).context("derive root key")?;
     let hierarchy = kdf::derive_hierarchy_v1(root, salt, 0, 0).context("derive hierarchy")?;
     let keys = DeviceKeys::from_hierarchy(&hierarchy).context("derive device keys")?;
     let uuid = DeviceKeys::device_uuid_for(&hierarchy).context("derive device uuid")?;
-    Ok((keys, uuid))
+    let wire = teagarden_core::wire::device_keys(hierarchy.root.as_bytes());
+    Ok((keys, uuid, wire))
 }
 
-/// Build a REAL Telegram transport bound to this device's topic.
+/// Build a REAL Telegram transport bound to this device's topic, sealing and
+/// padding every segment, head and checkpoint with the device's `wire` keys.
+/// Segments a device wrote before it sealed are read as stored.
 ///
 /// This is the difference between the shipped `dev serve` and the old (now
 /// removed) `teagarden-dev-nbd-serve` test binary, which used `MockTransport::new()`
 /// and so could never serve real data.
-async fn real_transport(rec: &DeviceRecord) -> Result<Arc<TelegramClient>> {
-    real_transport_for(ChannelRef {
+async fn real_transport(rec: &DeviceRecord, wire: WireKeys) -> Result<Arc<TelegramClient>> {
+    let client = real_transport_for(ChannelRef {
         id: rec.telegram_group_id,
         access_hash: rec.telegram_access_hash,
         topic_id: rec.telegram_topic_id,
     })
-    .await
+    .await?;
+    client
+        .install_wire_keys(wire)
+        .map_err(utils::telegram_err)?;
+    Ok(client)
 }
 
 /// [`real_transport`] for an explicit storage location.
@@ -279,7 +288,7 @@ pub async fn create(
 
     let credential = read_credential(password_file)?;
     println!("Deriving device keys (Argon2id 256 MiB — this takes a moment)...");
-    let (keys, device_uuid) = derive_keys(&credential, &salt)?;
+    let (keys, device_uuid, wire) = derive_keys(&credential, &salt)?;
 
     // A dedicated forum topic per device, mirroring one-topic-per-volume.
     let (api_id, api_hash) = utils::load_telegram_credentials()?;
@@ -329,7 +338,7 @@ pub async fn create(
         created_at: chrono_now(),
     };
 
-    let transport = real_transport(&rec).await?;
+    let transport = real_transport(&rec, wire).await?;
     let mut device = TeaGardenDevice::create(
         transport,
         keys,
@@ -396,8 +405,8 @@ pub async fn list() -> Result<()> {
 pub async fn status(name: &str, password_file: Option<&str>) -> Result<()> {
     let rec = DeviceRecord::load(name)?;
     let credential = read_credential(password_file)?;
-    let (keys, _uuid) = derive_keys(&credential, &rec.salt)?;
-    let transport = real_transport(&rec).await?;
+    let (keys, _uuid, wire) = derive_keys(&credential, &rec.salt)?;
+    let transport = real_transport(&rec, wire).await?;
     let device = TeaGardenDevice::open(transport, keys, &rec.dir, device_config(&rec))
         .context("open device (wrong credential, or in use by a running `dev serve`?)")?;
 
@@ -436,8 +445,8 @@ pub async fn serve_nbd(name: &str, bind: &str, password_file: Option<&str>) -> R
     let mut rec = DeviceRecord::load(name)?;
     let credential = read_credential(password_file)?;
     println!("Deriving device keys (Argon2id 256 MiB — use a --release build)...");
-    let (keys, _uuid) = derive_keys(&credential, &rec.salt)?;
-    let transport = real_transport(&rec).await?;
+    let (keys, _uuid, wire) = derive_keys(&credential, &rec.salt)?;
+    let transport = real_transport(&rec, wire).await?;
     let device = TeaGardenDevice::open(transport, keys, &rec.dir, device_config(&rec))
         .context("open device (wrong credential, or in use by a running `dev serve`?)")?;
 
@@ -543,8 +552,8 @@ fn finalize_interrupted_message(name: &str, dir: &Path) -> String {
 pub async fn gc(name: &str, password_file: Option<&str>) -> Result<()> {
     let mut rec = DeviceRecord::load(name)?;
     let credential = read_credential(password_file)?;
-    let (keys, _uuid) = derive_keys(&credential, &rec.salt)?;
-    let transport = real_transport(&rec).await?;
+    let (keys, _uuid, wire) = derive_keys(&credential, &rec.salt)?;
+    let transport = real_transport(&rec, wire).await?;
     let mut device = TeaGardenDevice::open(transport, keys, &rec.dir, device_config(&rec))
         .context("open device (wrong credential, or in use by a running `dev serve`?)")?;
 
@@ -577,8 +586,8 @@ pub async fn resize(name: &str, size_gib: u64, password_file: Option<&str>) -> R
         );
     }
     let credential = read_credential(password_file)?;
-    let (keys, _uuid) = derive_keys(&credential, &rec.salt)?;
-    let transport = real_transport(&rec).await?;
+    let (keys, _uuid, wire) = derive_keys(&credential, &rec.salt)?;
+    let transport = real_transport(&rec, wire).await?;
     let mut device = TeaGardenDevice::open(transport, keys, &rec.dir, device_config(&rec))
         .context("open device (wrong credential, or in use by a running `dev serve`?)")?;
 
@@ -638,8 +647,8 @@ pub async fn recover(
         );
     }
     let credential = read_credential(password_file)?;
-    let (keys, uuid) = derive_keys(&credential, &rec.salt)?;
-    let transport = real_transport(&rec).await?;
+    let (keys, uuid, wire) = derive_keys(&credential, &rec.salt)?;
+    let transport = real_transport(&rec, wire).await?;
 
     std::fs::create_dir_all(&rec.dir).context("create device dir")?;
     println!("Recovering '{name}' from head message {head}...");
@@ -842,7 +851,7 @@ pub(crate) async fn delete_in(
     // Require the credential, and check it against the sealed superblock, so a typo
     // cannot delete someone else's device. This opens nothing and contacts no one.
     let credential = read_credential(password_file)?;
-    let (keys, _uuid) = derive_keys_with(&credential, &rec.salt, kdf)?;
+    let (keys, _uuid, _) = derive_keys_with(&credential, &rec.salt, kdf)?;
     guard.verify_keys(&keys).map_err(|e| {
         anyhow::anyhow!(
             "wrong device credential for '{name}', or its state in {} is damaged ({e}); \
@@ -1136,7 +1145,7 @@ mod tests {
             let state = registry.join("vault").join("data");
             std::fs::create_dir_all(&state).unwrap();
             let salt = [3u8; 32];
-            let (keys, uuid) = derive_keys_with(CRED, &salt, &fast_kdf()).unwrap();
+            let (keys, uuid, _) = derive_keys_with(CRED, &salt, &fast_kdf()).unwrap();
             let rec = DeviceRecord {
                 name: "vault".into(),
                 dir: state.clone(),
@@ -1260,7 +1269,7 @@ mod tests {
     #[tokio::test]
     async fn delete_removes_a_device_that_has_been_used() {
         let f = Fixture::new();
-        let (keys, _uuid) = derive_keys_with(CRED, &f.rec.salt, &fast_kdf()).unwrap();
+        let (keys, _uuid, _) = derive_keys_with(CRED, &f.rec.salt, &fast_kdf()).unwrap();
         let mut dev = TeaGardenDevice::open(
             Arc::new(MockTransport::new()),
             keys,
@@ -1320,7 +1329,7 @@ mod tests {
     #[tokio::test]
     async fn delete_refuses_while_the_device_is_open() {
         let f = Fixture::new();
-        let (keys, _uuid) = derive_keys_with(CRED, &f.rec.salt, &fast_kdf()).unwrap();
+        let (keys, _uuid, _) = derive_keys_with(CRED, &f.rec.salt, &fast_kdf()).unwrap();
         let open = TeaGardenDevice::open(
             Arc::new(MockTransport::new()),
             keys,

@@ -156,11 +156,32 @@ change it there.
 
 ## 7. Block-device segments
 
-The block device writes exactly 8 MiB segments through an unkeyed transport
-and reads their tails. To seal and pad them it needs its own wire keys, and
-its tail reads must locate the inner end through the stored inner length.
-Until that is built, block-device segments keep their fixed size; this is a
-known exception to section 1.
+Built on `feat/device-seal`. Every `dev` command that connects (create,
+status, serve, gc, resize, recover) installs seal keys on its transport, so
+segments, heads and checkpoints go up sealed and padded like every other
+document. The device's segments had a fixed size (the segment target,
+8 MiB in the operator's observation); with padding no two share a size.
+
+- Keys: `wire::device_keys(root)` derives the volume key, the password-slot
+  key and the root-slot key from the device's hierarchy root. A device has no
+  password or recovery slot of its own (its credential is its root), and
+  every computer that opens it derives the same keys, so nothing is stored
+  or carried in a header.
+- Tail reads: `download_tail` reads the seal head (prefix and inner length)
+  once per document, then the last bytes of the inner document, never the
+  padding. A cold ranged read costs one more request of 136 bytes than
+  before.
+- Devices written before this read their unsealed segments as stored (the
+  seal head does not open, so the tail is read raw) and seal what they write
+  next.
+- Tests: a device over the test transport with keys installed uploads only
+  documents that open with the device keys, each padded by at least 16 KiB,
+  no two of the same size; ranged reads cost the seal head, the tail probe
+  and one record; a fresh machine recovers from the head. A device with
+  unsealed segments reads them after the keys are installed and seals its
+  new writes.
+- Not changed: the `teagarden-transport-test` binaries, which drive the
+  device against live Telegram for measurements, install no keys.
 
 ## Tests
 

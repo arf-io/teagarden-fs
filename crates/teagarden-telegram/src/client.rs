@@ -1554,8 +1554,14 @@ impl BlockTransport for TelegramClient {
     }
 
     async fn download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
-        self.wire.check_tail_read()?;
-        self.raw_download_tail(message_id, len).await
+        self.wire
+            .read_tail(
+                message_id,
+                len,
+                |offset, len| self.raw_download_range(message_id, offset, len),
+                |len| self.raw_download_tail(message_id, len),
+            )
+            .await
     }
 
     async fn delete_message(&self, message_id: i64) -> Result<()> {
