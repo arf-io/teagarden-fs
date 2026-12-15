@@ -19,10 +19,28 @@ const MOCK_TOPIC_ID: i64 = 42;
 pub enum ForumCall {
     /// Account capability query before a restore upload.
     IsPremiumUser,
-    /// `create_forum_group(title)`.
+    /// `create_forum_group(title, about)`.
     CreateGroup {
         /// Group title sent.
         title: String,
+        /// Group description sent.
+        about: String,
+    },
+    /// `set_group_about(group_id, access_hash, about)`.
+    SetGroupAbout {
+        /// Group edited.
+        group_id: i64,
+        /// Access hash sent with it.
+        access_hash: i64,
+        /// New description sent.
+        about: String,
+    },
+    /// `group_about(group_id, access_hash)`.
+    GetGroupAbout {
+        /// Group read.
+        group_id: i64,
+        /// Access hash sent with it.
+        access_hash: i64,
     },
     /// `create_topic(group_id, access_hash, title)`.
     CreateTopic {
@@ -129,6 +147,9 @@ pub struct MockTransport {
     topic_wake: crate::topic_watch::TopicWake,
     /// Topic page requests served, for cadence tests.
     topic_page_requests: AtomicUsize,
+    /// The description of the one mock group: set by `create_forum_group` and
+    /// `set_group_about`, returned by `group_about`.
+    group_about: Mutex<String>,
     /// Next topic id `create_topic` hands out.
     next_topic_id: AtomicI64,
     /// If true, every [`ForumAdmin`] call fails (after being recorded).
@@ -237,6 +258,7 @@ impl MockTransport {
             forum_calls: Mutex::new(Vec::new()),
             topic_wake: crate::topic_watch::TopicWake::new(),
             topic_page_requests: AtomicUsize::new(0),
+            group_about: Mutex::new(String::new()),
             next_topic_id: AtomicI64::new(100),
             fail_forum: AtomicBool::new(false),
             withhold_metadata_acks: Mutex::new(0),
@@ -1102,11 +1124,31 @@ impl ForumAdmin for MockTransport {
         Ok(())
     }
 
-    async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
+    async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)> {
         self.forum_gate(ForumCall::CreateGroup {
             title: title.to_string(),
+            about: about.to_string(),
         })?;
+        *self.group_about.lock().unwrap() = about.to_string();
         Ok((MOCK_CHANNEL_ID, MOCK_ACCESS_HASH))
+    }
+
+    async fn set_group_about(&self, group_id: i64, access_hash: i64, about: &str) -> Result<()> {
+        self.forum_gate(ForumCall::SetGroupAbout {
+            group_id,
+            access_hash,
+            about: about.to_string(),
+        })?;
+        *self.group_about.lock().unwrap() = about.to_string();
+        Ok(())
+    }
+
+    async fn group_about(&self, group_id: i64, access_hash: i64) -> Result<String> {
+        self.forum_gate(ForumCall::GetGroupAbout {
+            group_id,
+            access_hash,
+        })?;
+        Ok(self.group_about.lock().unwrap().clone())
     }
 
     async fn create_topic(

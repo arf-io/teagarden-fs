@@ -265,7 +265,14 @@ pub async fn create(
     dir: Option<&str>,
     password_file: Option<&str>,
     group_name: Option<&str>,
+    group_description: Option<&str>,
 ) -> Result<()> {
+    let group = super::group::GroupOptions {
+        name: group_name,
+        description: group_description,
+    };
+    // A description that cannot fit is refused before any work is done.
+    group.check()?;
     if record_path(name).exists() {
         anyhow::bail!(
             "device '{name}' already exists — `teagarden dev status {name}`, or pick another name"
@@ -314,10 +321,9 @@ pub async fn create(
     // devices and volumes live side by side under one group, and give the device
     // its own topic. The topic title is random words: the device name stays in
     // the local registry and is never sent to Telegram.
-    let allocated =
-        super::group::allocate_topic(&boot, &super::group::group_config_path()?, group_name)
-            .await
-            .context("create forum topic for device")?;
+    let allocated = super::group::allocate_topic(&boot, &super::group::group_config_path()?, group)
+        .await
+        .context("create forum topic for device")?;
     let (group_id, group_hash, topic_id) = (
         allocated.group_id,
         allocated.group_access_hash,

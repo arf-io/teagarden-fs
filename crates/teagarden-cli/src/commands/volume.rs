@@ -1106,8 +1106,15 @@ pub async fn create(
     password_file: Option<&str>,
     key_protection: bool,
     group_name: Option<String>,
+    group_description: Option<String>,
 ) -> Result<()> {
     let volumes_dir = manager::default_volumes_dir();
+    let group = super::group::GroupOptions {
+        name: group_name.as_deref(),
+        description: group_description.as_deref(),
+    };
+    // A description that cannot fit is refused before anything else happens.
+    group.check()?;
 
     let password = if password_file.is_some() {
         utils::read_password_input(password_file)?
@@ -1122,7 +1129,7 @@ pub async fn create(
 
     let display_name: String = name
         .clone()
-        .unwrap_or_else(volume_names::generate_group_name);
+        .unwrap_or_else(volume_names::generate_three_word_name);
 
     // All local input is checked before Telegram is contacted at all.
     validate_create_input(&password, None)?;
@@ -1143,7 +1150,7 @@ pub async fn create(
         &password,
         None,
         key_protection,
-        group_name.as_deref(),
+        group,
     )
     .await
     .map(|_| ())
@@ -1196,20 +1203,20 @@ pub(crate) async fn create_command(
     password: &str,
     block_size: Option<u64>,
     key_protection: bool,
-    group_name: Option<&str>,
+    group: super::group::GroupOptions<'_>,
 ) -> Result<(String, i64)> {
     validate_create_input(password, block_size)?;
+    group.check()?;
 
     // Provision the topic so its id can be baked into the KDF.
-    let (group_id, group_access_hash, topic_id) =
-        ensure_group_and_topic(forum, group_path, group_name)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Telegram is required to create a volume (forum storage): {e}. \
+    let (group_id, group_access_hash, topic_id) = ensure_group_and_topic(forum, group_path, group)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Telegram is required to create a volume (forum storage): {e}. \
                  Run `teagarden auth login` first."
-                )
-            })?;
+            )
+        })?;
     forum
         .select_topic(group_id, group_access_hash, topic_id)
         .context("select the new Telegram topic for portable-object uploads")?;
@@ -2216,7 +2223,7 @@ pub async fn attach_command(
     }
     let mut config = VolumeConfig::new(
         format!("Attached {}", &header.volume_id.to_string()[..8]),
-        volume_names::generate_group_name(),
+        volume_names::generate_three_word_name(),
     );
     config.volume_id = header.volume_id;
     config.telegram_group_id = group_id;
@@ -4709,9 +4716,9 @@ fn start_sdo_topic_poller(
 async fn ensure_group_and_topic(
     forum: &dyn ForumAdmin,
     group_path: &std::path::Path,
-    group_name: Option<&str>,
+    group: super::group::GroupOptions<'_>,
 ) -> Result<(i64, i64, i64)> {
-    let a = super::group::allocate_topic(forum, group_path, group_name).await?;
+    let a = super::group::allocate_topic(forum, group_path, group).await?;
     Ok((a.group_id, a.group_access_hash, a.topic_id))
 }
 
@@ -9839,6 +9846,7 @@ fn harden_process() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::group::GroupOptions;
 
     thread_local! {
         /// Test seam: the recovery sentence the last protected create printed.
@@ -9940,7 +9948,7 @@ mod tests {
                 "original-password",
                 None,
                 protected,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -11888,7 +11896,7 @@ mod tests {
                     password,
                     block_size,
                     protected,
-                    None,
+                    GroupOptions::named(None),
                 )
                 .await
                 .expect_err("bad input must be refused");
@@ -11925,7 +11933,7 @@ mod tests {
                 "a-long-enough-pass",
                 Some(asked),
                 false,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -11955,7 +11963,7 @@ mod tests {
                 "a-long-enough-pass",
                 None,
                 protected,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -12045,7 +12053,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap_err();
@@ -12098,7 +12106,14 @@ mod tests {
         group_name: Option<&str>,
     ) -> Result<(String, i64)> {
         let (id, topic) = create_command(
-            mock, group_path, volumes, name, password, block_size, protected, group_name,
+            mock,
+            group_path,
+            volumes,
+            name,
+            password,
+            block_size,
+            protected,
+            GroupOptions::named(group_name),
         )
         .await?;
         let mut opened = manager::open_volume(&id, password.as_bytes(), volumes)?;
@@ -13269,7 +13284,7 @@ mod tests {
             let volumes = tempfile::tempdir().unwrap();
             let cfg = tempfile::tempdir().unwrap();
             let mock = Arc::new(MockTransport::new_unbound());
-            let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"), volumes.path(), "exported-master-root", "original-password", None, true, None).await.unwrap();
+            let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"), volumes.path(), "exported-master-root", "original-password", None, true, GroupOptions::named(None)).await.unwrap();
             let password = cfg.path().join("password");
             std::fs::write(&password, "original-password").unwrap();
             let opened = teagarden_mfa::unlock::open_volume(&id, &teagarden_mfa::unlock::UnlockInputs { password: Some(b"original-password"), ..Default::default() }, volumes.path()).unwrap();
@@ -13519,7 +13534,7 @@ mod tests {
             "original-password",
             None,
             true,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14753,7 +14768,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14862,7 +14877,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14888,7 +14903,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14959,7 +14974,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15034,7 +15049,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             true,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15163,7 +15178,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15427,7 +15442,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15524,7 +15539,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15696,7 +15711,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15752,7 +15767,7 @@ mod tests {
             let cfg = tempfile::tempdir().unwrap();
             let mock = Arc::new(MockTransport::new_unbound());
             let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"),
-                volumes.path(), "stdin-rotate", "original-password", None, false, None).await.unwrap();
+                volumes.path(), "stdin-rotate", "original-password", None, false, GroupOptions::named(None)).await.unwrap();
             let replacement = cfg.path().join("replacement");
             std::fs::write(&replacement, b"replacement-password").unwrap();
             let old_file = cfg.path().join("old");
@@ -15788,7 +15803,7 @@ mod tests {
                 "original-password",
                 None,
                 false,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -16382,7 +16397,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -16463,7 +16478,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();

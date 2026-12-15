@@ -134,16 +134,64 @@ change it there.
 - Topic titles keep their random words; the topic icon colour is chosen at
   random from Telegram's six topic colours instead of always the default.
 - Group description: an English-looking text that carries an encrypted
-  description. The plaintext (a description the user gives, or nothing) is
-  encrypted under a per-identity description key kept in `group.json`, with a
-  synthetic nonce, and the ciphertext is encoded as sentences from a small
-  grammar: templates such as "Quiet otters gather beside the old harbor at
-  dawn." whose slots each select one of 256 words of the right kind. The
-  template choice also carries bits. Without the key the text reads as odd
-  prose; with it, `teagarden group description` shows the plaintext. The
-  255-character limit allows a short description (about 20 bytes); a longer
-  one is refused with its limit. When there is no description, the text
-  encodes random bytes so every group has one.
+  description. Built as described below; the code is
+  `crates/teagarden-core/src/volume/description.rs`.
+
+### Description codec (as built)
+
+Bytes become sentences. Each sentence is one of four templates, chosen by two
+bits, and each of the five slots in it selects one of 256 words, so a sentence
+carries 2 + 5 x 8 = 42 bits:
+
+| # | Template | Example |
+|---|----------|---------|
+| 0 | `Adj Plural Verb Adj Plural.` | Quiet otters wander old harbors. |
+| 1 | `Adj Plural Verb the Adj Noun.` | Quiet otters guard the old harbor. |
+| 2 | `the Adj Noun Verbs Adj Plural.` | The quiet otter guards old harbors. |
+| 3 | `Adj Plural Verb in Adj Plural.` | Quiet otters wander in old harbors. |
+
+- Lists: `Adj`, `Noun` and `Verb` are hand-written lists of 256 lower-case
+  ASCII words (at most six letters each). `Plural` is `Noun` + `s` and `Verbs`
+  is `Verb` + `s`; nouns and verbs end in a letter that takes a plain `s`. All
+  five lists and the fixed words `the` and `in` are pairwise disjoint (tested),
+  so every word names one list and index and the sequence of lists names the
+  template. Decoding is exact and needs no search.
+- The lists are the format: changing a word makes every description written
+  with the old list unreadable, so they are frozen once a release has used
+  them. Nouns are regular count nouns (no "sheep", "rice" or "mouse"), so the
+  plurals read as English.
+- Payload: `[length byte] ++ data`, most significant bit first, over as many
+  sentences as it needs; the unused bits of the last sentence are random filler.
+- Capacity: the encoder promises that any payload fits in 255 characters, so
+  the bound comes from the longest word of each list: the longest sentence is
+  41 characters (template 2), six sentences are at most 251 characters, seven
+  could reach 293. Six sentences hold 252 bits, which is **30 bytes** of codec
+  payload after the length byte. Typical text is shorter than the bound.
+- Encryption: plaintext, tag and ciphertext. Two BLAKE3 `derive_key` subkeys
+  of the 32-byte description key (MAC and cipher). The tag is the first 12 bytes
+  of keyed BLAKE3 of the plaintext; it is the nonce of ChaCha20 (IETF) under
+  the cipher subkey, and it is checked in constant time on decrypt. The codec
+  payload is `tag ++ ciphertext`, so the longest description is **18 bytes**
+  (30 - 12). A longer one is refused with "the description is N bytes; the
+  limit is 18 bytes", before Telegram is contacted.
+- The same note and key give the same payload, so the leading sentences repeat
+  and show that two notes are equal; only the unused bits at the end of the
+  last sentence are random. An 8-byte note fills four sentences exactly, so its
+  text is identical each time: `set_group_about` treats Telegram's
+  `CHAT_ABOUT_NOT_MODIFIED` as success. The number of sentences shows a note's
+  length to within about 5 bytes; descriptions are not padded to one length.
+- No description: the codec carries 13 to 30 random bytes. Reading with the
+  key, they fail the tag check, which the CLI reports as "no description is
+  set"; the same report covers a wrong key and edited text.
+- Key: 32 random bytes as hex in `group.json` (`description_key`, absent from
+  older files, which still load). Made when the group is created and saved in
+  the same write as the group id; made on first `group description --set` for
+  an older file. Debug output shows it redacted.
+- CLI: `volume create --group-description TEXT` and `dev create
+  --group-description TEXT` (group creation only); `group description` reads
+  the about text from Telegram (`channels.getFullChannel`) and prints the note;
+  `group description --set TEXT` writes it (`messages.editChatAbout`; an empty
+  TEXT writes random text).
 
 ## 5. Bots
 

@@ -614,8 +614,8 @@ fn new_volume_config(
 ) -> Result<(VolumeConfig, VolumePaths)> {
     let display_name = name
         .map(std::string::ToString::to_string)
-        .unwrap_or_else(names::generate_group_name);
-    let group_name = names::generate_group_name();
+        .unwrap_or_else(names::generate_three_word_name);
+    let group_name = names::generate_three_word_name();
     let mut config = VolumeConfig::new(display_name, group_name);
 
     // Optional per-volume block size override (default is BlockConfig::default()).
