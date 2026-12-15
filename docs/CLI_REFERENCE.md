@@ -205,7 +205,7 @@ Options:
   -v, --verbose               Enable verbose logging (sets RUST_LOG=debug)
       --password-file <PATH>  Read the password from this file instead of prompting (use `-` for stdin)
       --key-protection        Root the volume in a key-slot vault: its keys derive from a random master key that only an enrolled slot can unwrap. Key slots — any one enrolled slot opens the volume (like LUKS). The passphrase becomes one slot and a recovery co-slot is auto-enrolled (its sentence is printed once). Add device slots with `keyslot enroll`; remove slots (e.g. the passphrase) with `keyslot remove-slot`
-      --group-name <NAME>     Name for the shared Telegram storage group, created once on your first volume and reused by every volume after (has no effect if the group already exists). If omitted, a random three-word name is used, so the title reveals nothing about your data
+      --group-name <NAME>     Name for the shared Telegram storage group, created once on your first volume and reused by every volume after (has no effect if the group already exists). If omitted, a random name that reads like an ordinary group title is used (the form varies), so it reveals nothing about your data. A name you give is sent as typed
   -h, --help                  Print help
 ```
 

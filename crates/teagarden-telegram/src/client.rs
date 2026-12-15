@@ -937,17 +937,7 @@ impl TelegramClient {
     /// Returns `(group_id, group_access_hash)`. The caller persists these app-wide
     /// (e.g. `~/.config/teagarden/group.json`) and reuses the group for every volume.
     pub async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
-        // Pad an unusually short title so Telegram never sees a degenerate
-        // 1-2 char group name — but never brand the padding with this tool's
-        // name; a random suffix is just as effective and reveals nothing.
-        let title: String = {
-            let t = if title.chars().count() >= 5 {
-                title.to_string()
-            } else {
-                format!("{title} {}", uuid::Uuid::new_v4().simple())
-            };
-            t.chars().take(255).collect()
-        };
+        let title = forum_group_title(title);
 
         let guard = self.inner.lock().await;
         let client = guard.as_ref().ok_or(TelegramError::NotConnected)?.clone();
@@ -1025,7 +1015,7 @@ impl TelegramClient {
                     access_hash: group_access_hash,
                 }),
                 title,
-                icon_color: None,
+                icon_color: Some(random_topic_icon_color()),
                 icon_emoji_id: None,
                 random_id: generate_random_i64(),
                 send_as: None,
@@ -2649,6 +2639,26 @@ mod upload_part_tests {
     }
 }
 
+/// The six topic icon colours Telegram allows (`messages.createForumTopic`
+/// accepts only these RGB values for `icon_color`).
+pub const TOPIC_ICON_COLORS: [i32; 6] =
+    [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
+
+/// One of [`TOPIC_ICON_COLORS`], chosen at random, so topics do not all carry
+/// the default colour.
+pub fn random_topic_icon_color() -> i32 {
+    use rand::seq::SliceRandom;
+    *TOPIC_ICON_COLORS
+        .choose(&mut rand::thread_rng())
+        .expect("the colour list is not empty")
+}
+
+/// The group title as sent to Telegram: exactly as given, cut to Telegram's
+/// 255-character limit. A short title is not padded.
+pub fn forum_group_title(title: &str) -> String {
+    title.chars().take(255).collect()
+}
+
 /// A random i64 for `random_id` / `file_id`. Uses the OS RNG (already a dependency).
 fn generate_random_i64() -> i64 {
     use rand::Rng;
@@ -2978,5 +2988,38 @@ mod metadata_limit_tests {
         // The part count the uploader computes for the largest accepted size is
         // exactly Telegram's 4000.
         assert_eq!(MAX_METADATA_UPLOAD_BYTES.div_ceil(UPLOAD_CHUNK_SIZE), 4000);
+    }
+}
+
+#[cfg(test)]
+mod group_shape_tests {
+    use super::*;
+
+    #[test]
+    fn topic_icon_colour_is_always_one_of_telegrams_six() {
+        let allowed = [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
+        assert_eq!(TOPIC_ICON_COLORS, allowed);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let c = random_topic_icon_color();
+            assert!(allowed.contains(&c), "{c:#x}");
+            seen.insert(c);
+        }
+        assert_eq!(seen.len(), 6, "every colour should come up in 2000 draws");
+    }
+
+    #[test]
+    fn short_group_titles_are_sent_as_typed() {
+        for t in ["a", "ab", "abcd", "Hi", ""] {
+            assert_eq!(forum_group_title(t), t);
+        }
+    }
+
+    #[test]
+    fn long_group_titles_are_cut_to_255_characters() {
+        let long = "é".repeat(300);
+        let sent = forum_group_title(&long);
+        assert_eq!(sent.chars().count(), 255);
+        assert_eq!(forum_group_title(&"x".repeat(255)).len(), 255);
     }
 }

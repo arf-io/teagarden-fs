@@ -98,7 +98,7 @@ pub async fn allocate_topic(
             (gid, ghash)
         }
     };
-    let topic_title = teagarden_core::volume::names::generate_group_name();
+    let topic_title = teagarden_core::volume::names::generate_three_word_name();
     let topic_id = forum
         .create_topic(group_id, group_access_hash, &topic_title)
         .await

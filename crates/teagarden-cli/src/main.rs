@@ -301,8 +301,9 @@ enum VolumeAction {
         key_protection: bool,
         /// Name for the shared Telegram storage group, created once on your first
         /// volume and reused by every volume after (has no effect if the group
-        /// already exists). If omitted, a random three-word name is used, so the
-        /// title reveals nothing about your data.
+        /// already exists). If omitted, a random name that reads like an ordinary
+        /// group title is used (the form varies), so it reveals nothing about
+        /// your data. A name you give is sent as typed.
         #[arg(long, value_name = "NAME")]
         group_name: Option<String>,
     },

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Storage-group titles no longer follow one three-word pattern: the default
+  title comes from one of nine templates (a word pair, "The ...", a
+  possessive, a word and a year, a place and an activity, a single word and
+  others). A title you give with `--group-name` is sent as typed; the random
+  32-hex suffix added to titles shorter than five characters is gone.
+- Each new forum topic gets a random one of Telegram's six topic icon colours
+  instead of always the default.
 - Every document a volume sends to Telegram is sealed and named with a random
   UUID. Telegram no longer sees `teagarden-*.tgh`/`.tgf`/`.tgk` names, format
   magics, the volume UUID, group and topic ids, salt, KDF cost, slot labels,

@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
     }
     // Random words, like every real topic: a title is visible to Telegram and a
     // readable one would say what this probe is.
-    let title = teagarden_core::volume::names::generate_group_name();
+    let title = teagarden_core::volume::names::generate_three_word_name();
     let topic_id = c0
         .create_topic(group_id, group_hash, &title)
         .await

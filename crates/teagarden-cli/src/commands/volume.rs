@@ -1122,7 +1122,7 @@ pub async fn create(
 
     let display_name: String = name
         .clone()
-        .unwrap_or_else(volume_names::generate_group_name);
+        .unwrap_or_else(volume_names::generate_three_word_name);
 
     // All local input is checked before Telegram is contacted at all.
     validate_create_input(&password, None)?;
@@ -2216,7 +2216,7 @@ pub async fn attach_command(
     }
     let mut config = VolumeConfig::new(
         format!("Attached {}", &header.volume_id.to_string()[..8]),
-        volume_names::generate_group_name(),
+        volume_names::generate_three_word_name(),
     );
     config.volume_id = header.volume_id;
     config.telegram_group_id = group_id;
