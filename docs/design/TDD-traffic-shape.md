@@ -138,10 +138,25 @@ change it there.
 
 ## 6. Updates, headers and topics
 
-- Updates: the user session already opens grammers' update stream and drops
-  it. The watcher reads that stream and wakes on new messages in the volume's
-  topics; a resynchronisation at a random interval of several minutes covers
-  missed updates. The fixed 4 s / 30 s polling goes away.
+- Updates (built, `feat/push-updates`): every logged-in session reads
+  grammers' update stream for as long as it is connected
+  (`topic_watch::spawn_drain`). The stream used to be opened and never read,
+  so its unbounded queue grew with every update the account received while a
+  mount ran. grammers fills gaps with `updates.getDifference` and
+  `updates.getChannelDifference` on Telegram's documented deadlines. A new
+  message in a watched topic (`UpdateNewChannelMessage`; posted messages name
+  the topic in `reply_to_msg_id`, replies in `reply_to_top_id`, General has
+  no topic header) wakes the mount's watcher, which waits a random 0.5–3 s
+  so one save's documents are read together, then reads the topic with
+  `collect_topic_batch` as before. Updates are only a wake signal; the cursor
+  and pagination are unchanged. With no push the watcher re-reads the topic
+  after a random 3–9 minutes, drawn afresh each time. It also reads once at
+  start and when local file activity wakes it, as before. The fixed 4 s / 30
+  s polling is gone: an idle mount made 20 topic reads in ten minutes and now
+  makes at most 4. Bot API sessions receive no pushes; a mount with bots
+  takes its pushes from the user session. Not verified against live
+  Telegram: that a user session is pushed every new message in a forum
+  supergroup it belongs to.
 - Headers: every file object's TGFE trailer already carries the complete
   header, so the header travels with every file. With sealing and padding, a
   standalone header document is indistinguishable from any other document.

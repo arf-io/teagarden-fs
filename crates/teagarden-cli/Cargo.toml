@@ -76,6 +76,7 @@ teagarden-mfa = { workspace = true, features = ["test-util"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 teagarden-telegram = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 # macOS/BSD: fuser's pure-Rust mount is Linux-only (its build.rs panics otherwise);
 # enable the `libfuse` feature so it links libfuse / macFUSE via pkg-config.
