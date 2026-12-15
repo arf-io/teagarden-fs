@@ -31,8 +31,8 @@ header-revision floor; a fresh attach needs a separate freshness check. See the
 
 ## What is the file-size limit?
 
-The supported new-save plaintext maximum is 2,092,860,184 bytes on ordinary
-accounts, or 4,189,980,184 bytes with Premium. Each version is a single document.
+The supported new-save plaintext maximum is 2,092,860,056 bytes on ordinary
+accounts, or 4,189,980,056 bytes with Premium. Each version is a single document.
 
 ## Are symbolic links supported?
 

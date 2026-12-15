@@ -216,6 +216,12 @@ enum Commands {
         /// Recover objects with missing owner source provenance and label them UNVERIFIED.
         #[arg(long)]
         include_unverified: bool,
+        /// The volume's Telegram group and topic (GROUP_ID:TOPIC_ID). Opening
+        /// documents downloaded straight from Telegram with a password needs
+        /// them; without this flag the volumes attached on this computer are
+        /// tried. A recovery or exported-root sentence does not need them.
+        #[arg(long, value_name = "GROUP_ID:TOPIC_ID")]
+        volume: Option<String>,
     },
 }
 
@@ -313,6 +319,22 @@ enum VolumeAction {
         /// Owner public key copied from the creating computer (required for TGHD2).
         #[arg(long, value_name = "HEX")]
         owner_public_key: Option<String>,
+    },
+    /// Seal what a volume sends to Telegram (volumes created before 1.1).
+    ///
+    /// On the owner's computer this gives the volume its wire-seal keys and
+    /// publishes them in the sealed header; on any other computer it fetches
+    /// them. A key-protected volume is sealed with both its password and its
+    /// recovery sentence.
+    Seal {
+        /// Volume display name or UUID (prefix match accepted).
+        volume: String,
+        /// Read the volume password from a file instead of prompting.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<String>,
+        /// Read the recovery sentence from this file.
+        #[arg(long, value_name = "PATH")]
+        recovery_file: Option<String>,
     },
     /// Mount a volume at the given path, or at the teagarden.fstab mountpoint if omitted.
     Mount {
@@ -1379,6 +1401,18 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             }
+            VolumeAction::Seal {
+                volume,
+                password_file,
+                recovery_file,
+            } => {
+                commands::volume::seal(
+                    &volume,
+                    password_file.as_deref(),
+                    recovery_file.as_deref(),
+                )
+                .await?;
+            }
             VolumeAction::Attach {
                 group_topic,
                 password_file,
@@ -1820,8 +1854,9 @@ async fn main() -> anyhow::Result<()> {
             file_id,
             owner_public_key,
             include_unverified,
+            volume,
         } => {
-            commands::decrypt::run(
+            commands::decrypt::run_with_volume(
                 &input,
                 out.as_deref(),
                 password_file.as_deref(),
@@ -1829,6 +1864,7 @@ async fn main() -> anyhow::Result<()> {
                 file_id,
                 owner_public_key.as_deref(),
                 include_unverified,
+                volume.as_deref(),
             )?;
         }
 

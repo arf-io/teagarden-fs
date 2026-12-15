@@ -13,8 +13,8 @@ device. The Apple silicon build and non-mount tests have passed. The
 status of native macOS mounts, physical FIDO2 and live Telegram revocation.
 
 Each saved file version is one self-describing encrypted Telegram document (TGFV),
-with a supported new-save plaintext maximum of 2,092,860,184 bytes on ordinary
-accounts or 4,189,980,184 bytes with Telegram Premium. Segmented encryption allows
+with a supported new-save plaintext maximum of 2,092,860,056 bytes on ordinary
+accounts or 4,189,980,056 bytes with Telegram Premium. Segmented encryption allows
 partial reads. A downloaded new-format document can be decrypted with
 `teagarden decrypt` and its password or recovery sentence alone. The volume
 header (TGHD2) is signed by the owner. See [the object format](docs/OBJECT_FORMAT.md).

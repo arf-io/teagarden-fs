@@ -39,6 +39,7 @@ async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<
         "TGFV volume is missing its Telegram topic"
     );
     let transport = history_transport().await?;
+    super::wire_seal::install_parts(transport.as_ref(), &v.base_dir, &v.hierarchy, v.volume_id)?;
     let (_, header, _) = super::volume::discover_latest_header(
         transport.as_ref(),
         v.group_id,
@@ -281,6 +282,7 @@ pub(crate) struct OpenedVolume {
     current_epoch: u32,
     group_id: i64,
     topic_id: i64,
+    volume_id: uuid::Uuid,
     base_dir: std::path::PathBuf,
     owner_public_key: Option<String>,
     is_tgfv: bool,
@@ -391,6 +393,7 @@ pub(crate) fn open_for_read(
         current_epoch: result.config.current_epoch,
         group_id: result.config.telegram_group_id,
         topic_id: result.config.telegram_topic_id,
+        volume_id: result.config.volume_id,
         base_dir: result.paths.base_dir,
         owner_public_key: result.config.sdo_owner_public_key.clone(),
         is_tgfv,

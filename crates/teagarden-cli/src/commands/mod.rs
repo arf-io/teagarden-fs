@@ -10,6 +10,8 @@ pub mod sharing;
 pub mod status;
 pub mod utils;
 pub mod volume;
+pub(crate) mod wire_seal;
+pub(crate) mod wire_seal_files;
 
 pub mod decrypt;
 /// The TeaGarden encrypted block-device surface (`teagarden dev ...`), behind

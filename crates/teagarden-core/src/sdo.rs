@@ -37,11 +37,14 @@ pub const MAX_TGFV3_HEADER_BYTES: u64 = 64 * 1024;
 pub const MAX_TGFE_BYTES: u64 = MAX_HEADER_SIZE as u64 + 40;
 const DOCUMENT_CAPS: [u64; 2] = [2_000 * 1024 * 1024, 4_000 * 1024 * 1024];
 
-/// Worst-case complete wire size, reserving all supported v3/TGFE framing.
+/// Worst-case complete wire size, reserving all supported v3/TGFE framing
+/// and the wire seal every upload carries.
 pub const fn sdo_v3_upload_bound(plaintext: u64) -> Option<u64> {
     let segments = plaintext.div_ceil(SDO_SEGMENT_SIZE as u64);
     match plaintext.checked_add(segments * 16) {
-        Some(n) => n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES),
+        Some(n) => n.checked_add(
+            MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES + crate::wire::SEAL_PREFIX_LEN as u64,
+        ),
         None => None,
     }
 }
@@ -636,6 +639,59 @@ pub struct HeaderDocument {
     /// Immutable first access cutoff for each revoked installation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocation_cutoffs: BTreeMap<Uuid, RevocationCutoff>,
+    /// Wire-seal keys every member needs to write sealed documents (TGHD2
+    /// only). The header itself always travels sealed, so these are never
+    /// visible on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<HeaderWireKeys>,
+}
+
+/// The wire-seal keys a sealed volume's header carries (see `crate::wire`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderWireKeys {
+    /// Random per-volume key, 32 bytes as lowercase hexadecimal.
+    pub volume_key: String,
+    /// Password opener, 32 bytes as lowercase hexadecimal.
+    pub password_key: String,
+    /// Recovery-slot opener for key-protected volumes with a recovery slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key: Option<String>,
+}
+
+impl std::fmt::Debug for HeaderWireKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderWireKeys")
+            .field("recovery_key", &self.recovery_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeaderWireKeys {
+    /// Decode the three keys, refusing anything but 32-byte lowercase hex.
+    pub fn decode(&self) -> Result<([u8; 32], [u8; 32], Option<[u8; 32]>)> {
+        fn key(value: &str, what: &str) -> Result<[u8; 32]> {
+            if value.len() != 64 || value.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(CoreError::Manifest(format!(
+                    "header wire {what} key must be 64 lowercase hex characters"
+                )));
+            }
+            hex::decode(value)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    CoreError::Manifest(format!("header wire {what} key is not hexadecimal"))
+                })
+        }
+        Ok((
+            key(&self.volume_key, "volume")?,
+            key(&self.password_key, "password")?,
+            self.recovery_key
+                .as_deref()
+                .map(|value| key(value, "recovery"))
+                .transpose()?,
+        ))
+    }
 }
 
 impl HeaderDocument {
@@ -665,6 +721,12 @@ impl HeaderDocument {
                 .generation_cutoffs
                 .iter()
                 .any(|(generation, cutoff)| self.generation_cutoffs.get(generation) != Some(cutoff))
+            // Once sealed, a volume stays sealed under the same volume key.
+            || previous.wire.as_ref().is_some_and(|wire| {
+                self.wire
+                    .as_ref()
+                    .is_none_or(|next| next.volume_key != wire.volume_key)
+            })
         {
             return Err(CoreError::Manifest(
                 "owner policy rollback or changed immutable cutoff; retaining the observed policy"
@@ -882,11 +944,15 @@ impl HeaderDocument {
                 || !self.revoked_device_ids.is_empty()
                 || !self.revoked_account_bindings.is_empty()
                 || self.rotation_state.is_some()
-                || self.generation_boundary_message_id.is_some())
+                || self.generation_boundary_message_id.is_some()
+                || self.wire.is_some())
         {
             return Err(CoreError::Serialization(
                 "TGHD1 cannot carry TGHD2 fields".into(),
             ));
+        }
+        if let Some(wire) = &self.wire {
+            wire.decode()?;
         }
         if self.format == 2 {
             let key = self
@@ -955,6 +1021,7 @@ impl HeaderDocument {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         }
     }
 }

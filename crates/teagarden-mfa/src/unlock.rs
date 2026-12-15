@@ -1110,6 +1110,7 @@ fn encode_slot_header(
         generation_boundary_message_id: None,
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
+        wire: None,
     };
     header
         .encode(&hierarchy.integrity)

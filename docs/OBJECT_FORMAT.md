@@ -129,11 +129,12 @@ last segment, otherwise 0). This binds order, count, finality, and version.
 `content_sha256` authenticates the complete reconstructed plaintext in addition
 to each segment's AEAD tag.
 
-The supported new-save plaintext maximum is 2,092,860,184 bytes for ordinary
-accounts and 4,189,980,184 bytes for Premium accounts. The corresponding wire
+The supported new-save plaintext maximum is 2,092,860,056 bytes for ordinary
+accounts and 4,189,980,056 bytes for Premium accounts. The corresponding wire
 caps are 2,097,152,000 and 4,194,304,000 bytes. The plaintext bound reserves
 65,536 bytes for the complete TGFV3 header, 4,194,344 bytes for TGFE
-JSON, framing and MAC, and a 16-byte tag per 1,048,576-byte segment. At each
+JSON, framing and MAC, 128 bytes for the wire seal (see "Wire seal" below),
+and a 16-byte tag per 1,048,576-byte segment. At each
 maximum the reserved wire bound equals the transport cap; one additional
 plaintext byte exceeds it. Premium status is checked before upload. Paths are at most 4096 bytes and 256
 components; absolute, empty, dot, dot-dot, and NUL components are rejected.

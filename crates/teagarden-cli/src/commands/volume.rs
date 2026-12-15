@@ -211,7 +211,14 @@ pub(crate) fn load_or_create_device_keypair(
 
 /// Resolve the authenticated account's group peer before requiring a channel
 /// cache. `connect_user_session` intentionally starts without a selected topic.
-async fn bind_opened_topic(transport: &dyn ForumAdmin, config: &VolumeConfig) -> Result<i64> {
+/// Installs this computer's wire-seal keys for the volume first, so every
+/// later read opens sealed documents and every upload is sealed.
+async fn bind_opened_topic(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+) -> Result<i64> {
+    super::wire_seal::install(transport, opened)?;
+    let config = &opened.config;
     transport
         .list_topic_page(
             config.telegram_group_id,
@@ -239,7 +246,7 @@ async fn upgrade_owner_command<T: ForumAdmin + 'static>(
     client: Arc<T>,
     opened: &manager::OpenVolumeResult,
 ) -> Result<()> {
-    let group_access_hash = bind_opened_topic(client.as_ref(), &opened.config).await?;
+    let group_access_hash = bind_opened_topic(client.as_ref(), opened).await?;
     upgrade_owner_with_transport(client, group_access_hash, opened).await
 }
 
@@ -351,7 +358,7 @@ pub(crate) async fn rotate_root_command<T: ForumAdmin + 'static>(
     opened: &manager::OpenVolumeResult,
     password: &[u8],
 ) -> Result<()> {
-    let access_hash = bind_opened_topic(transport.as_ref(), &opened.config).await?;
+    let access_hash = bind_opened_topic(transport.as_ref(), opened).await?;
     revoke_device_with_transport(
         transport,
         access_hash,
@@ -374,7 +381,7 @@ async fn revoke_and_rotate_command<T: ForumAdmin + 'static>(
     telegram_session: Option<i64>,
     log_out_all_other_telegram_sessions: bool,
 ) -> Result<()> {
-    let group_access_hash = bind_opened_topic(client.as_ref(), &opened.config).await?;
+    let group_access_hash = bind_opened_topic(client.as_ref(), opened).await?;
     revoke_device_with_transport(
         client,
         group_access_hash,
@@ -1191,6 +1198,24 @@ pub(crate) async fn create_command(
         )
         .map_err(|e| anyhow::anyhow!("create protected volume: {e}"))?;
 
+        let recovery_secret = super::wire_seal::sentence_secret(pc.recovery_sentence.as_str())
+            .context("decode the new recovery sentence for the wire seal")?;
+        let seal = super::wire_seal::SealKeys::generate(
+            password.as_bytes(),
+            Some(&recovery_secret),
+            group_id,
+            topic_id,
+        )?;
+        super::wire_seal::store(
+            &pc.created.paths.base_dir,
+            &pc.created.hierarchy.wrapping,
+            pc.created.config.volume_id,
+            &seal,
+        )?;
+        forum
+            .install_wire_keys(seal.wire_keys(&pc.created.hierarchy))
+            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+
         let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
         publish_initial_header(
             forum,
@@ -1248,6 +1273,16 @@ pub(crate) async fn create_command(
 
     let opened = manager::open_volume(&resp.volume_id, password.as_bytes(), volumes_dir)
         .context("reopen newly created volume to publish its portable header")?;
+    let seal = super::wire_seal::SealKeys::generate(password.as_bytes(), None, group_id, topic_id)?;
+    super::wire_seal::store(
+        &opened.paths.base_dir,
+        &opened.hierarchy.wrapping,
+        opened.config.volume_id,
+        &seal,
+    )?;
+    forum
+        .install_wire_keys(seal.wire_keys(&opened.hierarchy))
+        .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
     publish_initial_header(
         forum,
         &opened.config,
@@ -1389,6 +1424,15 @@ async fn publish_initial_header_in_transaction(
         generation_boundary_message_id: None,
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
+        wire: match owner_signing_key {
+            Some(_) => super::wire_seal::load(
+                config_path.parent().context("volume config has no parent")?,
+                &hierarchy.wrapping,
+                config.volume_id,
+            )?
+            .map(|keys| keys.to_header()),
+            None => None,
+        },
     };
     let bytes = match owner_signing_key.as_ref() {
         Some(signing_key) => header
@@ -1456,7 +1500,7 @@ pub(super) async fn prepare_slot_header_update(
         !opened.config.sdo_header_pending,
         "portable header publication is pending; mount to repair it before changing slots"
     );
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic(transport, opened).await?;
     let (_, header, wire) = discover_latest_header(
         transport,
         opened.config.telegram_group_id,
@@ -1492,7 +1536,7 @@ pub(super) async fn publish_slot_header_update_in_transaction(
     admin: &manager::OwnerAdminLock,
 ) -> Result<()> {
     admin.require_config(&opened.paths.config_path)?;
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic(transport, opened).await?;
     load_owner_capability(&opened.paths.config_path)
         .context("global slot changes require the owner capability")?;
     let (_, mut header, _) = discover_latest_header(
@@ -1542,6 +1586,182 @@ pub(super) async fn publish_slot_header_update_in_transaction(
     Ok(())
 }
 
+/// Seal a volume's traffic: on the owner's computer, give a volume created
+/// before wire sealing its keys and publish them in the (sealed) header; on
+/// any other computer, fetch the keys the owner published.
+pub async fn seal(
+    volume: &str,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+) -> Result<()> {
+    let volumes_dir = manager::default_volumes_dir();
+    let id = resolve_volume_id(volume, &volumes_dir)?;
+    if let Some(mountpoint) = active_fuse_mounts().get(&id) {
+        anyhow::bail!(
+            "volume '{volume}' is mounted at {mountpoint}; unmount it first \
+             (`teagarden volume unmount {mountpoint}`), then run `teagarden volume seal` again"
+        );
+    }
+    let _volume_lock = manager::VolumeLock::acquire_exclusive(&volumes_dir.join(&id))
+        .map_err(|e| anyhow::anyhow!("cannot seal volume '{volume}' now: {e}"))?;
+    let config_path = volumes_dir.join(&id).join("volume.json");
+    let owner = manager::load_owner_capability(&config_path).is_ok();
+    // The owner needs the password (and, for a key-protected volume, the
+    // recovery sentence) to make the openers; anyone else only unlocks.
+    let (opened, password, recovery_secret) = if owner {
+        let (opened, password) =
+            utils::open_volume_any_retaining_password(&id, password_file, None, &volumes_dir)?;
+        let password = password.context("the owner seals with the volume password")?;
+        let recovery_secret = if opened.config.key_protection.is_some() {
+            let sentence = match utils::read_recovery_sentence(recovery_file)? {
+                Some(sentence) => sentence,
+                None => utils::prompt_password("Enter the volume's recovery sentence: ")?,
+            };
+            // Prove the sentence opens this volume before deriving from it.
+            teagarden_mfa::unlock::open_volume(
+                &id,
+                &teagarden_mfa::unlock::UnlockInputs {
+                    recovery_sentence: Some(sentence.as_str()),
+                    ..Default::default()
+                },
+                &volumes_dir,
+            )
+            .map_err(|e| anyhow::anyhow!("the recovery sentence does not open this volume: {e}"))?;
+            Some(super::wire_seal::sentence_secret(sentence.as_str())?)
+        } else {
+            None
+        };
+        (opened, Some(password), recovery_secret)
+    } else {
+        let opened = utils::open_volume_any(&id, password_file, recovery_file, &volumes_dir)?;
+        (opened, None, None)
+    };
+    #[cfg(test)]
+    if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(Arc::clone) {
+        println!(
+            "{}",
+            seal_command(
+                client.as_ref(),
+                &opened,
+                password.as_ref().map(|p| p.as_bytes()),
+                recovery_secret.as_deref(),
+            )
+            .await?
+        );
+        return Ok(());
+    }
+    let client = connect_user_session().await?;
+    println!(
+        "{}",
+        seal_command(
+            &client,
+            &opened,
+            password.as_ref().map(|p| p.as_bytes()),
+            recovery_secret.as_deref(),
+        )
+        .await?
+    );
+    Ok(())
+}
+
+async fn seal_command(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+    password: Option<&[u8]>,
+    recovery_secret: Option<&[u8; 32]>,
+) -> Result<String> {
+    use super::wire_seal::{self as seal, SealKeys};
+    let base_dir = &opened.paths.base_dir;
+    let volume_id = opened.config.volume_id;
+    bind_opened_topic(transport, opened).await?;
+    let pinned = opened.config.sdo_owner_public_key.as_deref();
+    let discover = || {
+        discover_latest_header(
+            transport,
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+            &opened.hierarchy.integrity,
+            pinned,
+        )
+    };
+    let (_, header, _) = discover()
+        .await?
+        .context("volume has no authenticated current header")?;
+    policy::observe(&opened.paths.config_path, &header)?;
+    anyhow::ensure!(
+        header.volume_id == volume_id,
+        "authenticated header belongs to another volume"
+    );
+    let local = seal::load(base_dir, &opened.hierarchy.wrapping, volume_id)?;
+    if let Some(published) = seal::from_authenticated_header(&header)? {
+        if let Some(local) = &local {
+            anyhow::ensure!(
+                local.volume == published.volume,
+                "this computer's wire-seal keys differ from the ones in the volume header"
+            );
+            return Ok("This volume is already sealed on this computer.".into());
+        }
+        seal::store(base_dir, &opened.hierarchy.wrapping, volume_id, &published)?;
+        return Ok("Fetched the volume's wire-seal keys; this computer now seals what it sends.".into());
+    }
+    let password = password.context(
+        "the volume's owner has not sealed it yet; run `teagarden volume seal` on the owner's \
+         computer first, then run it again here",
+    )?;
+    anyhow::ensure!(
+        header.format == 2,
+        "this volume's header predates owner signing (TGHD1) and cannot carry wire-seal keys"
+    );
+    let keys = match local {
+        Some(keys) => keys,
+        None => {
+            anyhow::ensure!(
+                opened.config.key_protection.is_none() || recovery_secret.is_some(),
+                "a key-protected volume is sealed with its recovery sentence as well"
+            );
+            let keys = SealKeys::generate(
+                password,
+                recovery_secret,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+            )?;
+            // Keep the keys before anything uses them, so a retry reuses them.
+            seal::store(base_dir, &opened.hierarchy.wrapping, volume_id, &keys)?;
+            keys
+        }
+    };
+    transport
+        .install_wire_keys(keys.wire_keys(&opened.hierarchy))
+        .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+    let mut current = manager::OpenVolumeResult {
+        config: opened.config.clone(),
+        paths: manager::VolumePaths::new(opened.paths.base_dir.clone()),
+        hierarchy: opened.hierarchy.clone(),
+    };
+    // Finish a header revision left pending (now sealed) before adding ours.
+    repair_pending_header_before_mount(transport, &mut current).await?;
+    let (_, mut header, _) = discover()
+        .await?
+        .context("volume has no authenticated current header")?;
+    policy::observe(&current.paths.config_path, &header)?;
+    if header.wire.is_none() {
+        header.wire = Some(keys.to_header());
+        publish_signed_header_update(
+            transport,
+            &current.config,
+            &current.hierarchy,
+            &current.paths.config_path,
+            current.config.sdo_header_revision_published,
+            header,
+        )
+        .await
+        .context("publish the sealed header revision")?;
+    }
+    Ok("Sealed this volume: every document it sends to Telegram is now sealed under a random \
+        name. Run `teagarden volume seal` on each other computer that writes to it."
+        .into())
+}
+
 /// Print the authenticated installation registry and Telegram authorizations.
 pub async fn device_list(
     volume: &str,
@@ -1566,7 +1786,7 @@ async fn device_list_command(
     opened: &manager::OpenVolumeResult,
 ) -> Result<String> {
     use std::fmt::Write as _;
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic(transport, opened).await?;
     let (_, header, _) = discover_latest_header(
         transport,
         opened.config.telegram_group_id,
@@ -1633,7 +1853,6 @@ async fn device_list_command(
 
 /// Publish the next owner-signed revision while retaining exact retry bytes in the
 /// authenticated local config until Telegram acknowledges the upload.
-#[cfg(test)]
 async fn publish_signed_header_update(
     transport: &dyn ForumAdmin,
     config: &VolumeConfig,
@@ -1910,6 +2129,12 @@ pub async fn attach_command(
     volumes_dir: &std::path::Path,
     owner_public_key: Option<&str>,
 ) -> Result<manager::OpenVolumeResult> {
+    // Sealed documents open with the credential alone; nothing is read before
+    // these opening keys are installed.
+    let openers = super::wire_seal::credential_openers(credential, recovery, group_id, topic_id)?;
+    transport
+        .install_wire_keys(openers)
+        .map_err(|e| anyhow::anyhow!("install wire-seal opening keys: {e}"))?;
     let selected = scan_header_topic(transport, group_id, topic_id).await?;
     let (document, untrusted, bytes) =
         selected.ok_or_else(|| anyhow::anyhow!("no TGHD header found in Telegram topic"))?;
@@ -1925,6 +2150,12 @@ pub async fn attach_command(
         .context("authenticate newest Telegram header")?;
     if header.group_id != group_id || header.topic_id != topic_id {
         anyhow::bail!("authenticated TGHD header belongs to another Telegram topic");
+    }
+    let seal = super::wire_seal::from_authenticated_header(&header)?;
+    if let Some(keys) = &seal {
+        transport
+            .install_wire_keys(keys.wire_keys(&hierarchy))
+            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
     }
 
     let scan = scan_topic_sdo_objects(transport, group_id, topic_id, &header, &hierarchy).await?;
@@ -1995,6 +2226,14 @@ pub async fn attach_command(
         }
         manager::save_config_resealed(&mut config, &hierarchy, &staging_paths.config_path)
             .context("write authenticated local volume config")?;
+        if let Some(keys) = &seal {
+            super::wire_seal::store(
+                &staging_paths.base_dir,
+                &hierarchy.wrapping,
+                header.volume_id,
+                keys,
+            )?;
+        }
         build_attached_index(&staging_paths.db_path, &scan, &hierarchy)?;
         Ok(())
     })();
@@ -2716,7 +2955,7 @@ async fn refresh_device_transition(
         }
         before = page.raw_message_ids.last().copied();
         for document in page.documents {
-            if document.filename != "teagarden-device-handoff-v1.tgk" {
+            if transport.download_range(document.message_id, 0, 4).await? != b"TGKU" {
                 continue;
             }
             let wire = transport
@@ -3649,7 +3888,7 @@ async fn finish_history_migration(
                 continue;
             }
             let magic = transport.download_range(document.message_id, 0, 4).await?;
-            if document.filename == "teagarden-header-v1.tgh" || magic.as_slice() == b"TGHD" {
+            if magic.as_slice() == b"TGHD" {
                 obsolete_headers.push(document.message_id);
             }
         }
@@ -4475,7 +4714,7 @@ async fn export_objects_command(
     opened: &manager::OpenVolumeResult,
     out_dir: &std::path::Path,
 ) -> Result<()> {
-    bind_opened_topic(client, &opened.config).await?;
+    bind_opened_topic(client, opened).await?;
     let (newest_document, newest_header, _) = discover_latest_header(
         client,
         opened.config.telegram_group_id,
@@ -4638,6 +4877,7 @@ async fn repair_pending_header_before_mount(
     transport: &dyn BlockTransport,
     opened: &mut manager::OpenVolumeResult,
 ) -> Result<()> {
+    super::wire_seal::require(transport, opened)?;
     let admin = manager::OwnerAdminLock::acquire(&opened.paths.base_dir)?;
     let mut current: VolumeConfig =
         serde_json::from_slice(&std::fs::read(&opened.paths.config_path)?)?;
@@ -4759,6 +4999,7 @@ async fn prepare_sdo_mount(
     mut fs: CryptFs,
     authorization_hash: Option<i64>,
 ) -> Result<(CryptFs, i64)> {
+    super::wire_seal::require(transport.as_ref(), opened)?;
     if opened.config.sdo_header_pending {
         let mut pending = manager::OpenVolumeResult {
             config: opened.config.clone(),
@@ -9918,6 +10159,7 @@ mod tests {
             generation_boundary_message_id: Some(100),
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         let generations = generation_meta_keys(&header, &current).unwrap();
         assert_eq!(generations.len(), 2);
@@ -9973,6 +10215,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         let rotated = make_rotated_header(
             &header,
@@ -12788,7 +13031,7 @@ mod tests {
         target_hash: i64,
     ) -> PathBuf {
         let opened = f.open(b"original-password");
-        bind_opened_topic(f.mock.as_ref(), &opened.config)
+        bind_opened_topic(f.mock.as_ref(), &opened)
             .await
             .unwrap();
         let (_, header, _) = discover_latest_header(
@@ -16509,6 +16752,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         let wire = header
             .encode_v2(&source.hierarchy.integrity, &owner)
@@ -16707,6 +16951,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         let older = header
             .encode_v2(&source.hierarchy.integrity, &owner)
