@@ -729,7 +729,7 @@ pub async fn remove_slot(
     Ok(())
 }
 
-async fn prepare_changed_slot_header(
+pub(crate) async fn prepare_changed_slot_header(
     volume_id: &str,
     inputs: &UnlockInputs<'_>,
     volumes_dir: &std::path::Path,
@@ -743,6 +743,8 @@ async fn prepare_changed_slot_header(
     if opened.config.sdo_owner_public_key.is_none() {
         return Ok(());
     }
+    // The change publishes a header: refuse before connecting without keys.
+    super::wire_seal::require_local_opened(&opened)?;
     #[cfg(test)]
     if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(std::sync::Arc::clone) {
         return super::volume::prepare_slot_header_update(client.as_ref(), &opened, admin).await;

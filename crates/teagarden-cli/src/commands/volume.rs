@@ -292,10 +292,36 @@ pub async fn revoke_device(
         .map(revocation::load_confirmed_session_map)
         .transpose()?
         .unwrap_or_default();
-    let volumes_dir = manager::default_volumes_dir();
-    let volume_id = resolve_volume_id(volume, &volumes_dir)?;
+    revoke_device_in(
+        &manager::default_volumes_dir(),
+        volume,
+        installation_id,
+        password_file,
+        recovery_file,
+        telegram_session,
+        all_confirmed,
+        &confirmed_sessions,
+    )
+    .await
+}
+
+/// [`revoke_device`] after its prompts, in `volumes_dir`.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_device_in(
+    volumes_dir: &std::path::Path,
+    volume: &str,
+    installation_id: uuid::Uuid,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+    telegram_session: Option<i64>,
+    all_confirmed: bool,
+    confirmed_sessions: &revocation::ConfirmedSessions,
+) -> Result<()> {
+    let volume_id = resolve_volume_id(volume, volumes_dir)?;
     let admin = revocation::lock_owner_administration(&volumes_dir.join(&volume_id))?;
-    let opened = utils::open_volume_any(&volume_id, password_file, recovery_file, &volumes_dir)?;
+    let opened = utils::open_volume_any(&volume_id, password_file, recovery_file, volumes_dir)?;
+    // Revocation publishes a new header: refuse before connecting without keys.
+    super::wire_seal::require_local_opened(&opened)?;
     #[cfg(test)]
     if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(Arc::clone) {
         return revocation::command_in_transaction(
@@ -304,7 +330,7 @@ pub async fn revoke_device(
             installation_id,
             telegram_session,
             all_confirmed,
-            &confirmed_sessions,
+            confirmed_sessions,
             &admin,
         )
         .await;
@@ -316,7 +342,7 @@ pub async fn revoke_device(
         installation_id,
         telegram_session,
         all_confirmed,
-        &confirmed_sessions,
+        confirmed_sessions,
         &admin,
     )
     .await
@@ -7355,6 +7381,7 @@ pub(crate) async fn republish_in(
     if result.config.telegram_group_id == 0 {
         anyhow::bail!("volume '{volume}' has no Telegram channel recorded; cannot republish");
     }
+    super::wire_seal::require_local_opened(&result)?;
     let transport = connect(ChannelRef {
         id: result.config.telegram_group_id,
         access_hash: result.config.telegram_channel_access_hash,
@@ -7670,6 +7697,8 @@ async fn revert_in(
     let result = utils::open_volume_any(&volume_id, password_file, recovery_file, volumes_dir)?;
     harden_process();
     println!("Volume '{volume}' authenticated successfully.");
+    // A revert publishes: refuse before connecting without the wire-seal keys.
+    super::wire_seal::require_local_opened(&result)?;
 
     // Refuse-if-offline: the revert is a journaled mutation; without the channel it
     // cannot be logged, and an un-journaled mutation of a journaled table poisons
@@ -10026,6 +10055,143 @@ mod tests {
                 }
             }
             out
+        }
+
+        /// A volume with no wire-seal keys on this computer, its password
+        /// file, and a snapshot of every file in its directory.
+        async fn unsealed_owner_volume() -> (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            manager::OpenVolumeResult,
+            std::path::PathBuf,
+        ) {
+            let volumes = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let mock = MockTransport::new_unbound();
+            let owner = create(&mock, cfg.path(), volumes.path(), false).await;
+            std::fs::remove_file(
+                owner
+                    .paths
+                    .base_dir
+                    .join(super::super::super::wire_seal::LOCAL_FILE),
+            )
+            .unwrap();
+            let password = cfg.path().join("password");
+            std::fs::write(&password, "original-password").unwrap();
+            (volumes, cfg, owner, password)
+        }
+
+        fn directory_state(
+            dir: &std::path::Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            walkdir_files(dir)
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        }
+
+        fn assert_refused_unchanged(
+            what: &str,
+            result: Result<impl std::fmt::Debug>,
+            dir: &std::path::Path,
+            before: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            let error = format!("{:#}", result.expect_err(what));
+            assert!(
+                error.contains("teagarden volume seal"),
+                "{what} must name `teagarden volume seal`: {error}"
+            );
+            assert_eq!(&directory_state(dir), before, "{what} changed local files");
+        }
+
+        #[tokio::test]
+        async fn republish_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = republish_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                Some(password.to_str().unwrap()),
+                None,
+                true,
+                false,
+                Box::new(|_| Box::pin(async { panic!("Telegram must not be contacted") })),
+            )
+            .await;
+            assert_refused_unchanged("republish", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn revert_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = revert_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                "/f",
+                1,
+                Some(password.to_str().unwrap()),
+                None,
+            )
+            .await;
+            assert_refused_unchanged("revert", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn restore_version_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = super::super::super::history::restore_version_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                "/f",
+                "0",
+                Some(password.to_str().unwrap()),
+                None,
+            )
+            .await;
+            assert_refused_unchanged("restore-version", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn device_revoke_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = revoke_device_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                uuid::Uuid::new_v4(),
+                Some(password.to_str().unwrap()),
+                None,
+                None,
+                false,
+                &Default::default(),
+            )
+            .await;
+            assert_refused_unchanged("device revoke", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn slot_change_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, _password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let admin = manager::OwnerAdminLock::acquire(&owner.paths.base_dir).unwrap();
+            let inputs = teagarden_mfa::unlock::UnlockInputs {
+                password: Some(b"original-password"),
+                ..Default::default()
+            };
+            let result = super::super::super::mfa::prepare_changed_slot_header(
+                &owner.config.volume_id.to_string(),
+                &inputs,
+                volumes.path(),
+                &admin,
+            )
+            .await;
+            drop(admin);
+            assert_refused_unchanged("slot change", result, &owner.paths.base_dir, &before);
         }
 
         #[tokio::test]

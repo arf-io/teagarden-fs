@@ -3,7 +3,7 @@ use super::*;
 use teagarden_core::sdo::RevocationCutoff;
 use teagarden_telegram::client::TelegramAuthorizationInfo;
 
-type ConfirmedSessions = std::collections::BTreeMap<uuid::Uuid, ConfirmedSession>;
+pub(super) type ConfirmedSessions = std::collections::BTreeMap<uuid::Uuid, ConfirmedSession>;
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]

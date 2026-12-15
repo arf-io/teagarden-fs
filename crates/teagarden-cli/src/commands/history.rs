@@ -706,7 +706,7 @@ pub async fn restore_version(
     .await
 }
 
-async fn restore_version_in(
+pub(crate) async fn restore_version_in(
     volumes_dir: &std::path::Path,
     volume: &str,
     path: &str,
@@ -723,11 +723,7 @@ async fn restore_version_in(
     )?;
     anyhow::ensure!(v.is_tgfv, "volume restore-version requires a TGFV volume");
     // It publishes a new version: refuse up front without the wire-seal keys.
-    anyhow::ensure!(
-        super::wire_seal::load(&v.base_dir, &v.hierarchy.wrapping, v.volume_id)?.is_some(),
-        "{}",
-        super::wire_seal::NOT_SEALED
-    );
+    super::wire_seal::require_local(&v.base_dir, &v.hierarchy.wrapping, v.volume_id)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?

@@ -223,6 +223,30 @@ pub(crate) fn install(
 }
 
 /// Install the keys, or refuse with the command that fixes it.
+/// Refuse a command that will publish when this computer has no wire-seal
+/// keys for the volume. Reads only local state, so it runs before any
+/// connection to Telegram and before any local change.
+pub(crate) fn require_local(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+) -> Result<()> {
+    anyhow::ensure!(
+        load(base_dir, wrapping, volume_id)?.is_some(),
+        "{NOT_SEALED}"
+    );
+    Ok(())
+}
+
+/// [`require_local`] for an opened volume.
+pub(crate) fn require_local_opened(opened: &manager::OpenVolumeResult) -> Result<()> {
+    require_local(
+        &opened.paths.base_dir,
+        &opened.hierarchy.wrapping,
+        opened.config.volume_id,
+    )
+}
+
 pub(crate) fn require(
     transport: &dyn BlockTransport,
     opened: &manager::OpenVolumeResult,
