@@ -26,6 +26,8 @@ use teagarden_telegram::types::{ChannelRef, TelegramConfig};
 
 use super::mfa::{build_unlock_inputs, factor_label, FactorSelect};
 use super::utils;
+#[cfg(test)]
+mod multi_topic_tests;
 mod policy;
 mod revocation;
 
@@ -240,14 +242,16 @@ async fn bind_opened_topic(
         )
         .await
         .context("resolve the opened volume's Telegram group and topic")?;
-    let (group, access_hash, topic) = transport
+    let (group, access_hash, _) = transport
         .channel_ref()
         .context("Telegram did not resolve the opened volume's storage group")?;
     anyhow::ensure!(
-        group == config.telegram_group_id && topic == config.telegram_topic_id,
-        "resolved Telegram peer does not match the opened volume's group and topic"
+        group == config.telegram_group_id,
+        "resolved Telegram peer does not match the opened volume's group"
     );
-    transport.select_topic(group, access_hash, topic)?;
+    // Reads resolve the group; the home topic is selected here, whichever topic
+    // a transport last read.
+    transport.select_topic(group, access_hash, config.telegram_topic_id)?;
     Ok(access_hash)
 }
 
@@ -1205,6 +1209,36 @@ pub(crate) async fn create_command(
     key_protection: bool,
     group: super::group::GroupOptions<'_>,
 ) -> Result<(String, i64)> {
+    use rand::Rng;
+    let extra_topics = rand::thread_rng().gen_range(EXTRA_TOPICS_MIN..=EXTRA_TOPICS_MAX);
+    create_with_extra_topics(
+        forum,
+        group_path,
+        volumes_dir,
+        display_name,
+        password,
+        block_size,
+        key_protection,
+        group,
+        extra_topics,
+    )
+    .await
+}
+
+/// [`create_command`] with the number of extra topics given, so a test can ask
+/// for exactly three topics in all.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_with_extra_topics(
+    forum: &dyn ForumAdmin,
+    group_path: &std::path::Path,
+    volumes_dir: &std::path::Path,
+    display_name: &str,
+    password: &str,
+    block_size: Option<u64>,
+    key_protection: bool,
+    group: super::group::GroupOptions<'_>,
+    extra_topic_count: usize,
+) -> Result<(String, i64)> {
     validate_create_input(password, block_size)?;
     group.check()?;
 
@@ -1220,6 +1254,16 @@ pub(crate) async fn create_command(
     forum
         .select_topic(group_id, group_access_hash, topic_id)
         .context("select the new Telegram topic for portable-object uploads")?;
+    // More topics for the volume's documents: each is made like the first, with
+    // a random title (and a random icon colour on Telegram).
+    let extra_topics =
+        allocate_extra_topics(forum, group_path, topic_id, extra_topic_count).await?;
+    forum
+        .set_upload_topics(
+            teagarden_core::topics::TopicSet::new(topic_id, &extra_topics)
+                .context("record the new volume's topics")?,
+        )
+        .map_err(|e| anyhow::anyhow!("spread uploads over the volume's topics: {e}"))?;
 
     if key_protection {
         // MK-rooted multi-factor volume (K0b): the passphrase becomes one slot and
@@ -1262,6 +1306,11 @@ pub(crate) async fn create_command(
             .install_wire_keys(seal.wire_keys(&pc.created.hierarchy))
             .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
 
+        record_extra_topics(
+            &pc.created.paths.config_path,
+            &pc.created.hierarchy,
+            &extra_topics,
+        )?;
         let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
         publish_initial_header(
             forum,
@@ -1285,6 +1334,7 @@ pub(crate) async fn create_command(
         println!("  Volume ID:  {}", pc.created.config.volume_id);
         println!("  Group ID:   {group_id}");
         println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+        println!("  Extra topics: {}", extra_topics.len());
         println!();
         println!("Key slots — any one enrolled slot opens the volume (like LUKS). It has two:");
         println!("the passphrase you just set, and the recovery sentence below; either one");
@@ -1329,6 +1379,7 @@ pub(crate) async fn create_command(
     forum
         .install_wire_keys(seal.wire_keys(&opened.hierarchy))
         .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+    record_extra_topics(&opened.paths.config_path, &opened.hierarchy, &extra_topics)?;
     publish_initial_header(
         forum,
         &opened.config,
@@ -1351,11 +1402,59 @@ pub(crate) async fn create_command(
     println!("  Volume ID:  {}", resp.volume_id);
     println!("  Group ID:   {group_id}");
     println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+    println!("  Extra topics: {}", extra_topics.len());
     println!();
     println!("IMPORTANT: Store your password and volume directory securely.");
     println!("{PASSWORD_ROOTED_CREATE_NOTE}");
 
     Ok((resp.volume_id.to_string(), topic_id))
+}
+
+/// Fewest extra topics `volume create` makes.
+pub(crate) const EXTRA_TOPICS_MIN: usize = 1;
+/// Most extra topics `volume create` makes.
+pub(crate) const EXTRA_TOPICS_MAX: usize = 3;
+
+/// Create `count` extra topics (`create_command` draws `EXTRA_TOPICS_MIN` to
+/// `EXTRA_TOPICS_MAX` at random) for a new volume whose home topic is `home`, each titled like any
+/// other topic (random words; Telegram gets a random icon colour). Returns the
+/// ids in the canonical order a header records.
+async fn allocate_extra_topics(
+    forum: &dyn ForumAdmin,
+    group_path: &std::path::Path,
+    home: i64,
+    count: usize,
+) -> Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        // The group exists by now, so no group option applies.
+        let allocated =
+            super::group::allocate_topic(forum, group_path, super::group::GroupOptions::default())
+                .await
+                .map_err(|e| anyhow::anyhow!("create an extra topic for the volume: {e}"))?;
+        ids.push(allocated.topic_id);
+    }
+    let ids = teagarden_core::topics::canonical_extra(home, ids);
+    teagarden_core::topics::validate_extra(home, &ids)
+        .context("Telegram returned unusable topic ids")?;
+    Ok(ids)
+}
+
+/// Write a new volume's extra topics into its config, before the first header
+/// is built from it. The config's anchors are recomputed with it.
+fn record_extra_topics(
+    config_path: &std::path::Path,
+    hierarchy: &KeyHierarchy,
+    extra: &[i64],
+) -> Result<()> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let mut config: VolumeConfig = serde_json::from_slice(&std::fs::read(config_path)?)
+        .context("read the new volume's config")?;
+    config.extra_topic_ids = extra.to_vec();
+    manager::save_config_resealed(&mut config, hierarchy, config_path)
+        .context("record the volume's extra topics")
 }
 
 /// Reserve and publish the first authenticated TGHD before volume creation reports success.
@@ -1516,7 +1615,7 @@ async fn publish_initial_header_in_transaction(
 
     let upload = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        transport.upload_block(&bytes, "teagarden-header-v1.tgh"),
+        transport.upload_home(&bytes, "teagarden-header-v1.tgh"),
     )
     .await
     .map_err(|e| anyhow::anyhow!("local volume was created; header revision {revision} remains pending publication after timeout: {e}"))?
@@ -1994,7 +2093,7 @@ async fn publish_signed_header_update_in_transaction(
             "pending owner header is older than or inconsistent with current Telegram policy",
         )?;
         let upload = transport
-            .upload_block(&bytes, "teagarden-header-v1.tgh")
+            .upload_home(&bytes, "teagarden-header-v1.tgh")
             .await
             .context("owner-signed header upload failed; exact bytes remain pending")?;
         acknowledge_owner_header(config_path, hierarchy, pending.revision, &bytes, admin)?;
@@ -2023,7 +2122,7 @@ async fn publish_signed_header_update_in_transaction(
     manager::save_config_resealed_in_transaction(&mut config, hierarchy, config_path, admin)
         .context("persist pending owner-signed header bytes")?;
     let upload = transport
-        .upload_block(&bytes, "teagarden-header-v1.tgh")
+        .upload_home(&bytes, "teagarden-header-v1.tgh")
         .await
         .context("owner-signed header upload failed; exact bytes remain pending")?;
     acknowledge_owner_header(config_path, hierarchy, revision, &bytes, admin)?;
@@ -2232,6 +2331,8 @@ pub async fn attach_command(
     config.volume_id = header.volume_id;
     config.telegram_group_id = group_id;
     config.telegram_topic_id = topic_id;
+    // The authenticated header names every topic of the volume.
+    config.extra_topic_ids = header.extra_topics.clone();
     config.telegram_channel_access_hash = transport
         .channel_ref()
         .filter(|(id, _, topic)| *id == group_id && *topic == topic_id)
@@ -2997,16 +3098,16 @@ async fn refresh_device_transition(
     let mut before = None;
     let mut candidates = Vec::new();
     loop {
-        let page = transport
-            .list_topic_page(
-                opened.config.telegram_group_id,
-                opened.config.telegram_topic_id,
-                None,
-                None,
-                before,
-                100,
-            )
-            .await?;
+        let page = teagarden_telegram::topic_poller::list_set_page(
+            transport,
+            opened.config.telegram_group_id,
+            &opened.config.topic_set()?.all(),
+            None,
+            None,
+            before,
+            100,
+        )
+        .await?;
         if page.raw_message_ids.is_empty() {
             break;
         }
@@ -3168,6 +3269,15 @@ async fn scan_topic_sdo_objects(
         "rotated TGHD2 header has no generation boundary"
     );
 
+    // Every topic of the volume, as the authenticated header records them.
+    let topics = {
+        let set = header.topic_set();
+        anyhow::ensure!(
+            set.home() == topic_id,
+            "header's home topic differs from the topic being scanned"
+        );
+        set.all()
+    };
     let mut cursor = None;
     let mut records = Vec::new();
     let mut scanned_versions: Vec<ScannedSdoVersion> = Vec::new();
@@ -3180,10 +3290,11 @@ async fn scan_topic_sdo_objects(
     let mut max_clock = (0u64, 0u64);
     let mut high_water_message_id = 0i64;
     loop {
-        let page = transport
-            .list_topic_page(group_id, topic_id, None, None, cursor, 100)
-            .await
-            .context("enumerate TGFV history in Telegram topic")?;
+        let page = teagarden_telegram::topic_poller::list_set_page(
+            transport, group_id, &topics, None, None, cursor, 100,
+        )
+        .await
+        .context("enumerate TGFV history in the volume's Telegram topics")?;
         if page.raw_message_ids.is_empty() {
             break;
         }
@@ -4162,6 +4273,7 @@ fn start_sdo_topic_poller(
     transport: Arc<dyn BlockTransport>,
     group_id: i64,
     topic_id: i64,
+    topics: Vec<i64>,
     volume_id: uuid::Uuid,
     installation_id: uuid::Uuid,
     decapsulation_key: Option<teagarden_core::crypto::mlkem::MlKemDecapsulationKey>,
@@ -4190,9 +4302,11 @@ fn start_sdo_topic_poller(
     // a cadence, because changes arrive by push.
     let _ = last_activity;
     // Watch before the first read, so a push that lands during it is kept.
+    // `topic_id` is the volume's home topic (key derivation, headers); `topics`
+    // is every topic of the set, home included: all are read and all are watched.
     let pushed = transport
         .topic_wake()
-        .map(|wake| wake.watch(group_id, topic_id));
+        .map(|wake| wake.watch_set(group_id, &topics));
     tokio::spawn(async move {
         use teagarden_telegram::topic_poller::{resync_delay, settle_delay};
         let mut backoff_secs = 3u64;
@@ -4220,10 +4334,10 @@ fn start_sdo_topic_poller(
             }
 
             let after = cursor.load(Ordering::Relaxed);
-            let batch = match teagarden_telegram::topic_poller::collect_topic_batch(
+            let batch = match teagarden_telegram::topic_poller::collect_set_batch(
                 transport.as_ref(),
                 group_id,
-                topic_id,
+                &topics,
                 after,
                 100,
             )
@@ -4823,6 +4937,7 @@ async fn export_objects_command(
         None
     };
 
+    let export_topics = newest_header.topic_set().all();
     std::fs::create_dir(out_dir)
         .with_context(|| format!("create export directory {}", out_dir.display()))?;
     let result = async {
@@ -4830,24 +4945,24 @@ async fn export_objects_command(
         let mut written = 0usize;
         let mut provenance = serde_json::Map::new();
         loop {
-            let page = client
-                .list_topic_page(
-                    opened.config.telegram_group_id,
-                    opened.config.telegram_topic_id,
-                    None,
-                    None,
-                    before,
-                    100,
-                )
-                .await
-                .map_err(utils::telegram_err)?;
+            let page = teagarden_telegram::topic_poller::list_set_page(
+                client,
+                opened.config.telegram_group_id,
+                &export_topics,
+                None,
+                None,
+                before,
+                100,
+            )
+            .await
+            .map_err(utils::telegram_err)?;
             if page.raw_message_ids.is_empty() {
                 break;
             }
             let next_before = page.raw_message_ids.last().copied();
             for document in page.documents {
                 if document.group_id != opened.config.telegram_group_id
-                    || document.topic_id != opened.config.telegram_topic_id
+                    || !newest_header.topic_set().contains(document.topic_id)
                 {
                     anyhow::bail!(
                         "Telegram returned a document outside the authenticated volume topic"
@@ -5062,7 +5177,7 @@ async fn repair_pending_header_before_mount(
         }
     }
     if remote.as_ref().is_none_or(|(_, _, wire)| *wire != bytes) {
-        transport.upload_block(&bytes,"teagarden-header-v1.tgh").await.context("repair pending portable-header publication before mount; exact signed bytes remain pending")?;
+        transport.upload_home(&bytes,"teagarden-header-v1.tgh").await.context("repair pending portable-header publication before mount; exact signed bytes remain pending")?;
     }
     acknowledge_owner_header(
         &opened.paths.config_path,
@@ -5102,6 +5217,11 @@ async fn prepare_sdo_mount(
     .await?
     .context("portable mount requires an authenticated initial TGHD header")?;
     policy::observe(&opened.paths.config_path, &header)?;
+    // The authenticated header's topics decide where this mount writes and what
+    // it reads, whatever the local config recorded.
+    transport
+        .set_upload_topics(header.topic_set())
+        .map_err(|e| anyhow::anyhow!("install the volume's topics: {e}"))?;
     let installation = opened
         .config
         .sdo_author_device_id
@@ -5271,6 +5391,7 @@ async fn start_prepared_sdo_mount_poller(
         transport,
         header.group_id,
         header.topic_id,
+        header.topic_set().all(),
         header.volume_id,
         opened
             .config
@@ -9515,14 +9636,24 @@ pub(crate) async fn delete_in(
         })?;
 
         if has_topic {
-            if let Err(e) = client
-                .delete_topic(
-                    cfg.telegram_group_id,
-                    cfg.telegram_channel_access_hash,
-                    cfg.telegram_topic_id,
-                )
-                .await
-            {
+            // Extra topics first, home last: a failure leaves the local volume,
+            // which names them all, so the deletion can be retried.
+            let mut topics = cfg.topic_set()?.all();
+            topics.rotate_left(1);
+            let mut deletion = Ok(());
+            for topic in topics {
+                deletion = client
+                    .delete_topic(
+                        cfg.telegram_group_id,
+                        cfg.telegram_channel_access_hash,
+                        topic,
+                    )
+                    .await;
+                if deletion.is_err() {
+                    break;
+                }
+            }
+            if let Err(e) = deletion {
                 anyhow::bail!(
                     "the volume's Telegram topic could not be deleted ({e}). The local volume \
                      has been left INTACT so the deletion can be retried — rerun this command \
@@ -10587,6 +10718,7 @@ mod tests {
             f.f.mock.clone(),
             f.header.group_id,
             f.header.topic_id,
+            f.header.topic_set().all(),
             f.header.volume_id,
             f.opened.config.sdo_author_device_id.unwrap(),
             Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(
@@ -10707,6 +10839,7 @@ mod tests {
                     f.f.mock.clone(),
                     f.header.group_id,
                     f.header.topic_id,
+                    f.header.topic_set().all(),
                     f.header.volume_id,
                     f.opened.config.sdo_author_device_id.unwrap(),
                     Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(
@@ -10775,6 +10908,7 @@ mod tests {
             transport.clone(),
             group_id,
             topic_id,
+            vec![topic_id],
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             None,
@@ -10821,6 +10955,7 @@ mod tests {
             transport,
             group_id,
             topic_id,
+            vec![topic_id],
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             None,
@@ -16956,6 +17091,7 @@ mod tests {
             mock.clone(),
             opened.config.telegram_group_id,
             opened.config.telegram_topic_id,
+            opened.config.topic_set().unwrap().all(),
             opened.config.volume_id,
             installation_b,
             Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(

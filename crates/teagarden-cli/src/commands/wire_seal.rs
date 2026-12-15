@@ -209,11 +209,15 @@ pub(crate) fn install_parts(
     Ok(sealed)
 }
 
-/// [`install_parts`] for an opened volume.
+/// [`install_parts`] for an opened volume. Also installs the volume's topic
+/// set, so every command that can publish spreads its documents the same way.
 pub(crate) fn install(
     transport: &dyn BlockTransport,
     opened: &manager::OpenVolumeResult,
 ) -> Result<bool> {
+    transport
+        .set_upload_topics(opened.config.topic_set()?)
+        .map_err(|e| anyhow::anyhow!("install the volume's topics: {e}"))?;
     install_parts(
         transport,
         &opened.paths.base_dir,
