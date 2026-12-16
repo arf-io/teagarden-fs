@@ -392,6 +392,24 @@ records are file objects and are found by reading every topic.
 - Attach reads the header from the home topic, takes the set from the
   authenticated header, then scans all topics. The set goes into the new local
   config.
+- `volume create --extra-topics N` (0 to 3, checked before Telegram is asked,
+  also by clap) sets the number of extra topics; omitted, one to three are
+  drawn. With 0 no member is written to the config or the header, so a build
+  from before several topics can attach the volume. If create fails after some
+  topics exist (the home topic, or an extra, or setting the upload set), the
+  topics it made are deleted again, newest first, and the error names any it
+  could not delete. This covers the part before the volume has local state;
+  after the local volume exists a failure (for example the first header not
+  published) leaves the topics, because the local volume's pending header
+  record still points at them. `HeaderDocument::topic_set()` returns an error
+  for a set that is not canonical instead of falling back to the home topic
+  alone (decoding refuses such a header already, so only an in-memory header
+  can hit it), and its callers pass the error on. The legacy `key rotate`
+  installs the volume's topic set on its transport
+  (`wire_seal::install_topics`), so the re-encrypted blocks and the snapshot
+  spread like other uploads; it does not install the opening keys that
+  `wire_seal::install` falls back to, because that transport would then refuse
+  every upload.
 - A header with a member this build does not know. Anyone in the group can post
   a malformed header, so the scan for the newest header skips a candidate that
   does not parse. A candidate that opens under the volume's wire seal is

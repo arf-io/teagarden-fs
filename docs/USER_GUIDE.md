@@ -36,6 +36,22 @@ sentence or hardware factors.
 `volume create` of a password-rooted volume prints that the password is the only
 way in, and names `teagarden key export` and `volume create --key-protection`.
 
+A volume has its own Telegram topic and, by default, one to three more. Its
+documents are spread over all of them, so no one topic holds the whole volume;
+the header, which another computer reads to attach, stays in the first topic.
+`--extra-topics N` sets how many more, from 0 to 3; left out, a random one to
+three are made. Use `--extra-topics 0` when an older teagarden must be able to
+attach the volume: a build from before several topics cannot attach a volume
+that has any, and says "no TGHD header found in Telegram topic" (and, opening
+the volume's local files, "volume config integrity check failed"). If creating
+the volume fails after some topics were made, they are deleted again. `volume
+delete` deletes every topic of the volume and can be run again after a failure.
+
+```bash
+teagarden volume create --name archive --extra-topics 3
+teagarden volume create --name legacy-ok --extra-topics 0
+```
+
 Each file version is one Telegram document. The supported new-save plaintext maximum is
 2,092,843,656 bytes on ordinary accounts or 4,189,963,656 bytes with Premium. Each revision is a new object
 linked in encrypted metadata; earlier messages remain unchanged.
