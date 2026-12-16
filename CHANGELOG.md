@@ -43,6 +43,15 @@
   restore opens sealed snapshots.
 - Header discovery skips topic documents that are not valid headers instead of
   failing.
+- With the experimental `key-rotation` build, a root rotation or device
+  revocation carries the wire-seal keys across: the volume key is kept (so
+  documents sealed before still open), the password and recovery openers are
+  recomputed from the new password and the new recovery sentence, the rotated
+  header carries the keys under the new root, and a computer that adopts the
+  rotation stores them under its new wrapping key. A fresh attach with the new
+  password or the new sentence finds the rotated headers, and uploads after a
+  rotation are sealed instead of refused. A rotated header may replace the
+  header's `wire` member only at a higher key generation.
 
 ## 1.0.0
 

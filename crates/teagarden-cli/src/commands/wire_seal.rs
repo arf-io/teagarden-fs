@@ -17,6 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 /// encrypted under the volume's wrapping key.
 pub(crate) const LOCAL_FILE: &str = "wire-seal.bin";
 const LOCAL_AAD: &[u8] = b"teagarden.wire.local.v1";
+const STAGED_NAME_CONTEXT: &[u8] = b"teagarden.wire.local.staged-name.v1";
 
 /// Message for a volume that has no seal keys on this computer.
 pub(crate) const NOT_SEALED: &str = "this volume has no wire-seal keys on this computer, so \
@@ -56,6 +57,28 @@ impl SealKeys {
             volume: WireKeys::generate_volume_key(),
             password: wire::password_key(password, group_id, topic_id)
                 .context("derive the wire-seal password key")?,
+            recovery: recovery_secret.map(wire::recovery_key),
+        })
+    }
+
+    #[cfg(feature = "key-rotation")]
+    /// The keys after a root rotation: the volume key is kept, so documents
+    /// sealed before the rotation still open for every member, and the
+    /// password and recovery openers are recomputed from the new credentials,
+    /// so a fresh attach with the new password or the new recovery sentence
+    /// finds the rotated headers. `recovery_secret` is what the new recovery
+    /// sentence decodes to; `None` leaves the volume without a recovery opener.
+    pub(crate) fn rotated(
+        &self,
+        new_password: &[u8],
+        recovery_secret: Option<&[u8; 32]>,
+        group_id: i64,
+        topic_id: i64,
+    ) -> Result<Self> {
+        Ok(Self {
+            volume: self.volume,
+            password: wire::password_key(new_password, group_id, topic_id)
+                .context("derive the rotated wire-seal password key")?,
             recovery: recovery_secret.map(wire::recovery_key),
         })
     }
@@ -113,6 +136,14 @@ impl SealKeys {
         })
     }
 
+    #[cfg(feature = "key-rotation")]
+    /// Whether `other` holds the same keys.
+    pub(crate) fn same_keys(&self, other: &Self) -> bool {
+        self.volume == other.volume
+            && self.password == other.password
+            && self.recovery == other.recovery
+    }
+
     /// Everything a writer installs on its transport.
     pub(crate) fn wire_keys(&self, hierarchy: &KeyHierarchy) -> WireKeys {
         WireKeys::new(
@@ -130,9 +161,8 @@ fn local_aad(volume_id: uuid::Uuid) -> Vec<u8> {
     aad
 }
 
-/// Keep `keys` in `base_dir`, encrypted under the volume's wrapping key.
-pub(crate) fn store(
-    base_dir: &Path,
+fn write_sealed(
+    path: &Path,
     wrapping: &SymmetricKey,
     volume_id: uuid::Uuid,
     keys: &SealKeys,
@@ -144,18 +174,129 @@ pub(crate) fn store(
     })?);
     let sealed = teagarden_core::crypto::aead::encrypt(wrapping, &stored, &local_aad(volume_id))
         .context("encrypt the local wire-seal keys")?;
-    let path = base_dir.join(LOCAL_FILE);
-    teagarden_core::fsutil::write_file_atomic(&path, &sealed, "wire-seal keys")
+    teagarden_core::fsutil::write_file_atomic(path, &sealed, "wire-seal keys")
         .context("write the local wire-seal keys")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-/// This computer's keys for the volume, if it has any.
+fn open_sealed(sealed: &[u8], wrapping: &SymmetricKey, volume_id: uuid::Uuid) -> Result<SealKeys> {
+    let plain = Zeroizing::new(
+        teagarden_core::crypto::aead::decrypt(wrapping, sealed, &local_aad(volume_id))
+            .context("the local wire-seal keys do not authenticate for this volume")?,
+    );
+    let stored: Stored =
+        serde_json::from_slice(&plain).context("parse the local wire-seal keys")?;
+    SealKeys::from_hex(
+        &stored.volume_key,
+        &stored.password_key,
+        stored.recovery_key.as_deref(),
+    )
+}
+
+/// Where the keys for `wrapping` are staged beside [`LOCAL_FILE`]: a name
+/// derived from the wrapping key, so a different wrapping key finds a
+/// different file and nothing about the key is readable from it.
+fn staged_path(base_dir: &Path, wrapping: &SymmetricKey) -> std::path::PathBuf {
+    let id = blake3::keyed_hash(wrapping.as_bytes(), STAGED_NAME_CONTEXT).to_hex();
+    base_dir.join(format!("wire-seal.{}.bin", &id.as_str()[..16]))
+}
+
+fn read_staged(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+) -> Option<SealKeys> {
+    let sealed = std::fs::read(staged_path(base_dir, wrapping)).ok()?;
+    open_sealed(&sealed, wrapping, volume_id).ok()
+}
+
+/// Keep `keys` in `base_dir`, encrypted under the volume's wrapping key.
+pub(crate) fn store(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+    keys: &SealKeys,
+) -> Result<()> {
+    write_sealed(&base_dir.join(LOCAL_FILE), wrapping, volume_id, keys)
+}
+
+#[cfg(feature = "key-rotation")]
+/// Keep `keys` for a wrapping key this volume does not use yet, in a file of
+/// its own, leaving [`LOCAL_FILE`] (and so the current wrapping key) working.
+/// [`load`] with `wrapping` finds them there.
+///
+/// This is how a rotation stores the new keys: the new wrapping key derives
+/// from a master key that is only persisted when the rotated config is saved,
+/// and a computer that adopts a rotation keeps its old config. Overwriting
+/// [`LOCAL_FILE`] first would leave it unreadable under whichever config is
+/// still on disk if the process died in between.
+pub(crate) fn stage(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+    keys: &SealKeys,
+) -> Result<()> {
+    write_sealed(&staged_path(base_dir, wrapping), wrapping, volume_id, keys)
+}
+
+#[cfg(feature = "key-rotation")]
+/// Make `wrapping` the wrapping key of [`LOCAL_FILE`] and drop every staged
+/// copy (this one, and those of rotations that never got as far as saving
+/// their config). For the owner, once the rotated config (the only thing that
+/// still names the old wrapping key) is saved. A computer that keeps its old
+/// config never calls this.
+pub(crate) fn promote(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+    keys: &SealKeys,
+) -> Result<()> {
+    store(base_dir, wrapping, volume_id, keys)?;
+    for entry in std::fs::read_dir(base_dir).context("list the volume directory")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_staged = name.to_str().is_some_and(|name| {
+            name.strip_prefix("wire-seal.")
+                .and_then(|rest| rest.strip_suffix(".bin"))
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        if is_staged {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove a staged wire-seal file"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "key-rotation")]
+/// [`promote`] whatever [`stage`] left for `wrapping`, if [`LOCAL_FILE`] does
+/// not authenticate under it. Used when a rotation is resumed.
+pub(crate) fn settle(
+    base_dir: &Path,
+    wrapping: &SymmetricKey,
+    volume_id: uuid::Uuid,
+) -> Result<()> {
+    let current = std::fs::read(base_dir.join(LOCAL_FILE))
+        .ok()
+        .is_some_and(|sealed| open_sealed(&sealed, wrapping, volume_id).is_ok());
+    if !current {
+        if let Some(keys) = read_staged(base_dir, wrapping, volume_id) {
+            promote(base_dir, wrapping, volume_id, &keys)?;
+        }
+    }
+    Ok(())
+}
+
+/// This computer's keys for the volume, if it has any. [`LOCAL_FILE`] first;
+/// if it does not authenticate under `wrapping`, the copy [`stage`]d for it.
 pub(crate) fn load(
     base_dir: &Path,
     wrapping: &SymmetricKey,
@@ -167,17 +308,12 @@ pub(crate) fn load(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("read the local wire-seal keys"),
     };
-    let plain = Zeroizing::new(
-        teagarden_core::crypto::aead::decrypt(wrapping, &sealed, &local_aad(volume_id))
-            .context("the local wire-seal keys do not authenticate for this volume")?,
-    );
-    let stored: Stored =
-        serde_json::from_slice(&plain).context("parse the local wire-seal keys")?;
-    Ok(Some(SealKeys::from_hex(
-        &stored.volume_key,
-        &stored.password_key,
-        stored.recovery_key.as_deref(),
-    )?))
+    match open_sealed(&sealed, wrapping, volume_id) {
+        Ok(keys) => Ok(Some(keys)),
+        Err(error) => read_staged(base_dir, wrapping, volume_id)
+            .map(Some)
+            .ok_or(error),
+    }
 }
 
 /// Opening key every member holds: the one derived from the hierarchy root.
@@ -352,6 +488,113 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(feature = "key-rotation")]
+    fn sample(tag: u8) -> SealKeys {
+        SealKeys {
+            volume: [1; 32],
+            password: [tag; 32],
+            recovery: Some([tag + 1; 32]),
+        }
+    }
+
+    #[cfg(feature = "key-rotation")]
+    /// A rotation stages the new keys beside the old file: until the rotated
+    /// config is saved the old wrapping key keeps working, afterwards the new
+    /// one does, whichever step a crash stopped at.
+    #[test]
+    fn staged_keys_leave_the_current_file_working_until_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (
+            SymmetricKey::from_bytes([5; 32]),
+            SymmetricKey::from_bytes([6; 32]),
+        );
+        let volume_id = uuid::Uuid::new_v4();
+        store(dir.path(), &old, volume_id, &sample(2)).unwrap();
+        stage(dir.path(), &new, volume_id, &sample(8)).unwrap();
+
+        // Crash before the rotated config is saved: the old config still works.
+        let kept = load(dir.path(), &old, volume_id).unwrap().unwrap();
+        assert_eq!(kept.password, [2; 32]);
+        // Crash after it: the new wrapping key finds its own keys.
+        let staged = load(dir.path(), &new, volume_id).unwrap().unwrap();
+        assert_eq!(staged.password, [8; 32]);
+        assert_eq!(staged.recovery, Some([9; 32]));
+        // An unrelated wrapping key finds neither, and says why.
+        let error = load(dir.path(), &SymmetricKey::from_bytes([7; 32]), volume_id)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("do not authenticate"),
+            "{error:#}"
+        );
+        // The staged file is bound to the volume as well.
+        assert!(load(dir.path(), &new, uuid::Uuid::new_v4()).is_err());
+
+        // Resuming settles the staged keys into the main file, and only then
+        // does the old wrapping key stop working.
+        settle(dir.path(), &new, volume_id).unwrap();
+        assert!(load(dir.path(), &old, volume_id).is_err());
+        assert_eq!(
+            load(dir.path(), &new, volume_id).unwrap().unwrap().password,
+            [8; 32]
+        );
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name() != LOCAL_FILE)
+            .count();
+        assert_eq!(leftovers, 0, "staged file removed once promoted");
+    }
+
+    #[cfg(feature = "key-rotation")]
+    #[test]
+    fn promote_drops_staged_files_of_rotations_that_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, aborted, new) = (
+            SymmetricKey::from_bytes([5; 32]),
+            SymmetricKey::from_bytes([6; 32]),
+            SymmetricKey::from_bytes([7; 32]),
+        );
+        let volume_id = uuid::Uuid::new_v4();
+        store(dir.path(), &old, volume_id, &sample(2)).unwrap();
+        stage(dir.path(), &aborted, volume_id, &sample(4)).unwrap();
+        stage(dir.path(), &new, volume_id, &sample(8)).unwrap();
+        std::fs::write(dir.path().join("wire-seal.notes.bin"), b"unrelated").unwrap();
+        promote(dir.path(), &new, volume_id, &sample(8)).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["wire-seal.bin", "wire-seal.notes.bin"]);
+        assert_eq!(
+            load(dir.path(), &new, volume_id).unwrap().unwrap().password,
+            [8; 32]
+        );
+    }
+
+    #[cfg(feature = "key-rotation")]
+    #[test]
+    fn rotated_keeps_the_volume_key_and_recomputes_the_openers() {
+        let keys = SealKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        };
+        let secret = [9u8; 32];
+        let next = keys
+            .rotated(b"a brand new password", Some(&secret), 5, 6)
+            .unwrap();
+        assert_eq!(next.volume, keys.volume);
+        assert_eq!(
+            next.password,
+            wire::password_key(b"a brand new password", 5, 6).unwrap()
+        );
+        assert_ne!(next.password, keys.password);
+        assert_eq!(next.recovery, Some(wire::recovery_key(&secret)));
+        let without = keys.rotated(b"a brand new password", None, 5, 6).unwrap();
+        assert_eq!(without.recovery, None);
     }
 
     #[test]
