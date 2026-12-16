@@ -907,6 +907,11 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         opened.config.volume_id,
         &new_seal,
     )?;
+    #[cfg(test)]
+    anyhow::ensure!(
+        !tests::STOP_AFTER_SEAL_STAGE.with(std::cell::Cell::get),
+        "test: simulated crash after the rotated wire-seal keys were staged"
+    );
     slot_vault
         .save(&vault_path)
         .context("persist replacement credential vault before its config anchor")?;
@@ -9934,6 +9939,11 @@ mod tests {
         /// Test seam: the recovery sentence the last protected create printed.
         pub(super) static CREATED_RECOVERY_SENTENCE: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
+        /// Test seam: make a rotation stop right after it staged its keys,
+        /// before the rotated config is saved (a crash at that point).
+        #[cfg(feature = "key-rotation")]
+        pub(super) static STOP_AFTER_SEAL_STAGE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Test seam: the recovery sentence the last rotation printed.
         #[cfg(feature = "key-rotation")]
         pub(super) static ROTATED_RECOVERY_SENTENCE: std::cell::RefCell<Option<String>> =
@@ -16676,6 +16686,93 @@ mod tests {
             .unwrap();
             assert_eq!(object.content, b"data");
         }
+    }
+
+    /// A rotation that dies after staging its keys and before saving the
+    /// rotated config leaves the old config in force, and `wire-seal.bin`
+    /// still opens under it: publishing commands do not refuse, and the retry
+    /// completes.
+    #[tokio::test]
+    #[cfg(feature = "key-rotation")]
+    async fn a_rotation_that_dies_before_its_config_is_saved_leaves_the_old_keys_working() {
+        use super::super::wire_seal as seal;
+        let f = Round2Fixture::new().await;
+        let before = f.open(b"original-password");
+        STOP_AFTER_SEAL_STAGE.with(|stop| stop.set(true));
+        let error = f
+            .rotate(b"original-password", b"replacement-password")
+            .await
+            .unwrap_err();
+        STOP_AFTER_SEAL_STAGE.with(|stop| stop.set(false));
+        assert!(format!("{error:#}").contains("simulated crash"), "{error:#}");
+
+        let still = f.open(b"original-password");
+        assert_eq!(still.hierarchy.root.as_bytes(), before.hierarchy.root.as_bytes());
+        seal::require_local_opened(&still)
+            .expect("the old config still finds its wire-seal keys after the crash");
+        assert!(std::fs::read_dir(&still.paths.base_dir)
+            .unwrap()
+            .any(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.starts_with("wire-seal.") && name != seal::LOCAL_FILE
+            }));
+
+        f.rotate(b"original-password", b"replacement-password")
+            .await
+            .expect("the retry completes");
+        let after = f.open(b"replacement-password");
+        seal::require_local_opened(&after).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&after.paths.base_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("wire-seal."))
+            .collect();
+        assert_eq!(names, [seal::LOCAL_FILE], "the stale staged file is gone");
+    }
+
+    /// Survivors and the owner read headers under a persisted floor: a
+    /// rotation (higher key generation) may change the header's wire member,
+    /// nothing else may.
+    #[tokio::test]
+    async fn the_persisted_header_floor_accepts_a_rotated_wire_member_only_at_a_new_generation() {
+        let f = Round2Fixture::new().await;
+        let opened = f.open(b"original-password");
+        let (_, header, _) = discover_latest_header(
+            f.mock.as_ref(),
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+            &opened.hierarchy.integrity,
+            opened.config.sdo_owner_public_key.as_deref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(header.wire.is_some());
+        policy::observe(&opened.paths.config_path, &header).unwrap();
+        let other = super::super::wire_seal::SealKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        }
+        .to_header(&opened.hierarchy, opened.config.volume_id)
+        .unwrap();
+
+        let mut same_generation = header.clone();
+        same_generation.revision += 1;
+        same_generation.wire = Some(other.clone());
+        assert!(policy::observe(&opened.paths.config_path, &same_generation).is_err());
+
+        let mut dropped = header.clone();
+        dropped.revision += 1;
+        dropped.key_generation = Some(header.key_generation.unwrap_or(0) + 1);
+        dropped.wire = None;
+        assert!(policy::observe(&opened.paths.config_path, &dropped).is_err());
+
+        let mut rotated = header.clone();
+        rotated.revision += 1;
+        rotated.key_generation = Some(header.key_generation.unwrap_or(0) + 1);
+        rotated.wire = Some(other);
+        policy::observe(&opened.paths.config_path, &rotated).unwrap();
     }
 
     /// A rotation that stopped after its config was saved and before the keys
