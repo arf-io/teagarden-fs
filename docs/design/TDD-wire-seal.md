@@ -216,7 +216,12 @@ header, so this is the owner's act.
 
 A new computer attaches after a rotation with the new password (P) or the new
 recovery sentence (S): the rotated headers are sealed under the new openers
-and carry the keys under the new root. The old password finds no header.
+and carry the keys under the new root. The old password finds no
+header (the test sees `no TGHD header found in Telegram topic`) because
+`finish_history_migration` deletes the superseded TGHD revisions. If that
+deletion fails or a revision is left behind, that document keeps its old
+password wrap, and someone holding the old password can open its framing;
+they already hold WK, which is kept.
 
 ## Size limits
 

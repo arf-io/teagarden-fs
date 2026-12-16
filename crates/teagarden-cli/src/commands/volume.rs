@@ -16645,7 +16645,11 @@ mod tests {
             owner_key.as_deref(),
         )
         .await;
-        assert!(old_attach.is_err(), "the old password must not attach");
+        let old_attach = old_attach.err().expect("the old password must not attach");
+        assert!(
+            format!("{old_attach:#}").contains("no TGHD header found in Telegram topic"),
+            "the old password finds no header at all (the migration deletes the superseded header revisions): {old_attach:#}"
+        );
         for (credential, recovery) in [
             (b"replacement-password".to_vec(), false),
             (sentence.clone().into_bytes(), true),
