@@ -324,6 +324,13 @@ impl MockTransport {
             .insert(message_id, (group_id, topic_id));
     }
 
+    /// Ids of every stored message, ascending.
+    pub fn message_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self.messages.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Configure the account id returned by [`BlockTransport::telegram_user_id`].
     pub fn set_telegram_user_id(&self, user_id: Option<i64>) {
         *self.telegram_user_id.lock().unwrap() = user_id;
