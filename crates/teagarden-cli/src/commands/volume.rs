@@ -3105,7 +3105,10 @@ async fn refresh_device_transition(
     )?;
     let mut candidates = Vec::new();
     loop {
-        let page = pager.next_page(100).await?;
+        let page = pager
+            .next_page(100)
+            .await
+            .map_err(|e| set_read_error(opened.config.volume_id, e))?;
         if page.raw_message_ids.is_empty() {
             break;
         }
@@ -3292,6 +3295,7 @@ async fn scan_topic_sdo_objects(
         let page = pager
             .next_page(100)
             .await
+            .map_err(|e| set_read_error(header.volume_id, e))
             .context("enumerate TGFV history in the volume's Telegram topics")?;
         if page.raw_message_ids.is_empty() {
             break;
@@ -4078,6 +4082,45 @@ async fn finish_history_migration(
     Ok(migrated)
 }
 
+/// A read of a volume's topics failed. When Telegram says one of them does not
+/// exist, name it and the volume: a volume's documents are spread over all its
+/// topics, so one that is gone (deleted by a group administrator, or by an
+/// interrupted `volume delete`) makes every read of the volume fail.
+pub(crate) fn set_read_error(
+    volume_id: uuid::Uuid,
+    error: teagarden_telegram::error::TelegramError,
+) -> anyhow::Error {
+    match error {
+        teagarden_telegram::error::TelegramError::TopicNotFound(topic) => anyhow::anyhow!(
+            "topic {topic} of volume {volume_id} does not exist on Telegram (it may have been \
+             deleted); the volume keeps documents in every one of its topics, so it cannot be \
+             read without it"
+        ),
+        other => utils::telegram_err(other),
+    }
+}
+
+/// Whether parsing a header failed because it has a member this build does not
+/// know (its types refuse unknown members).
+fn has_unknown_member(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(|error| error.to_string().starts_with("unknown field"))
+    })
+}
+
+/// The revision of a header whose other members this build cannot read, from
+/// the JSON between the framing's length field and its signature.
+fn header_revision(wire: &[u8]) -> Option<u64> {
+    let len = u32::from_le_bytes(wire.get(6..10)?.try_into().ok()?) as usize;
+    let json = wire.get(10..10usize.checked_add(len)?)?;
+    serde_json::from_slice::<serde_json::Value>(json)
+        .ok()?
+        .get("revision")?
+        .as_u64()
+}
+
 async fn scan_header_topic(
     transport: &dyn BlockTransport,
     group_id: i64,
@@ -4114,10 +4157,27 @@ async fn scan_header_topic(
                 .with_context(|| format!("download TGHD candidate {}", document.message_id))?
                 .data;
             // Anyone who can post in the topic can post a malformed header;
-            // skip it rather than let it stop every command.
+            // skip it rather than let it stop every command. One exception: a
+            // header that opens under this volume's wire seal was posted by a
+            // holder of its keys (only they can seal a document), so when it
+            // fails to parse because of a member this build does not know, it
+            // comes from a newer build. Skipping it would attach or mount the
+            // volume at an older revision as if that were the newest.
             let header = match super::decrypt::parse_header_json(&bytes) {
                 Ok(header) => header,
                 Err(error) => {
+                    if transport.was_sealed(document.message_id) == Some(true)
+                        && has_unknown_member(&error)
+                    {
+                        match header_revision(&bytes) {
+                            Some(revision) => anyhow::bail!(
+                                "header revision {revision} uses a newer format; upgrade teagarden"
+                            ),
+                            None => anyhow::bail!(
+                                "a header in this topic uses a newer format; upgrade teagarden"
+                            ),
+                        }
+                    }
                     tracing::warn!(
                         message_id = document.message_id,
                         error = %format!("{error:#}"),
@@ -4352,6 +4412,7 @@ fn start_sdo_topic_poller(
             {
                 Ok(batch) => batch,
                 Err(error) => {
+                    let error = format!("{:#}", set_read_error(volume_id, error));
                     tracing::warn!(%error, "portable topic poll failed; retaining cursor");
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     backoff_secs = (backoff_secs * 2).min(60);
@@ -4969,7 +5030,10 @@ async fn export_objects_command(
         let mut written = 0usize;
         let mut provenance = serde_json::Map::new();
         loop {
-            let page = pager.next_page(100).await.map_err(utils::telegram_err)?;
+            let page = pager
+                .next_page(100)
+                .await
+                .map_err(|e| set_read_error(opened.config.volume_id, e))?;
             if page.raw_message_ids.is_empty() {
                 break;
             }
@@ -9488,7 +9552,7 @@ pub(crate) async fn delete_in(
             )
         })?;
 
-    let _admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
+    let admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
 
     // A shared copy (accepted with `share import`) is bound to the OWNER's forum
     // topic. Deleting that topic would destroy the owner's data for every holder,
@@ -9518,7 +9582,7 @@ pub(crate) async fn delete_in(
         recovery_sentence: recovery_sentence.as_ref().map(|secret| secret.as_str()),
         ..Default::default()
     };
-    let result = teagarden_mfa::unlock::open_volume(&volume_id, &inputs, &volumes_dir)
+    let mut result = teagarden_mfa::unlock::open_volume(&volume_id, &inputs, &volumes_dir)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     harden_process();
     println!("Volume '{volume}' authenticated.");
@@ -9648,29 +9712,55 @@ pub(crate) async fn delete_in(
         })?;
 
         if has_topic {
-            // Extra topics first, home last: a failure leaves the local volume,
-            // which names them all, so the deletion can be retried.
-            let mut topics = cfg.topic_set()?.all();
-            topics.rotate_left(1);
-            let mut deletion = Ok(());
-            for topic in topics {
-                deletion = client
-                    .delete_topic(
-                        cfg.telegram_group_id,
-                        cfg.telegram_channel_access_hash,
-                        topic,
-                    )
-                    .await;
-                if deletion.is_err() {
-                    break;
+            // Extra topics first, home last. Each extra topic that is gone is
+            // recorded in the volume's config before the next is deleted, so a
+            // retry after a failure skips it; a topic Telegram says does not
+            // exist counts as deleted too (a deletion that succeeded but was
+            // not acknowledged, or one recorded nowhere). The local volume
+            // names every topic, so it stays until all are gone.
+            let set = result.config.topic_set()?;
+            let (group_id, access_hash) = (
+                result.config.telegram_group_id,
+                result.config.telegram_channel_access_hash,
+            );
+            let remaining: Vec<i64> = set
+                .extra()
+                .iter()
+                .copied()
+                .filter(|topic| !result.config.deleted_extra_topic_ids.contains(topic))
+                .chain(std::iter::once(set.home()))
+                .collect();
+            let mut deletion: std::result::Result<(), String> = Ok(());
+            for topic in remaining {
+                match client.delete_topic(group_id, access_hash, topic).await {
+                    Ok(()) | Err(teagarden_telegram::error::TelegramError::TopicNotFound(_)) => {}
+                    Err(e) => {
+                        deletion = Err(format!("topic {topic}: {e}"));
+                        break;
+                    }
+                }
+                if topic != set.home() {
+                    result.config.deleted_extra_topic_ids.push(topic);
+                    if let Err(e) = manager::save_config_resealed_in_transaction(
+                        &mut result.config,
+                        &result.hierarchy,
+                        &result.paths.config_path,
+                        &admin,
+                    ) {
+                        deletion = Err(format!(
+                            "topic {topic} was deleted but the volume could not record it: {e}"
+                        ));
+                        break;
+                    }
                 }
             }
             if let Err(e) = deletion {
                 anyhow::bail!(
-                    "the volume's Telegram topic could not be deleted ({e}). The local volume \
-                     has been left INTACT so the deletion can be retried — rerun this command \
-                     once the problem is fixed. (Use --local-only only if you accept leaving \
-                     the volume's data on Telegram.)"
+                    "the volume's Telegram topics could not all be deleted ({e}). The local \
+                     volume has been left INTACT so the deletion can be retried — rerun this \
+                     command once the problem is fixed; topics already deleted are skipped. \
+                     (Use --local-only only if you accept leaving the volume's data on \
+                     Telegram.)"
                 );
             }
             if is_tgfv_volume {

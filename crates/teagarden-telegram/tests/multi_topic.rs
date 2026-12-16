@@ -71,6 +71,31 @@ async fn uploads_spread_over_every_topic_and_stay_inside_the_set() {
     assert!(counts.values().all(|n| *n >= 10), "{counts:?}");
 }
 
+/// A streamed upload has a durable publication id, resent unchanged by an
+/// upload resumed after a crash. Its topic is a function of that id, so the
+/// resumed send meets the document Telegram may already hold.
+#[tokio::test]
+async fn a_streamed_upload_goes_to_the_topic_its_publication_id_selects() {
+    use teagarden_telegram::transfer::SliceSource;
+    let mock = sealed_mock();
+    mock.select_topic(GROUP, 1, 10).unwrap();
+    let set = TopicSet::new(10, &[11, 12, 13]).unwrap();
+    mock.set_upload_topics(set.clone()).unwrap();
+    let mut seen = BTreeSet::new();
+    for publication in [-7i64, -4, -1, 0, 1, 2, 3, 4, 5, 1_000_003, i64::MIN, i64::MAX] {
+        let body = [publication as u8; 40];
+        let mut source = SliceSource::with_ids(&body, 5_000 + publication % 100, publication);
+        let result = mock
+            .upload_file_source(&mut source, "x", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let topic = mock.upload_topic_of(result.message_id).unwrap();
+        assert_eq!(topic, set.all()[publication.rem_euclid(4) as usize], "{publication}");
+        seen.insert(topic);
+    }
+    assert_eq!(seen.len(), 4, "different ids still reach every topic");
+}
+
 #[tokio::test]
 async fn home_uploads_always_land_in_the_home_topic() {
     let mock = sealed_mock();
@@ -415,6 +440,37 @@ async fn a_pager_scan_with_an_arrival_between_the_passes_skips_nothing() {
     let mut pager = SetPager::new(mock.as_ref(), GROUP, &[10, 11, 12], None, None, None).unwrap();
     let (seen, _) = drain(&mut pager, 100).await;
     assert_eq!(seen, (1..=250).rev().collect::<Vec<_>>());
+}
+
+/// The mock models what Telegram does with a deleted topic: its messages go,
+/// reads of it fail, and deleting it again fails the same way.
+#[tokio::test]
+async fn a_deleted_topic_loses_its_messages_and_refuses_reads_and_a_second_deletion() {
+    use teagarden_telegram::error::TelegramError;
+    let mock = MockTransport::new();
+    for id in 1..=20 {
+        put(&mock, id, if id % 2 == 0 { 10 } else { 11 });
+    }
+    mock.delete_topic(GROUP, 0, 11).await.unwrap();
+    assert!(mock.topic_deleted(11) && !mock.topic_deleted(10));
+    assert!(matches!(
+        mock.list_topic_page(GROUP, 11, None, None, None, 100).await,
+        Err(TelegramError::TopicNotFound(11))
+    ));
+    assert!(matches!(
+        mock.delete_topic(GROUP, 0, 11).await,
+        Err(TelegramError::TopicNotFound(11))
+    ));
+    // The union read fails as a whole, and the other topic is untouched.
+    assert!(matches!(
+        list_set_page(&mock, GROUP, &[10, 11], None, None, None, 100).await,
+        Err(TelegramError::TopicNotFound(11))
+    ));
+    let page = mock
+        .list_topic_page(GROUP, 10, None, None, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(page.raw_message_ids.len(), 10);
 }
 
 #[tokio::test(start_paused = true)]

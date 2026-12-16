@@ -98,6 +98,18 @@ impl TopicSet {
         topic == self.home || self.extra.contains(&topic)
     }
 
+    /// The topic a number selects: the `n.rem_euclid(len)`-th of [`Self::all`].
+    /// The same number always gives the same topic, so an upload that is sent
+    /// again under the same publication id goes to the same topic.
+    pub fn pinned(&self, n: i64) -> i64 {
+        let index = n.rem_euclid(self.len() as i64) as usize;
+        if index == 0 {
+            self.home
+        } else {
+            self.extra[index - 1]
+        }
+    }
+
     /// One topic of the set, uniformly at random.
     pub fn pick(&self) -> i64 {
         use rand::Rng;
@@ -132,6 +144,18 @@ mod tests {
     #[test]
     fn canonical_extra_sorts_dedupes_and_drops_home() {
         assert_eq!(canonical_extra(10, [14, 12, 10, 14, 11]), vec![11, 12, 14]);
+    }
+
+    #[test]
+    fn a_number_selects_the_same_topic_every_time() {
+        let set = TopicSet::new(10, &[11, 12, 14]).unwrap();
+        let all = set.all();
+        for n in [0i64, 1, 2, 3, 4, 7, 1000, i64::MAX, -1, -2, -4, -5, i64::MIN] {
+            assert_eq!(set.pinned(n), all[n.rem_euclid(4) as usize], "{n}");
+            assert_eq!(set.pinned(n), set.pinned(n));
+        }
+        assert_eq!(set.pinned(-1), 14, "a negative id counts back from the end");
+        assert_eq!(TopicSet::home_only(10).pinned(-7), 10);
     }
 
     #[test]

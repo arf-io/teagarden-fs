@@ -1787,6 +1787,48 @@ mod tests {
         assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
     }
 
+    /// `volume delete` records the extra topics it has deleted. The field is
+    /// absent while empty (so no earlier config changes its bytes) and covered
+    /// by the integrity MAC once present.
+    #[test]
+    fn deleted_extra_topics_are_absent_when_empty_and_covered_by_the_mac() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let created = create_volume(
+            Some("del-vol"),
+            b"password123",
+            dir.path(),
+            1234567890,
+            -9876543210,
+            777,
+            None,
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&created.paths.config_path).unwrap();
+        assert!(!on_disk.contains("deleted_extra_topic_ids"), "{on_disk}");
+        let mut config = open_volume(
+            &created.config.volume_id.to_string(),
+            b"password123",
+            dir.path(),
+        )
+        .unwrap()
+        .config;
+        config.extra_topic_ids = vec![800, 900];
+        save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path).unwrap();
+        config.deleted_extra_topic_ids = vec![800];
+        save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path).unwrap();
+        let reopened = open_volume(
+            &created.config.volume_id.to_string(),
+            b"password123",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(reopened.config.deleted_extra_topic_ids, vec![800]);
+        // Editing the record by hand, without the key, does not open.
+        let mut edited = reopened.config.clone();
+        edited.deleted_extra_topic_ids = Vec::new();
+        assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
+    }
+
     #[test]
     fn create_and_open_v1_channel_bound() {
         let dir = tempfile::TempDir::new().unwrap();

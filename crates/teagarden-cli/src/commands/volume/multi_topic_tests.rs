@@ -480,6 +480,242 @@ async fn delete_removes_every_topic_of_the_set() {
     assert_eq!(deleted, expected);
 }
 
+async fn delete_with(
+    mock: &Arc<MockTransport>,
+    volumes: &std::path::Path,
+    cfg: &std::path::Path,
+    volume_id: &str,
+) -> Result<()> {
+    let password = cfg.join("password");
+    std::fs::write(&password, PASSWORD).unwrap();
+    let remote = mock.clone();
+    delete_in(
+        volumes,
+        volume_id,
+        true,
+        Some(password.to_str().unwrap()),
+        None,
+        false,
+        Box::new(move |_| Box::pin(async move { Ok(remote as Arc<dyn VolumeRemote>) })),
+    )
+    .await
+}
+
+fn delete_topic_calls(mock: &MockTransport) -> Vec<i64> {
+    mock.forum_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            teagarden_telegram::mock::ForumCall::DeleteTopic { topic_id, .. } => Some(topic_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A deletion that fails part way records the extra topics it deleted in the
+/// volume's config, keeps the local volume, and a retry deletes only what is
+/// left.
+#[tokio::test]
+async fn delete_resumes_after_a_partial_failure_without_deleting_a_topic_twice() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = Arc::new(MockTransport::new_unbound());
+    let opened = create(&mock, cfg.path(), volumes.path(), 3).await;
+    let id = opened.config.volume_id.to_string();
+    let set = opened.config.topic_set().unwrap();
+    let extra = set.extra().to_vec();
+    // The first extra is deleted; the second deletion fails.
+    mock.fail_delete_topic_call(2);
+    let failed = delete_with(&mock, volumes.path(), cfg.path(), &id)
+        .await
+        .unwrap_err();
+    assert!(format!("{failed:#}").contains("INTACT"), "{failed:#}");
+    let reopened = open(&id, volumes.path());
+    assert_eq!(
+        reopened.config.deleted_extra_topic_ids,
+        vec![extra[0]],
+        "the topic that was deleted is recorded, the one that failed is not"
+    );
+    assert_eq!(reopened.config.extra_topic_ids, extra, "the set is unchanged");
+    assert!(mock.topic_deleted(extra[0]) && !mock.topic_deleted(extra[1]));
+
+    // The retry skips the recorded topic and finishes the rest.
+    delete_with(&mock, volumes.path(), cfg.path(), &id)
+        .await
+        .unwrap();
+    let calls = delete_topic_calls(&mock);
+    assert_eq!(
+        calls,
+        vec![extra[0], extra[1], extra[1], extra[2], set.home()],
+        "the first extra is deleted once, in the first run only"
+    );
+    for topic in set.all() {
+        assert!(mock.topic_deleted(topic), "topic {topic}");
+    }
+    assert!(!volumes.path().join(&id).exists());
+}
+
+/// A topic that is already gone when `volume delete` reaches it (deleted by an
+/// administrator, or by a run whose answer was lost before it was recorded)
+/// counts as deleted, so the command finishes instead of failing for good.
+#[tokio::test]
+async fn delete_treats_a_topic_that_is_already_gone_as_deleted() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = Arc::new(MockTransport::new_unbound());
+    let opened = create(&mock, cfg.path(), volumes.path(), 2).await;
+    let id = opened.config.volume_id.to_string();
+    let set = opened.config.topic_set().unwrap();
+    // Deleted on Telegram, never recorded locally.
+    mock.delete_topic(opened.config.telegram_group_id, 0, set.extra()[0])
+        .await
+        .unwrap();
+    delete_with(&mock, volumes.path(), cfg.path(), &id)
+        .await
+        .unwrap();
+    for topic in set.all() {
+        assert!(mock.topic_deleted(topic), "topic {topic}");
+    }
+    assert!(!volumes.path().join(&id).exists());
+}
+
+/// A volume whose extra topic is gone cannot be read: the error names the
+/// topic and the volume instead of the transport's own words.
+#[tokio::test]
+async fn a_read_of_a_volume_with_a_missing_topic_names_the_topic_and_the_volume() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = Arc::new(MockTransport::new_unbound());
+    let owner = create(&mock, cfg.path(), volumes.path(), 2).await;
+    let set = owner.config.topic_set().unwrap();
+    let group = owner.config.telegram_group_id;
+    mock.delete_topic(group, 0, set.extra()[1]).await.unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let computer = Arc::new(mock.fork_session());
+    let error = attach_command(
+        computer.as_ref(),
+        group,
+        set.home(),
+        PASSWORD.as_bytes(),
+        false,
+        fresh.path(),
+        owner.config.sdo_owner_public_key.as_deref(),
+    )
+    .await
+    .err()
+    .expect("a volume with a deleted topic does not attach");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("topic {}", set.extra()[1]))
+            && message.contains(&owner.config.volume_id.to_string()),
+        "{message}"
+    );
+}
+
+/// A header as a newer build could write it: the same bytes with one more
+/// member in the JSON. Its signature and MAC no longer cover what is there, but
+/// the scan that picks the newest header only parses.
+fn with_unknown_member(wire: &[u8]) -> Vec<u8> {
+    let len = u32::from_le_bytes(wire[6..10].try_into().unwrap()) as usize;
+    let mut json = wire[10..10 + len].to_vec();
+    while json.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        json.pop();
+    }
+    assert_eq!(json.pop(), Some(b'}'));
+    json.extend_from_slice(br#","from_a_newer_build":1}"#);
+    let mut out = wire[..6].to_vec();
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&wire[10 + len..]);
+    out
+}
+
+/// A header sealed under the volume's keys that this build cannot parse comes
+/// from a newer build: attach says so instead of attaching an older revision.
+#[tokio::test]
+async fn a_sealed_header_with_an_unknown_member_stops_attach_with_an_upgrade_message() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    let owner = create(&mock, cfg.path(), volumes.path(), 2).await;
+    let group = owner.config.telegram_group_id;
+    let home = owner.config.telegram_topic_id;
+    let (_, header, wire) = discover_latest_header(
+        &mock,
+        group,
+        home,
+        &owner.hierarchy.integrity,
+        owner.config.sdo_owner_public_key.as_deref(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The creating session has the keys installed, so this goes up sealed.
+    mock.upload_home(&with_unknown_member(&wire), "h").await.unwrap();
+
+    let fresh = tempfile::tempdir().unwrap();
+    let computer = mock.fork_session();
+    let error = attach_command(
+        &computer,
+        group,
+        home,
+        PASSWORD.as_bytes(),
+        false,
+        fresh.path(),
+        owner.config.sdo_owner_public_key.as_deref(),
+    )
+    .await
+    .err()
+    .expect("attach must not pick an older revision");
+    assert_eq!(
+        format!("{error:#}"),
+        format!(
+            "header revision {} uses a newer format; upgrade teagarden",
+            header.revision
+        )
+    );
+}
+
+/// The same bytes posted without the seal can come from any member of the
+/// group, so they are skipped as before: they must not stop every command.
+#[tokio::test]
+async fn an_unsealed_header_with_an_unknown_member_is_skipped() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    let owner = create(&mock, cfg.path(), volumes.path(), 2).await;
+    let group = owner.config.telegram_group_id;
+    let home = owner.config.telegram_topic_id;
+    let (_, _, wire) = discover_latest_header(
+        &mock,
+        group,
+        home,
+        &owner.hierarchy.integrity,
+        owner.config.sdo_owner_public_key.as_deref(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // A member with no keys posts it into the home topic.
+    let stranger = mock.fork_session();
+    stranger.allow_plaintext_uploads(true);
+    stranger.select_topic(group, 0, home).unwrap();
+    let posted = stranger
+        .upload_block(&with_unknown_member(&wire), "h")
+        .await
+        .unwrap();
+    assert!(posted.message_id > 0);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let computer = mock.fork_session();
+    let attached = attach_command(
+        &computer,
+        group,
+        home,
+        PASSWORD.as_bytes(),
+        false,
+        fresh.path(),
+        owner.config.sdo_owner_public_key.as_deref(),
+    )
+    .await
+    .expect("a stranger's junk does not stop attach");
+    assert_eq!(attached.config.volume_id, owner.config.volume_id);
+}
+
 /// Standalone headers are the documents discovery and attach look for in the
 /// home topic. However many topics the volume has, every revision lands there.
 #[tokio::test]

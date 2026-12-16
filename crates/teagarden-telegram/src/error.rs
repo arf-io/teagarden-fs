@@ -27,6 +27,11 @@ pub enum TelegramError {
     #[error("delete failed: {0}")]
     Delete(String),
 
+    /// The forum topic does not exist: it was deleted, or never was. Telegram
+    /// reports `TOPIC_ID_INVALID` for a topic that is gone.
+    #[error("forum topic {0} does not exist")]
+    TopicNotFound(i64),
+
     /// A block exceeds the maximum allowed upload size.
     #[error("block too large: {size} bytes (max {max})")]
     BlockTooLarge {
@@ -91,6 +96,9 @@ impl TelegramError {
                 "The block may have been deleted from the Telegram group"
             }
             TelegramError::Delete(_) => "You may lack admin permissions in the storage group",
+            TelegramError::TopicNotFound(_) => {
+                "The topic was deleted from the Telegram group, or this account cannot see it"
+            }
             TelegramError::BlockTooLarge { .. } => "Reduce the volume's block size configuration",
             TelegramError::Session(_) => {
                 "Try `teagarden auth logout` then `teagarden auth login` to reset the session"
@@ -127,6 +135,7 @@ mod tests {
             TelegramError::Download("test".into()),
             TelegramError::MessageNotFound(42),
             TelegramError::Delete("test".into()),
+            TelegramError::TopicNotFound(7),
             TelegramError::BlockTooLarge { size: 100, max: 50 },
             TelegramError::Session("test".into()),
             TelegramError::RateLimited { seconds: 30 },

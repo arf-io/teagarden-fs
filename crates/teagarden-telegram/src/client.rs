@@ -233,6 +233,16 @@ pub trait BlockTransport: Send + Sync {
     fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
         None
     }
+
+    /// Whether a document this transport has read opened under the installed
+    /// seal keys. Only someone holding the volume's keys can seal a document
+    /// that opens, so a document that does is the volume's own; one that does
+    /// not may have been posted by any member of the group. `None` when the
+    /// transport cannot tell.
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        let _ = message_id;
+        None
+    }
 }
 
 /// Forum administration on the user's own session: the shared storage group and
@@ -1206,7 +1216,13 @@ impl TelegramClient {
                     top_msg_id,
                 })
                 .await
-                .map_err(|e| TelegramError::Delete(format!("delete forum topic: {e}")))?;
+                .map_err(|e| {
+                    if is_topic_gone(&e) {
+                        TelegramError::TopicNotFound(topic_id)
+                    } else {
+                        TelegramError::Delete(format!("delete forum topic: {e}"))
+                    }
+                })?;
             let tl::enums::messages::AffectedHistory::History(h) = affected;
             if h.offset <= 0 {
                 tracing::info!(group_id, topic_id, "Deleted forum topic and its messages");
@@ -1339,6 +1355,15 @@ pub(crate) fn extract_flood_wait(err: &TelegramError) -> Option<u64> {
     None
 }
 
+/// Whether Telegram answered that a forum topic does not exist. Its error
+/// pages list `TOPIC_ID_INVALID` for both `channels.deleteTopicHistory` and
+/// `messages.getReplies`; `getReplies` also names `MSG_ID_INVALID`, which is how
+/// a topic whose first message is gone may be reported. Neither name was
+/// observed against Telegram here.
+fn is_topic_gone(error: &InvocationError) -> bool {
+    matches!(error, InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID") || e.is("MSG_ID_INVALID"))
+}
+
 /// Opaque login token wrapper.
 pub struct LoginToken {
     inner: GrammersLoginToken,
@@ -1447,6 +1472,10 @@ impl BlockTransport for TelegramClient {
 
     fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
         self.wire.keys()
+    }
+
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.wire.was_sealed(message_id)
     }
 
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
@@ -1616,7 +1645,13 @@ impl BlockTransport for TelegramClient {
                 hash: 0,
             })
             .await
-            .map_err(|e| TelegramError::Download(format!("GetReplies: {e}")))?;
+            .map_err(|e| {
+                if is_topic_gone(&e) {
+                    TelegramError::TopicNotFound(topic_id)
+                } else {
+                    TelegramError::Download(format!("GetReplies: {e}"))
+                }
+            })?;
         let messages = match result {
             tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
             tl::enums::messages::Messages::Messages(m) => m.messages,
@@ -1991,14 +2026,17 @@ impl TelegramClient {
         let premium = self.premium_cache.load(Ordering::Relaxed);
         let size = usize::try_from(source.size()).unwrap_or(usize::MAX);
         check_file_object_size(size, premium)?;
-        let route = self.upload_route(placement).await?;
+        // The publication id outlives a crash: a resumed upload sends the same
+        // `random_id`, so it must go to the same topic for Telegram to drop a
+        // duplicate. A spread upload is pinned to it.
+        let publication = source.publication_id();
+        let route = self.upload_route(placement.pinned_to(publication)).await?;
         let client = self
             .part_client
             .lock()
             .await
             .clone()
             .ok_or(TelegramError::NotConnected)?;
-        let publication = source.publication_id();
         let input = upload_source_to_input(
             &client,
             source,

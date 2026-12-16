@@ -31,6 +31,11 @@ pub struct VolumeConfig {
     /// change the MAC of every config written before extra topics existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_topic_ids: Vec<i64>,
+    /// Extra topics `volume delete` has already deleted from Telegram, so a
+    /// retry after a partial failure skips them. Absent from the file when
+    /// empty, for the same reason as `extra_topic_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_extra_topic_ids: Vec<i64>,
     /// Message ID of the latest metadata snapshot in the channel (for disaster recovery)
     #[serde(default)]
     pub metadata_snapshot_id: Option<i64>,
@@ -332,6 +337,7 @@ impl VolumeConfig {
             telegram_channel_access_hash: 0,
             telegram_topic_id: 0,
             extra_topic_ids: Vec::new(),
+            deleted_extra_topic_ids: Vec::new(),
             metadata_snapshot_id: None,
             current_epoch: 0,
             salt,

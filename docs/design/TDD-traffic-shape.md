@@ -392,6 +392,22 @@ records are file objects and are found by reading every topic.
 - Attach reads the header from the home topic, takes the set from the
   authenticated header, then scans all topics. The set goes into the new local
   config.
+- A header with a member this build does not know. Anyone in the group can post
+  a malformed header, so the scan for the newest header skips a candidate that
+  does not parse. A candidate that opens under the volume's wire seal is
+  different: only a holder of the volume's keys can seal a document, so it
+  comes from a newer build, and skipping it would attach or mount an older
+  revision as though it were the newest. If such a candidate fails to parse
+  because of an unknown member, the scan stops with "header revision N uses a
+  newer format; upgrade teagarden". Whether a document opened is read from the
+  transport's seal cache (`BlockTransport::was_sealed`, filled when the
+  document is read). An unsealed header with the same member is still skipped.
+  Builds before this one give two other messages for a volume with extra
+  topics: on attach "no TGHD header found in Telegram topic" (their header
+  parse refuses the member, so every header of the volume is skipped), and
+  when opening the local config "volume config integrity check failed — KDF
+  parameters may have been tampered" (the config's integrity MAC covers the
+  extra-topic list, which they drop on read). Both are in the changelog.
 
 **Writes.** Each transport holds an upload topic set, installed by the CLI
 with the same call that installs the wire keys (`set_upload_topics`). Without
@@ -399,7 +415,18 @@ a set a transport uploads to its one selected topic, as before, so devices and
 old volumes are unchanged. With a set:
 - `upload_block`, `upload_file_object`, `upload_file_source` and
   `sync_metadata` choose a topic uniformly at random from the set for each
-  upload (file objects, metadata snapshots and journal deltas).
+  upload (file objects, metadata snapshots and journal deltas), with one
+  exception. A streamed upload (`upload_file_source`) carries a durable
+  publication id, the `random_id` of its `SendMedia`, which is kept across
+  crashes so that a resumed upload re-sends the same id. Its topic is
+  `set.all()[publication_id.rem_euclid(len)]` (`Placement::Publication`), so
+  the resumed send goes to the topic that may already hold the first one
+  instead of a fresh random topic, and Telegram's duplicate check by
+  `random_id` has the same peer and topic to compare. Uploads without a stable
+  id (in-memory documents, which draw a `random_id` per call and keep their
+  topic through that call's retries) stay random. Not verified against
+  Telegram: whether its duplicate check is per chat or per topic; the pin does
+  not depend on which.
 - `upload_home` is a separate method, for documents that must be in the home
   topic: standalone headers. Its default is `upload_block`; transports with a
   set override it. The choice is by method, never by the filename label, which
@@ -487,9 +514,22 @@ timers are unchanged.
 - Device records and key handoffs are file objects and spread like any other;
   only standalone headers go to the home topic (`upload_home`). Readers read
   every topic, so nothing depends on where a handoff sits.
-- `volume delete` deletes the extra topics first and the home topic last. If
-  one deletion fails the local volume is left in place, and a retry meets the
-  topics already deleted; that retry has not been tried against Telegram.
+- `volume delete` deletes the extra topics first and the home topic last, and
+  can be run again after a failure. Each extra topic it deletes is recorded in
+  the volume's config (`deleted_extra_topic_ids`, resealed like any other
+  config field, absent while empty) before the next is deleted; a retry skips
+  the recorded ones. A topic Telegram says does not exist counts as deleted
+  too (`TelegramError::TopicNotFound`, mapped from `TOPIC_ID_INVALID`, and from
+  `MSG_ID_INVALID` on reads), which covers a deletion whose answer was lost
+  before it was recorded and a topic an administrator deleted. The local volume
+  is removed only when every topic is gone. The mock models a deleted topic
+  (its messages go, reads and a second deletion fail) and can fail the n-th
+  deletion; the retry has not been tried against Telegram, and the error names
+  are the ones Telegram's method pages list, not ones observed here.
+- A read of a volume with a missing topic fails with "topic N of volume V does
+  not exist on Telegram": the pager returns the typed error and the CLI adds
+  the volume at every set-read site (mount scan, attach, export, device
+  transition, the watcher's log line).
 - The mock does not list metadata snapshots as topic messages (it never did);
   it records the topic of every upload, snapshots included, for tests
   (`MockTransport::upload_topic_of`). That a snapshot or delta posted to an
@@ -497,6 +537,17 @@ timers are unchanged.
   not by a listing test.
 - The watcher's topic set is fixed when the mount starts. A header that adds
   topics later is picked up at the next mount.
+
+**Known gap: a topic deleted by someone else.** A group administrator can
+delete an extra topic. The volume's headers still name it, so every read of
+the set fails with the error above until the topic is retired: a read cannot
+tell a deleted topic from one that holds no documents yet. Fixing it needs a
+retired-topics member in the header, signed by the owner (it is part of the
+header the owner signs), that readers skip and that a successor may add to but
+never remove from ("move-in only", the mirror of the add-only topic rule).
+That member is not built; it is the follow-up, and until it exists such a
+volume stays unreadable (its other topics' documents are not lost, only not
+readable through this build).
 
 **Not built: `volume add-topic`.** Publishing a new header with one more topic
 is small, but a computer that is mounted when it happens keeps watching its old

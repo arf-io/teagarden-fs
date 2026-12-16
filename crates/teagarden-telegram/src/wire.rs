@@ -378,6 +378,14 @@ impl WireState {
             .cloned()
     }
 
+    /// Whether a message this transport has read opened under the installed
+    /// keys: `Some(true)` for a sealed document, `Some(false)` for one the
+    /// keys do not open (legacy plaintext, or sealed for another volume),
+    /// `None` when it was not read or the head did not settle it.
+    pub fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.cached(message_id).map(|opened| opened.is_some())
+    }
+
     /// Drop what is known about a message's seal, for a message whose bytes
     /// were replaced.
     pub fn forget(&self, message_id: i64) {

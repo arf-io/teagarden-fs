@@ -383,6 +383,10 @@ impl BlockTransport for BotApiTransport {
     fn wire_keys(&self) -> Option<std::sync::Arc<teagarden_core::wire::WireKeys>> {
         self.wire.keys()
     }
+
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.wire.was_sealed(message_id)
+    }
 }
 
 #[cfg(test)]

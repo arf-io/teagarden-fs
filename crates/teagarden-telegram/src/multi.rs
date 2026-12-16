@@ -262,6 +262,14 @@ impl BlockTransport for MultiTransport {
     fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
         self.transports[0].wire_keys()
     }
+
+    /// A download may have been served by any session; the one that served it
+    /// remembers.
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.transports
+            .iter()
+            .find_map(|transport| transport.was_sealed(message_id))
+    }
 }
 
 #[cfg(test)]

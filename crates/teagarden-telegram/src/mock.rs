@@ -160,6 +160,15 @@ pub struct MockTransport {
     topic_wake: crate::topic_watch::TopicWake,
     /// Topic page requests served, for cadence tests.
     topic_page_requests: AtomicUsize,
+    /// Forum topics that were deleted. Telegram answers `TOPIC_ID_INVALID` to
+    /// a read or a second deletion of one.
+    deleted_topics: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// `delete_topic` calls so far, and the one (1-based, 0 for none) that fails.
+    delete_topic_calls: AtomicUsize,
+    fail_delete_topic_call: AtomicUsize,
+    /// `create_topic` calls so far, and the one (1-based, 0 for none) that fails.
+    create_topic_calls: AtomicUsize,
+    fail_create_topic_call: AtomicUsize,
     /// The description of the one mock group: set by `create_forum_group` and
     /// `set_group_about`, returned by `group_about`.
     group_about: Mutex<String>,
@@ -203,6 +212,7 @@ impl MockTransport {
         session.documents = Arc::clone(&self.documents);
         session.topic_messages = Arc::clone(&self.topic_messages);
         session.upload_topic_of = Arc::clone(&self.upload_topic_of);
+        session.deleted_topics = Arc::clone(&self.deleted_topics);
         session.next_id = Arc::clone(&self.next_id);
         *session.telegram_user_id.lock().unwrap() = *self.telegram_user_id.lock().unwrap();
         session
@@ -275,6 +285,11 @@ impl MockTransport {
             forum_calls: Mutex::new(Vec::new()),
             topic_wake: crate::topic_watch::TopicWake::new(),
             topic_page_requests: AtomicUsize::new(0),
+            deleted_topics: Arc::new(Mutex::new(Default::default())),
+            delete_topic_calls: AtomicUsize::new(0),
+            fail_delete_topic_call: AtomicUsize::new(0),
+            create_topic_calls: AtomicUsize::new(0),
+            fail_create_topic_call: AtomicUsize::new(0),
             group_about: Mutex::new(String::new()),
             next_topic_id: AtomicI64::new(100),
             fail_forum: AtomicBool::new(false),
@@ -368,6 +383,22 @@ impl MockTransport {
     /// Wake the watchers of a topic, as a pushed new message would.
     pub fn push_topic_message(&self, group_id: i64, topic_id: i64) {
         self.topic_wake.deliver(group_id, topic_id);
+    }
+
+    /// Make the `n`-th `delete_topic` call (counting from 1) fail, as Telegram
+    /// does for a flood wait or a lost connection; 0 for none.
+    pub fn fail_delete_topic_call(&self, n: usize) {
+        self.fail_delete_topic_call.store(n, Ordering::Relaxed);
+    }
+
+    /// Make the `n`-th `create_topic` call (counting from 1) fail; 0 for none.
+    pub fn fail_create_topic_call(&self, n: usize) {
+        self.fail_create_topic_call.store(n, Ordering::Relaxed);
+    }
+
+    /// Whether `topic_id` was deleted.
+    pub fn topic_deleted(&self, topic_id: i64) -> bool {
+        self.deleted_topics.lock().unwrap().contains(&topic_id)
     }
 
     /// Topic page requests served so far.
@@ -736,8 +767,14 @@ impl MockTransport {
             .into_iter()
             .collect::<Option<ServerParts>>()
             .ok_or_else(|| TelegramError::Upload("FILE_PART_0_MISSING".into()))?;
+        // As on the real session, the durable publication id pins the topic.
         let result = self
-            .store_payload(Vec::new(), Some(parts), filename, placement)
+            .store_payload(
+                Vec::new(),
+                Some(parts),
+                filename,
+                placement.pinned_to(publication),
+            )
             .await;
         match result {
             Ok(result) => {
@@ -976,6 +1013,10 @@ impl BlockTransport for MockTransport {
         self.wire.keys()
     }
 
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.wire.was_sealed(message_id)
+    }
+
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
         let mut result = self.raw_download_block(message_id).await?;
         result.data = self.wire.open_download(message_id, result.data);
@@ -1030,6 +1071,9 @@ impl BlockTransport for MockTransport {
             if bound.is_none_or(|(group, _, _)| group != group_id) {
                 *bound = Some((group_id, MOCK_ACCESS_HASH, topic_id));
             }
+        }
+        if self.topic_deleted(topic_id) {
+            return Err(TelegramError::TopicNotFound(topic_id));
         }
         let page_limit = limit.min(100);
         if page_limit == 0 {
@@ -1260,6 +1304,10 @@ impl ForumAdmin for MockTransport {
             access_hash: group_access_hash,
             title: title.to_string(),
         })?;
+        let call = self.create_topic_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if call == self.fail_create_topic_call.load(Ordering::Relaxed) {
+            return Err(TelegramError::Api("simulated create topic failure".into()));
+        }
         Ok(self.next_topic_id.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -1278,6 +1326,33 @@ impl ForumAdmin for MockTransport {
             return Err(TelegramError::Delete(format!(
                 "refusing to delete forum topic {topic_id}"
             )));
+        }
+        let call = self.delete_topic_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if call == self.fail_delete_topic_call.load(Ordering::Relaxed) {
+            return Err(TelegramError::Delete(
+                "delete forum topic: simulated failure".into(),
+            ));
+        }
+        // A deleted topic takes its messages with it, and cannot be deleted again.
+        if !self.deleted_topics.lock().unwrap().insert(topic_id) {
+            return Err(TelegramError::TopicNotFound(topic_id));
+        }
+        let gone: Vec<i64> = {
+            let mut topic_messages = self.topic_messages.lock().unwrap();
+            let gone = topic_messages
+                .iter()
+                .filter(|(_, &(group, topic))| group == group_id && topic == topic_id)
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            for id in &gone {
+                topic_messages.remove(id);
+            }
+            gone
+        };
+        for id in gone {
+            self.messages.lock().unwrap().remove(&id);
+            self.part_messages.lock().unwrap().remove(&id);
+            self.documents.lock().unwrap().remove(&id);
         }
         Ok(())
     }

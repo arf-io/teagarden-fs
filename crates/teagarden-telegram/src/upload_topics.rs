@@ -18,6 +18,22 @@ pub enum Placement {
     Spread,
     /// The home topic: standalone headers, which discovery reads there.
     Home,
+    /// Any topic of the set, chosen by the upload's publication id: the same
+    /// id always chooses the same topic, so an upload resumed after a crash
+    /// sends its `random_id` to the topic that may already hold it, and
+    /// Telegram can drop the duplicate.
+    Publication(i64),
+}
+
+impl Placement {
+    /// A [`Placement::Spread`] upload that carries a durable publication id is
+    /// pinned to it; other placements are unchanged.
+    pub fn pinned_to(self, publication: i64) -> Self {
+        match self {
+            Self::Spread => Self::Publication(publication),
+            other => other,
+        }
+    }
 }
 
 /// A transport's installed topic set.
@@ -50,6 +66,7 @@ impl UploadTopics {
             (None, _) => selected,
             (Some(set), Placement::Home) => set.home(),
             (Some(set), Placement::Spread) => set.pick(),
+            (Some(set), Placement::Publication(id)) => set.pinned(id),
         }
     }
 }
@@ -63,6 +80,24 @@ mod tests {
         let topics = UploadTopics::new();
         assert_eq!(topics.choose(Placement::Spread, 7), 7);
         assert_eq!(topics.choose(Placement::Home, 7), 7);
+    }
+
+    #[test]
+    fn a_publication_id_always_chooses_the_same_topic() {
+        let topics = UploadTopics::new();
+        topics.install(TopicSet::new(10, &[11, 12]).unwrap());
+        // Exactly the id's place in the set, negative ids included.
+        for (id, topic) in [(0, 10), (1, 11), (2, 12), (3, 10), (-1, 12), (-2, 11), (-3, 10)] {
+            for _ in 0..20 {
+                assert_eq!(topics.choose(Placement::Publication(id), 99), topic, "{id}");
+            }
+        }
+        // Only a spread upload is pinned.
+        assert_eq!(Placement::Spread.pinned_to(5), Placement::Publication(5));
+        assert_eq!(Placement::Home.pinned_to(5), Placement::Home);
+        assert_eq!(topics.choose(Placement::Home.pinned_to(5), 99), 10);
+        // Without a set the selected topic is used, as before.
+        assert_eq!(UploadTopics::new().choose(Placement::Publication(5), 99), 99);
     }
 
     #[test]
