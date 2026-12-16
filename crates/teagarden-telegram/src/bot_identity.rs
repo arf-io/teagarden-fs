@@ -4,7 +4,7 @@
 //! display name. TeaGarden gives every bot an ordinary title and a human-style
 //! name drawn at random, instead of an empty title and whatever the user typed
 //! in BotFather. The username is chosen in BotFather and cannot be changed
-//! through the API, so [`username_warning`] only tells the user when it gives
+//! through the API, so [`crate::bot_identity::username_warning`] only tells the user when it gives
 //! the purpose away.
 
 use grammers_tl_types as tl;

@@ -8496,7 +8496,7 @@ fn local_db_absent(db_path: &std::path::Path) -> bool {
 }
 
 /// Whether the volume has a successfully published snapshot to rebuild its
-/// local DB from ([`manager::has_published_snapshot`]). Its local DB is then
+/// local DB from ([`teagarden_core::volume::manager::has_published_snapshot`]). Its local DB is then
 /// never created, only rebuilt.
 pub(crate) fn has_published_snapshot(result: &manager::OpenVolumeResult) -> bool {
     manager::has_published_snapshot(&result.config, &result.paths.base_dir)

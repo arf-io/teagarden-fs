@@ -5,12 +5,12 @@
 //! that has published a snapshot, a missing DB means "lost, rebuild it", and a
 //! freshly created one is an EMPTY filesystem that a later unmount would
 //! publish over the real one. So every opener of an existing volume's DB goes
-//! through [`open_existing`] or [`open_read_only`] (no `SQLITE_OPEN_CREATE`) and
-//! first asks [`local_db_state`] whether the DB is usable: for a volume with a
-//! published snapshot, only when it carries the lineage stamp ([`DbStamp`])
+//! through [`crate::local_db::open_existing`] or [`crate::local_db::open_read_only`] (no `SQLITE_OPEN_CREATE`) and
+//! first asks [`crate::local_db::local_db_state`] whether the DB is usable: for a volume with a
+//! published snapshot, only when it carries the lineage stamp ([`crate::local_db::DbStamp`])
 //! the journal HEAD records. Only the first mount of a volume without a
-//! published snapshot ([`manager::has_published_snapshot`]) creates the file
-//! ([`create_db_atomically`]).
+//! published snapshot ([`teagarden_core::volume::manager::has_published_snapshot`]) creates the file
+//! ([`crate::local_db::create_db_atomically`]).
 
 use std::path::Path;
 
@@ -601,12 +601,12 @@ pub fn stamp_db_file(
 }
 
 /// What the volume's own records say its local metadata DB must be, for
-/// [`local_db_state`].
+/// [`crate::local_db::local_db_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     /// The volume's id: a stamp naming another volume is not this volume's DB.
     pub volume_id: String,
-    /// [`manager::has_published_snapshot`]: there is a snapshot on Telegram to
+    /// [`teagarden_core::volume::manager::has_published_snapshot`]: there is a snapshot on Telegram to
     /// rebuild the DB from, so the DB is checked against [`Self::lineage`].
     pub published_snapshot: bool,
     /// The lineage the journal HEAD records ([`JournalHead::lineage`]); `None`
@@ -672,7 +672,7 @@ pub enum LocalDb {
     /// volume's snapshot and journal on Telegram first; the text says why.
     NeedsRebuild(String),
     /// It cannot be used, and the volume has no published snapshot to rebuild
-    /// it from (and no user data: see [`manager::has_published_snapshot`]).
+    /// it from (and no user data: see [`teagarden_core::volume::manager::has_published_snapshot`]).
     /// The next mount sets it aside ([`set_aside`]) and creates a new one; the
     /// text says why.
     Unusable(String),
@@ -821,7 +821,7 @@ pub const SET_ASIDE_PREFIX: &str = "metadata.db.unusable.";
 /// Rename the DB at `db_path` (then its `-wal`/`-shm`/`-journal`) aside as
 /// `metadata.db.unusable.<unix time>` in the same directory, and fsync the
 /// directory: the DB is then absent. The main file goes first; a crash after
-/// it leaves only sidecars without a main file, which [`create_db_atomically`]
+/// it leaves only sidecars without a main file, which [`crate::local_db::create_db_atomically`]
 /// removes before it installs a new DB. Returns the new path. Nothing removes
 /// the renamed files.
 pub fn set_aside(db_path: &Path) -> Result<std::path::PathBuf, CoreError> {

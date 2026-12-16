@@ -13,7 +13,7 @@
 //! hash, came from.
 //!
 //! Downloads still go by `message_id`, which the Bot API cannot fetch arbitrarily;
-//! those are served by the user's MTProto session via [`MultiTransport`](crate::multi::MultiTransport)
+//! those are served by the user's MTProto session via [`crate::multi::MultiTransport`]
 //! fallthrough. So a `BotApiTransport` parallelizes the (bottleneck) UPLOAD path and
 //! deliberately fails reads/deletes so the pool routes them to the MTProto session.
 
