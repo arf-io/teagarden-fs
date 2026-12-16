@@ -299,6 +299,86 @@ async fn a_create_that_fails_part_way_deletes_the_topics_it_made() {
     );
 }
 
+/// The local volume is the next step after the topics. When it cannot be
+/// written (a read-only volumes directory), nothing local exists, so the
+/// topics are deleted again, for both kinds of volume.
+#[tokio::test]
+async fn a_create_that_cannot_write_the_volume_deletes_its_topics() {
+    use std::os::unix::fs::PermissionsExt;
+    for key_protection in [false, true] {
+        let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = volumes.path().join("read-only");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mock = MockTransport::new_unbound();
+        let result = create_with_extra_topics(
+            &mock,
+            &cfg.path().join("group.json"),
+            &dir,
+            "read-only",
+            PASSWORD,
+            None,
+            key_protection,
+            super::super::group::GroupOptions::named(None),
+            2,
+        )
+        .await;
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let message = format!("{:#}", result.unwrap_err());
+        // The home topic and two extras were made, and every one is gone.
+        for topic in 100..103 {
+            assert!(
+                mock.topic_deleted(topic),
+                "key_protection {key_protection}: topic {topic}: {message}"
+            );
+        }
+        assert!(
+            message.contains("3 topic(s) this command had created were deleted"),
+            "{message}"
+        );
+        assert_eq!(entries, 0, "nothing was written to the volumes directory");
+    }
+}
+
+/// Once the volume exists locally the topics stay (its pending header record
+/// points at them), and the error says how to remove both.
+#[tokio::test]
+async fn a_create_that_fails_after_the_volume_exists_says_how_to_remove_it() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    // The first header cannot be published.
+    *mock.fail_uploads.lock().unwrap() = Some("disk full".into());
+    let message = format!(
+        "{:#}",
+        create_with_extra_topics(
+            &mock,
+            &cfg.path().join("group.json"),
+            volumes.path(),
+            "half",
+            PASSWORD,
+            None,
+            false,
+            super::super::group::GroupOptions::named(None),
+            1,
+        )
+        .await
+        .unwrap_err()
+    );
+    let local: Vec<_> = std::fs::read_dir(volumes.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().join("volume.json").exists())
+        .collect();
+    assert_eq!(local.len(), 1, "the volume was written locally");
+    let id = local[0].file_name().to_string_lossy().into_owned();
+    assert!(
+        message.contains(&format!("teagarden volume delete {id}")),
+        "{message}"
+    );
+    assert!(!mock.topic_deleted(100) && !mock.topic_deleted(101));
+}
+
 /// A topic the cleanup cannot delete is named in the error, not hidden.
 #[tokio::test]
 async fn a_failed_cleanup_names_the_topics_left_in_the_group() {

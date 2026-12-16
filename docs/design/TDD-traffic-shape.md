@@ -398,10 +398,13 @@ records are file objects and are found by reading every topic.
   from before several topics can attach the volume. If create fails after some
   topics exist (the home topic, or an extra, or setting the upload set), the
   topics it made are deleted again, newest first, and the error names any it
-  could not delete. This covers the part before the volume has local state;
-  after the local volume exists a failure (for example the first header not
-  published) leaves the topics, because the local volume's pending header
-  record still points at them. `HeaderDocument::topic_set()` returns an error
+  could not delete. This covers every failure up to and including writing the
+  local volume (a read-only volumes directory, for example), for password and
+  key-protected volumes. After the local volume exists a failure (the seal
+  store, recording the extras, the first header not published) leaves the
+  topics, because the local volume's pending header record still points at
+  them, and the error says `teagarden volume delete <id>` removes the volume
+  and its topics. `HeaderDocument::topic_set()` returns an error
   for a set that is not canonical instead of falling back to the home topic
   alone (decoding refuses such a header already, so only an in-memory header
   can hit it), and its callers pass the error on. The legacy `key rotate`
@@ -537,8 +540,10 @@ timers are unchanged.
   the volume's config (`deleted_extra_topic_ids`, resealed like any other
   config field, absent while empty) before the next is deleted; a retry skips
   the recorded ones. A topic Telegram says does not exist counts as deleted
-  too (`TelegramError::TopicNotFound`, mapped from `TOPIC_ID_INVALID`, and from
-  `MSG_ID_INVALID` on reads), which covers a deletion whose answer was lost
+  too (`TelegramError::TopicNotFound`, mapped from `TOPIC_ID_INVALID` only: a
+  deletion that is wrongly taken for done would let the local volume, the only
+  record of where the data is, be removed while the data stays on Telegram. A
+  read also maps `MSG_ID_INVALID`, which `messages.getReplies` lists), which covers a deletion whose answer was lost
   before it was recorded and a topic an administrator deleted. The local volume
   is removed only when every topic is gone. The mock models a deleted topic
   (its messages go, reads and a second deletion fail) and can fail the n-th
@@ -611,19 +616,40 @@ no longer delete a topic outright).
 **Tests** (against `MockTransport`; none touches Telegram):
 - core: header round trip and absence, a header and a config written before
   this change decode and open unchanged, the canonical-form rules, the
-  successor rule;
+  successor rule, `HeaderDocument::topic_set()` refuses a set that is not
+  canonical, `TopicSet::pinned` picks `n.rem_euclid(len)` (negative numbers
+  included), the config's `deleted_extra_topic_ids` is absent when empty and
+  covered by the integrity MAC;
 - telegram: uploads spread over every topic and none outside the set, `upload_home`
-  always home, a read does not move the upload topic, merged paging covers
-  the union once in order, the cursor race on both the watcher's batch and the
-  newest-first scan, the watcher wait, a `MultiTransport` forwards the set,
-  Bot API posts name the chosen `message_thread_id` (a local HTTP server
+  always home, a streamed upload goes to the topic its publication id selects
+  (and `Placement::Publication` always picks the same one), a read does not move
+  the upload topic, merged paging covers the union once in order, the cursor
+  race on the watcher's batch and on the newest-first scan, the two-pass first
+  page with a backlog of more than a page in one topic and with a flood of
+  foreign messages (both under Telegram's slice-then-filter paging), a scan of
+  3000 messages over four topics takes at most 40 requests (36), the pager
+  reads skewed topics once in order at every page size, the mock's deleted
+  topic loses its messages and refuses reads and a second deletion, the
+  deletion and read error classifiers (`topic_gone_on_delete` accepts
+  `TOPIC_ID_INVALID` only), the watcher wait, a `MultiTransport` forwards the
+  set, Bot API posts name the chosen `message_thread_id` (a local HTTP server
   reads the form);
 - cli: `create` makes 1 to 3 extras and records them in the config and the
-  first header; a volume with no extras mounts, writes and attaches as before;
-  every header revision lands in home; the watcher wakes and reads on a push
-  in any topic and ignores a topic outside the set; `delete` removes every
-  topic; a fresh computer attaches from the group, the home topic and the
-  password, and rebuilds a 3-topic volume with 90 files, then writes into all
+  first header; `--extra-topics` is 0 to 3 in clap and again before Telegram is
+  asked; 0 writes nothing an older build rejects; a volume with no extras
+  mounts, writes and attaches as before; a create that fails part way (a topic
+  creation, or a read-only volumes directory, for both volume kinds) deletes the
+  topics it made and names any it could not; one that fails after the volume
+  exists says how to remove it; every header revision lands in home; the watcher
+  wakes and reads on a push in any topic and ignores a topic outside the set;
+  `delete` removes every topic; a `delete` that fails part way records what it
+  deleted, keeps the local volume and, rerun, deletes each topic once; a topic
+  already gone counts as deleted; a read of a volume with a missing topic names
+  the topic and the volume; a header sealed under the volume's keys with an
+  unknown member stops attach with the upgrade message, the same bytes posted
+  unsealed are skipped; legacy `key rotate` spreads its uploads over the
+  volume's topics; a fresh computer attaches from the group, the home topic and
+  the password, and rebuilds a 3-topic volume with 90 files, then writes into all
   three topics itself.
 
 Each guard was removed once and its test failed (results in the commit
@@ -632,7 +658,23 @@ messages for core and telegram; cli below). cli: header upload by
 the home topic only fails the fresh-computer test; a watcher on the home topic
 only fails the watcher test; skipping `record_extra_topics` fails three tests;
 deleting only the home topic fails the delete test; forwarding the set to the
-first session only fails the `MultiTransport` test.
+first session only fails the `MultiTransport` test. Review changes of 15
+December 2026: dropping `offset_id = bound` from pass 2 fails 4 of the cursor
+tests (3 fixtures on the older `list_set_page`, 4 once the pager held it);
+dropping the pager's buffers after each page (the old stateless behaviour)
+fails the request-count test with 124 requests; refilling a topic only when its
+buffer is empty fails the skew test; the mock not pinning a streamed upload,
+`choose` ignoring the id, and `pinned` using the absolute value each fail their
+test; not recording a deleted topic fails the resume test, treating a missing
+topic as an error fails the already-gone test, reporting a missing topic in the
+transport's own words fails the naming test; skipping the unknown-member stop
+fails the sealed-header test and dropping the sealed condition fails the
+unsealed one; no cleanup after a failed create, no upper bound in
+`create_with_extra_topics`, clap accepting any number, `key rotate` not
+installing the set, and `topic_set()` falling back to the home topic each fail
+their test. One mutant survived: making the pager refill every topic that is
+not exhausted at every page passes, because it is equivalent (the whole read
+lands in the first page, which is correct and needs fewer requests).
 
 Not verified without live Telegram: that `messages.getReplies` pages the way
 the mock does, which follows Telegram's documentation of offsets

@@ -1217,7 +1217,7 @@ impl TelegramClient {
                 })
                 .await
                 .map_err(|e| {
-                    if is_topic_gone(&e) {
+                    if topic_gone_on_delete(&e) {
                         TelegramError::TopicNotFound(topic_id)
                     } else {
                         TelegramError::Delete(format!("delete forum topic: {e}"))
@@ -1355,13 +1355,25 @@ pub(crate) fn extract_flood_wait(err: &TelegramError) -> Option<u64> {
     None
 }
 
-/// Whether Telegram answered that a forum topic does not exist. Its error
-/// pages list `TOPIC_ID_INVALID` for both `channels.deleteTopicHistory` and
-/// `messages.getReplies`; `getReplies` also names `MSG_ID_INVALID`, which is how
-/// a topic whose first message is gone may be reported. Neither name was
-/// observed against Telegram here.
-fn is_topic_gone(error: &InvocationError) -> bool {
-    matches!(error, InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID") || e.is("MSG_ID_INVALID"))
+/// Whether Telegram answered a topic's deletion with "no such topic". Its error
+/// page for deleting a topic lists `TOPIC_ID_INVALID` and no other name for it.
+/// Only this answer may count as "already deleted": a deletion that is wrongly
+/// taken for done lets `volume delete` remove the local volume, the only record
+/// of where the data is, while the data stays on Telegram.
+fn topic_gone_on_delete(error: &InvocationError) -> bool {
+    matches!(error, InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID"))
+}
+
+/// Whether Telegram answered a read of a topic with "no such topic". Its error
+/// page for `messages.getReplies` lists `TOPIC_ID_INVALID` and also
+/// `MSG_ID_INVALID`, which is how a topic whose first message is gone may be
+/// reported. A read that is wrongly taken for "gone" only names a topic in an
+/// error message. Neither name was observed against Telegram here.
+fn topic_gone_on_read(error: &InvocationError) -> bool {
+    matches!(
+        error,
+        InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID") || e.is("MSG_ID_INVALID")
+    )
 }
 
 /// Opaque login token wrapper.
@@ -1646,7 +1658,7 @@ impl BlockTransport for TelegramClient {
             })
             .await
             .map_err(|e| {
-                if is_topic_gone(&e) {
+                if topic_gone_on_read(&e) {
                     TelegramError::TopicNotFound(topic_id)
                 } else {
                     TelegramError::Download(format!("GetReplies: {e}"))
@@ -2799,6 +2811,36 @@ where
     )
     .await
     .map(|_| ())
+}
+
+/// What Telegram's answers to a missing topic mean to a deletion and to a read.
+#[cfg(test)]
+mod topic_gone_tests {
+    use super::*;
+
+    fn rpc(name: &str) -> InvocationError {
+        InvocationError::Rpc(grammers_mtsender::RpcError::from(tl::types::RpcError {
+            error_code: 400,
+            error_message: name.into(),
+        }))
+    }
+
+    #[test]
+    fn a_deletion_counts_only_topic_id_invalid_as_already_done() {
+        assert!(topic_gone_on_delete(&rpc("TOPIC_ID_INVALID")));
+        // A message-id error says nothing about the topic being deleted.
+        assert!(!topic_gone_on_delete(&rpc("MSG_ID_INVALID")));
+        assert!(!topic_gone_on_delete(&rpc("CHANNEL_INVALID")));
+        assert!(!topic_gone_on_delete(&InvocationError::Dropped));
+    }
+
+    #[test]
+    fn a_read_counts_both_names_the_method_lists_as_a_missing_topic() {
+        assert!(topic_gone_on_read(&rpc("TOPIC_ID_INVALID")));
+        assert!(topic_gone_on_read(&rpc("MSG_ID_INVALID")));
+        assert!(!topic_gone_on_read(&rpc("CHANNEL_PRIVATE")));
+        assert!(!topic_gone_on_read(&InvocationError::Dropped));
+    }
 }
 
 #[cfg(test)]

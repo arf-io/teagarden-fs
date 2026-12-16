@@ -1324,7 +1324,7 @@ pub(crate) async fn create_with_extra_topics(
         if password.len() < 8 {
             anyhow::bail!("password must be at least 8 characters");
         }
-        let pc = teagarden_mfa::unlock::create_protected_volume(
+        let pc = match teagarden_mfa::unlock::create_protected_volume(
             Some(display_name),
             password.as_bytes(),
             volumes_dir,
@@ -1332,81 +1332,100 @@ pub(crate) async fn create_with_extra_topics(
             group_access_hash,
             topic_id,
             block_size,
-        )
-        .map_err(|e| anyhow::anyhow!("create protected volume: {e}"))?;
+        ) {
+            Ok(pc) => pc,
+            Err(e) => {
+                return Err(abandon_created_topics(
+                    forum,
+                    group_id,
+                    group_access_hash,
+                    &created,
+                    anyhow::anyhow!("create protected volume: {e}"),
+                )
+                .await)
+            }
+        };
+        let local_id = pc.created.config.volume_id;
+        let finished: Result<(String, i64)> = async {
+            let recovery_secret = super::wire_seal::sentence_secret(pc.recovery_sentence.as_str())
+                .context("decode the new recovery sentence for the wire seal")?;
+            #[cfg(test)]
+            tests::CREATED_RECOVERY_SENTENCE
+                .with(|slot| *slot.borrow_mut() = Some(pc.recovery_sentence.as_str().to_owned()));
+            let seal = super::wire_seal::SealKeys::generate(
+                password.as_bytes(),
+                Some(&recovery_secret),
+                group_id,
+                topic_id,
+            )?;
+            super::wire_seal::store(
+                &pc.created.paths.base_dir,
+                &pc.created.hierarchy.wrapping,
+                pc.created.config.volume_id,
+                &seal,
+            )?;
+            forum
+                .install_wire_keys(seal.wire_keys(&pc.created.hierarchy))
+                .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
 
-        let recovery_secret = super::wire_seal::sentence_secret(pc.recovery_sentence.as_str())
-            .context("decode the new recovery sentence for the wire seal")?;
-        #[cfg(test)]
-        tests::CREATED_RECOVERY_SENTENCE
-            .with(|slot| *slot.borrow_mut() = Some(pc.recovery_sentence.as_str().to_owned()));
-        let seal = super::wire_seal::SealKeys::generate(
-            password.as_bytes(),
-            Some(&recovery_secret),
-            group_id,
-            topic_id,
-        )?;
-        super::wire_seal::store(
-            &pc.created.paths.base_dir,
-            &pc.created.hierarchy.wrapping,
-            pc.created.config.volume_id,
-            &seal,
-        )?;
-        forum
-            .install_wire_keys(seal.wire_keys(&pc.created.hierarchy))
-            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
-
-        record_extra_topics(
-            &pc.created.paths.config_path,
-            &pc.created.hierarchy,
-            &extra_topics,
-        )?;
-        let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
-        publish_initial_header(
-            forum,
-            &pc.created.config,
-            &pc.created.hierarchy,
-            &pc.created.paths.config_path,
-            Some(&vault_path),
-        )
-        .await?;
-
-        println!(
-            "  Owner public key: {}",
-            hex::encode(
-                load_owner_capability(&pc.created.paths.config_path)?
-                    .verifying_key()
-                    .to_bytes()
+            record_extra_topics(
+                &pc.created.paths.config_path,
+                &pc.created.hierarchy,
+                &extra_topics,
+            )?;
+            let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
+            publish_initial_header(
+                forum,
+                &pc.created.config,
+                &pc.created.hierarchy,
+                &pc.created.paths.config_path,
+                Some(&vault_path),
             )
-        );
-        println!("Volume created successfully (key-protected).");
-        println!("  Name:       {}", pc.created.config.display_name);
-        println!("  Volume ID:  {}", pc.created.config.volume_id);
-        println!("  Group ID:   {group_id}");
-        println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
-        println!("  Extra topics: {}", extra_topics.len());
-        println!();
-        println!("Key slots — any one enrolled slot opens the volume (like LUKS). It has two:");
-        println!("the passphrase you just set, and the recovery sentence below; either one");
-        println!("ALONE opens it. `keyslot enroll` adds a device slot (TPM2, Tang, PKCS#11,");
-        println!("FIDO2): another way in, never a requirement. `keyslot remove-slot` can remove");
-        println!("the passphrase slot, but at least one passphrase or recovery slot always");
-        println!("remains, so this recovery sentence keeps opening the volume without any device.");
-        println!();
-        println!("RECOVERY SENTENCE (write it down OFFLINE now — shown only once):");
-        println!("  {}", pc.recovery_sentence.as_str());
-        println!();
-        println!(
-            "Mount later with:  teagarden volume mount {} <mountpoint>",
-            pc.created.config.volume_id
-        );
-        println!("  (enter the passphrase, or pass the sentence via --recovery-file)");
-        println!();
-        println!("IMPORTANT: lose BOTH the passphrase AND this sentence and the data is gone.");
-        return Ok((pc.created.config.volume_id.to_string(), topic_id));
+            .await?;
+
+            println!(
+                "  Owner public key: {}",
+                hex::encode(
+                    load_owner_capability(&pc.created.paths.config_path)?
+                        .verifying_key()
+                        .to_bytes()
+                )
+            );
+            println!("Volume created successfully (key-protected).");
+            println!("  Name:       {}", pc.created.config.display_name);
+            println!("  Volume ID:  {}", pc.created.config.volume_id);
+            println!("  Group ID:   {group_id}");
+            println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+            println!("  Extra topics: {}", extra_topics.len());
+            println!();
+            println!("Key slots — any one enrolled slot opens the volume (like LUKS). It has two:");
+            println!("the passphrase you just set, and the recovery sentence below; either one");
+            println!("ALONE opens it. `keyslot enroll` adds a device slot (TPM2, Tang, PKCS#11,");
+            println!(
+                "FIDO2): another way in, never a requirement. `keyslot remove-slot` can remove"
+            );
+            println!("the passphrase slot, but at least one passphrase or recovery slot always");
+            println!(
+                "remains, so this recovery sentence keeps opening the volume without any device."
+            );
+            println!();
+            println!("RECOVERY SENTENCE (write it down OFFLINE now — shown only once):");
+            println!("  {}", pc.recovery_sentence.as_str());
+            println!();
+            println!(
+                "Mount later with:  teagarden volume mount {} <mountpoint>",
+                pc.created.config.volume_id
+            );
+            println!("  (enter the passphrase, or pass the sentence via --recovery-file)");
+            println!();
+            println!("IMPORTANT: lose BOTH the passphrase AND this sentence and the data is gone.");
+            Ok((pc.created.config.volume_id.to_string(), topic_id))
+        }
+        .await;
+        return finished.map_err(|e| left_behind(e, local_id));
     }
 
-    let resp = create_with_password(
+    let resp = match create_with_password(
         Some(display_name),
         password,
         volumes_dir,
@@ -1415,49 +1434,72 @@ pub(crate) async fn create_with_extra_topics(
         topic_id,
         block_size,
     )
-    .await?;
-
-    let opened = manager::open_volume(&resp.volume_id, password.as_bytes(), volumes_dir)
-        .context("reopen newly created volume to publish its portable header")?;
-    let seal = super::wire_seal::SealKeys::generate(password.as_bytes(), None, group_id, topic_id)?;
-    super::wire_seal::store(
-        &opened.paths.base_dir,
-        &opened.hierarchy.wrapping,
-        opened.config.volume_id,
-        &seal,
-    )?;
-    forum
-        .install_wire_keys(seal.wire_keys(&opened.hierarchy))
-        .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
-    record_extra_topics(&opened.paths.config_path, &opened.hierarchy, &extra_topics)?;
-    publish_initial_header(
-        forum,
-        &opened.config,
-        &opened.hierarchy,
-        &opened.paths.config_path,
-        None,
-    )
-    .await?;
-
-    println!(
-        "  Owner public key: {}",
-        hex::encode(
-            load_owner_capability(&opened.paths.config_path)?
-                .verifying_key()
-                .to_bytes()
+    .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            return Err(
+                abandon_created_topics(forum, group_id, group_access_hash, &created, error).await,
+            )
+        }
+    };
+    let local_id = resp.volume_id.clone();
+    let finished: Result<(String, i64)> = async {
+        let opened = manager::open_volume(&resp.volume_id, password.as_bytes(), volumes_dir)
+            .context("reopen newly created volume to publish its portable header")?;
+        let seal =
+            super::wire_seal::SealKeys::generate(password.as_bytes(), None, group_id, topic_id)?;
+        super::wire_seal::store(
+            &opened.paths.base_dir,
+            &opened.hierarchy.wrapping,
+            opened.config.volume_id,
+            &seal,
+        )?;
+        forum
+            .install_wire_keys(seal.wire_keys(&opened.hierarchy))
+            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+        record_extra_topics(&opened.paths.config_path, &opened.hierarchy, &extra_topics)?;
+        publish_initial_header(
+            forum,
+            &opened.config,
+            &opened.hierarchy,
+            &opened.paths.config_path,
+            None,
         )
-    );
-    println!("Volume created successfully.");
-    println!("  Name:       {}", resp.display_name);
-    println!("  Volume ID:  {}", resp.volume_id);
-    println!("  Group ID:   {group_id}");
-    println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
-    println!("  Extra topics: {}", extra_topics.len());
-    println!();
-    println!("IMPORTANT: Store your password and volume directory securely.");
-    println!("{PASSWORD_ROOTED_CREATE_NOTE}");
+        .await?;
 
-    Ok((resp.volume_id.to_string(), topic_id))
+        println!(
+            "  Owner public key: {}",
+            hex::encode(
+                load_owner_capability(&opened.paths.config_path)?
+                    .verifying_key()
+                    .to_bytes()
+            )
+        );
+        println!("Volume created successfully.");
+        println!("  Name:       {}", resp.display_name);
+        println!("  Volume ID:  {}", resp.volume_id);
+        println!("  Group ID:   {group_id}");
+        println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+        println!("  Extra topics: {}", extra_topics.len());
+        println!();
+        println!("IMPORTANT: Store your password and volume directory securely.");
+        println!("{PASSWORD_ROOTED_CREATE_NOTE}");
+
+        Ok((resp.volume_id.to_string(), topic_id))
+    }
+    .await;
+    finished.map_err(|e| left_behind(e, local_id))
+}
+
+/// `volume create` failed after the volume was written locally. The topics are
+/// not deleted (the local volume names them, and its first header may still be
+/// published); say how to remove both.
+fn left_behind(error: anyhow::Error, volume_id: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{error:#}. The volume {volume_id} exists on this computer, and so do its Telegram \
+         topics; `teagarden volume delete {volume_id}` removes it and its topics."
+    )
 }
 
 /// Fewest extra topics `volume create` makes.
