@@ -40,30 +40,49 @@ of a later v2.
 ```text
 offset            length  field
 0                 128     seal prefix (unchanged: nonce, check, three wraps)
-128               8       inner length, little-endian u64     ┐
-136               F       front padding                         │ all XOR the
-136 + F           N       inner document                        │ seal keystream
-136 + F + N       B       back padding                          ┘
+128               16      inner length N (u64 LE) ‖ tag   ┐
+144               F       front padding                     │ all XOR the
+144 + F           N       inner document                    │ seal keystream
+144 + F + N       B       back padding                      ┘
 ```
 
 - The padding bytes are keystream over zeros: pseudorandom, no extra
   randomness needed.
-- `F` and `B` come from `keyed BLAKE3(WK, "pad" ‖ nonce)`. `F` depends only on
-  that value, so a reader that has opened the prefix knows `F` and reads any
-  inner range at `136 + F + offset` without another request. `B` also
-  depends on `N` and the size cap. A streamed resume derives the same `F`
-  and `B` from the same seed, so retries stay byte-identical, and the total
-  size is known before the first part is sent.
-- Distribution: `F` is uniform in [0, 16 KiB). The total padding `F + B` is
-  uniform in [16 KiB, 16 KiB + max(64 KiB, N / 8)]. Average overhead:
-  about 48 KiB on small documents, 6.25 % plus 16 KiB on large ones. A 7.7 KB
-  file object goes out as anything from about 24 KB to 88 KB.
+- Sizes come from a fixed grid of buckets, not from `N` plus noise. The
+  bucket edges are 64 KiB and then each edge plus an eighth of it (rounded
+  down). A document uses the first bucket whose lower edge is at least
+  `N + 144 + 16 KiB`, and its total size is uniform in that bucket. The size
+  shows which bucket `N` fell in and nothing finer: an 8 MiB block-device
+  segment and one 4 KiB smaller draw from the same range. The first design
+  added a uniform pad of width `max(64 KiB, N / 8)` to `N`; the security
+  review (December 2026) showed its lower edge and its width each gave `N`
+  away after a few hundred documents of one size, so it was replaced before
+  release.
+- `F` and the position in the bucket come from `keyed BLAKE3(WK, "pad" ‖
+  nonce)`. `F` depends only on that value, so a reader that has opened the
+  prefix knows `F` and reads any inner range at `144 + F + offset` without
+  another request. A streamed resume derives the same `F` and total from the
+  same seed, so retries stay byte-identical, and the total size is known
+  before the first part is sent.
+- Overhead: every document is padded by at least 16 KiB. Rounding up to a
+  bucket and the draw within it add on average about 12 % on large documents.
+  A 7.7 KB file object goes out as 64 KiB to 72 KiB, like every other small
+  document.
 - Cap: the padded document never exceeds the transport's document limit
   (2,097,152,000 bytes for user sessions, 4,194,304,000 with Premium;
-  52,428,800 bytes through the Bot API). `B` shrinks to fit; `F` always fits because
-  the plaintext maxima reserve `8 + 16 KiB` more than before.
-- The 8-byte inner length is encrypted with the rest of the body. Reading a
-  whole document uses it; range reads do not need it.
+  52,428,800 bytes through the Bot API). A bucket reaching past the limit is
+  cut at it; a document whose bucket starts past the limit is uniform between
+  its unpadded size and the limit, so documents near the limit are not all
+  exactly the limit. `F` always fits because the plaintext maxima reserve
+  `16 + 16 KiB` more than before.
+- The inner length carries an 8-byte tag, `keyed BLAKE3(keyed BLAKE3(WK,
+  "length" ‖ nonce), N)`, encrypted with it. Whoever stores the document
+  cannot change `N` unnoticed (the review found the untagged 8-byte length
+  could be bit-flipped). Reading a whole document or a tail uses `N`; range
+  reads within it do not need it.
+- Residual: the bucket edges are visible. Documents cluster between fixed
+  sizes, the same for every volume, which marks the grid but not any one
+  document's size.
 
 Block-device segments (`teagarden-dev`) are not sealed today: the block
 device uses an unkeyed transport and reads segment tails. Sealing and

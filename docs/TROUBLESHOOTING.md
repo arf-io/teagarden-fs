@@ -8,8 +8,8 @@
 - **Stale mount after a killed process:** run `teagarden volume unmount <mountpoint>`
   and mount again.
 - **Write fails with EIO:** check connectivity and Telegram access, then retry the
-  write. The supported new-save plaintext maximum is 2,092,843,664 bytes on ordinary
-  accounts or 4,189,963,664 bytes with Premium.
+  write. The supported new-save plaintext maximum is 2,092,843,656 bytes on ordinary
+  accounts or 4,189,963,656 bytes with Premium.
 - **Volume not found on this computer:** attach it using the Telegram group and
   topic, the credential and the owner public key. See [USER_GUIDE.md](USER_GUIDE.md).
 - **Owner capability does not match:** use the owner signing capability associated
