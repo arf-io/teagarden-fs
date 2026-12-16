@@ -18,34 +18,53 @@ a drive from the remote." Plan: docs/design/TDD-traffic-shape.md, section 6,
   in header member `extra_topics` and config field `extra_topic_ids` (both
   absent when empty, so old volumes keep their bytes and MACs).
 - Transports hold an optional set (`set_upload_topics`); uploads spread at
-  random, `upload_home` (standalone headers) goes home; Bot API uses
+  random, `upload_home` (standalone headers) goes home; a streamed upload is
+  pinned to `set.all()[publication_id.rem_euclid(len)]`; Bot API uses
   `message_thread_id`; a topic read no longer rebinds the upload topic.
-- Reads: `topic_poller::list_set_page` / `collect_set_batch` merge topics by id,
-  with a two-pass first page that closes the cursor race with the single
-  persisted cursor (proof in the TDD). Watcher: `TopicWake::watch_set`.
-- CLI: create (1 to 3 extras), attach (set from the header), mount, history,
-  export, delete (all topics).
-- Tests (final run on this branch): core lib 315 passed; telegram lib 95 +
-  integration 9 + 7; mfa 105 + 11 and the small suites; cli lib 244 (6 are the
-  new `multi_topic_tests`) + 80 + the small suites; fuse lib 135 passed, 1
-  failed. The fuse failure,
-  `interrupted_part_upload_resumes_from_the_sole_spool_and_acknowledged_offsets`,
-  fails the same way at the base commit 3395d3b (4 of 4 runs) and is not from
-  this branch. Every guard was removed once and its test failed (TDD, "Tests").
+- Reads: `topic_poller::SetPager` keeps each topic's unused messages and offset
+  (3000 messages over 4 topics: 36 requests, was 124); `list_set_page` is its
+  one-page form; the two-pass first page sends its bound as the offset too
+  (Telegram slices by offset and limit before min_id/max_id; the mock now pages
+  that way for good).
+- Review changes applied (2026-12-15): offset fix; pager; resumable
+  `volume delete` (config field `deleted_extra_topic_ids`, typed
+  `TelegramError::TopicNotFound`, mock deleted-topic model); a sealed header
+  with an unknown member stops the scan with an upgrade message
+  (`BlockTransport::was_sealed`); `--extra-topics N`; cleanup of topics a
+  failed create made; `HeaderDocument::topic_set()` is fallible; legacy
+  `key rotate` installs the topic set. TDD section 6 updated in the same
+  commits; changelog has the two messages an older build gives.
+- Each fix was removed once and its test failed (results in the report of this
+  change; the guards are listed in the TDD "Tests").
+- Tests on this branch after the review changes: telegram 129, core lib 322,
+  cli (all targets) 352, fuse 198 passed, none failed; clippy clean with and
+  without `teagarden-cli/key-rotation`; rustfmt clean. The key-rotation test
+  suite was not run (known failing for wire-seal keys across root rotation,
+  fixed elsewhere).
 
 ## Next actions, in order
 
 1. Live Telegram test: create, check each topic receives documents, attach on a
-   second computer, mount, write, delete.
-2. `volume add-topic`: needs the poller to adopt a header that adds topics
-   mid-mount first (TDD, "Not built").
-3. Real-client no-rebind rule has no test without Telegram.
+   second computer, mount, write, delete; delete a topic by hand and see the
+   read error; interrupt `volume delete` and rerun it. Telegram's error names
+   for a missing topic (`TOPIC_ID_INVALID`, and `MSG_ID_INVALID` on reads) come
+   from its method pages, not from a run.
+2. Retired-topics header member (owner-signed, move-in only), so a topic an
+   administrator deleted does not make the whole volume unreadable (TDD, "Known
+   gap").
+3. `volume add-topic`: needs the poller to adopt a header that adds topics
+   mid-mount first; the list of what it must cover is in the TDD.
+4. Real-client no-rebind rule and the real client's pinned topic in
+   `upload_stream` have no test without Telegram.
 
 ## Gotchas
 
-- The cli unit suite takes ~17 minutes on a loaded machine.
+- The cli unit suite takes ~6 minutes on a quiet machine, more when loaded.
 - A build before this change cannot attach a volume with extra topics (header
-  parse fails on the unknown member); that is intended.
+  parse fails on the unknown member); `volume create --extra-topics 0` makes a
+  volume it can attach.
+- `volume create` removes the topics it made only while the volume has no
+  local state; after that a failure leaves them (TDD).
 
 ---
 
