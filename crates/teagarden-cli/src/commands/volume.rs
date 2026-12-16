@@ -4423,12 +4423,11 @@ fn start_sdo_topic_poller(
                                 // next open stages them on disk (see
                                 // `apply_local_device_transition`).
                                 match super::wire_seal::from_authenticated_header(
-                                    &header,
-                                    &hierarchy,
+                                    &header, &hierarchy,
                                 ) {
                                     Ok(Some(seal)) => {
-                                        if let Err(error) = transport
-                                            .install_wire_keys(seal.wire_keys(&hierarchy))
+                                        if let Err(error) =
+                                            transport.install_wire_keys(seal.wire_keys(&hierarchy))
                                         {
                                             tracing::error!(%error, "could not install the rotated wire-seal keys");
                                         }
@@ -15151,7 +15150,8 @@ mod tests {
         );
         // The added password unlocks the published header's slot vault ...
         let unlocked =
-            super::super::decrypt::derive_header_hierarchy(&updated, b"another-password", false).unwrap();
+            super::super::decrypt::derive_header_hierarchy(&updated, b"another-password", false)
+                .unwrap();
         assert_eq!(unlocked.root.as_bytes(), opened.hierarchy.root.as_bytes());
         // ... but a fresh attach has to FIND the sealed header first, and the
         // seal's password opener is the one of the password the volume was
@@ -16580,7 +16580,10 @@ mod tests {
         );
         assert_ne!(keys.password, old_keys.password);
         let secret = seal::sentence_secret(&sentence).unwrap();
-        assert_eq!(keys.recovery, Some(teagarden_core::wire::recovery_key(&secret)));
+        assert_eq!(
+            keys.recovery,
+            Some(teagarden_core::wire::recovery_key(&secret))
+        );
         let names: Vec<_> = std::fs::read_dir(&after.paths.base_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -16660,7 +16663,10 @@ mod tests {
             )
             .await
             .unwrap_or_else(|error| panic!("attach (recovery={recovery}): {error:#}"));
-            assert_eq!(attached.hierarchy.root.as_bytes(), after.hierarchy.root.as_bytes());
+            assert_eq!(
+                attached.hierarchy.root.as_bytes(),
+                after.hierarchy.root.as_bytes()
+            );
             let stored = seal::load(
                 &attached.paths.base_dir,
                 &attached.hierarchy.wrapping,
@@ -16704,10 +16710,16 @@ mod tests {
             .await
             .unwrap_err();
         STOP_AFTER_SEAL_STAGE.with(|stop| stop.set(false));
-        assert!(format!("{error:#}").contains("simulated crash"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("simulated crash"),
+            "{error:#}"
+        );
 
         let still = f.open(b"original-password");
-        assert_eq!(still.hierarchy.root.as_bytes(), before.hierarchy.root.as_bytes());
+        assert_eq!(
+            still.hierarchy.root.as_bytes(),
+            before.hierarchy.root.as_bytes()
+        );
         seal::require_local_opened(&still)
             .expect("the old config still finds its wire-seal keys after the crash");
         assert!(std::fs::read_dir(&still.paths.base_dir)
@@ -16854,15 +16866,11 @@ mod tests {
         assert!(settled.same_keys(&new_keys));
         let main = std::fs::read(after.paths.base_dir.join(seal::LOCAL_FILE)).unwrap();
         assert!(
-            teagarden_core::crypto::aead::decrypt(
-                &after.hierarchy.wrapping,
-                &main,
-                &{
-                    let mut aad = b"teagarden.wire.local.v1".to_vec();
-                    aad.extend_from_slice(after.config.volume_id.as_bytes());
-                    aad
-                }
-            )
+            teagarden_core::crypto::aead::decrypt(&after.hierarchy.wrapping, &main, &{
+                let mut aad = b"teagarden.wire.local.v1".to_vec();
+                aad.extend_from_slice(after.config.volume_id.as_bytes());
+                aad
+            })
             .is_ok(),
             "wire-seal.bin is under the new wrapping key once the rotation is resumed"
         );

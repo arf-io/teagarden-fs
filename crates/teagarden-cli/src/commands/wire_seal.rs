@@ -506,7 +506,10 @@ mod tests {
     #[test]
     fn staged_keys_leave_the_current_file_working_until_promoted() {
         let dir = tempfile::tempdir().unwrap();
-        let (old, new) = (SymmetricKey::from_bytes([5; 32]), SymmetricKey::from_bytes([6; 32]));
+        let (old, new) = (
+            SymmetricKey::from_bytes([5; 32]),
+            SymmetricKey::from_bytes([6; 32]),
+        );
         let volume_id = uuid::Uuid::new_v4();
         store(dir.path(), &old, volume_id, &sample(2)).unwrap();
         stage(dir.path(), &new, volume_id, &sample(8)).unwrap();
@@ -522,7 +525,10 @@ mod tests {
         let error = load(dir.path(), &SymmetricKey::from_bytes([7; 32]), volume_id)
             .err()
             .unwrap();
-        assert!(format!("{error:#}").contains("do not authenticate"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("do not authenticate"),
+            "{error:#}"
+        );
         // The staged file is bound to the volume as well.
         assert!(load(dir.path(), &new, uuid::Uuid::new_v4()).is_err());
 
@@ -577,7 +583,9 @@ mod tests {
             recovery: None,
         };
         let secret = [9u8; 32];
-        let next = keys.rotated(b"a brand new password", Some(&secret), 5, 6).unwrap();
+        let next = keys
+            .rotated(b"a brand new password", Some(&secret), 5, 6)
+            .unwrap();
         assert_eq!(next.volume, keys.volume);
         assert_eq!(
             next.password,
