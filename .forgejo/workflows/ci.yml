@@ -14,8 +14,21 @@
 # - FUSE mount tests skip: job containers have no /dev/fuse;
 # - the install-script job is GitHub-only (it needs sudo on a hosted VM).
 #
-# The runner box has 8 GiB of RAM, so the two feature sets run one after the
-# other and cargo uses at most 4 jobs.
+# The runner container has 16 GiB of RAM and runs three jobs at once, so the
+# two feature sets run one after the other and cargo uses at most 6 jobs.
+#
+# Delivery (operator request, 2026-12-15):
+# - `coverage` measures line coverage with cargo-llvm-cov and fails below
+#   max(70 %, recorded baseline - 0.25). On pushes to main and integration a
+#   higher result is recorded on the branch `ci/coverage-baseline`, so the
+#   floor only rises and nothing is pushed to main.
+# - `promote` runs on pushes to main once every other job has passed. It
+#   pushes the commit to GitHub's `forge/main` and opens (or keeps) a pull
+#   request from it into GitHub's main. It uses the secret GH_PROMOTE_TOKEN: a
+#   fine-grained GitHub token for arf-io/teagarden-fs only, with contents and
+#   pull-request write access. The arf-io organization disables deploy keys
+#   and does not let GitHub Actions open pull requests, so neither of those
+#   routes is available. Without the secret the job fails and says so.
 
 name: ci
 
@@ -29,7 +42,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_BUILD_JOBS: "4"
+  CARGO_BUILD_JOBS: "6"
   CARGO_NET_RETRY: "5"
   RUSTFLAGS: "-D warnings"
   RUST_BACKTRACE: "1"
@@ -153,3 +166,164 @@ jobs:
           printf '%s  %s\n' 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf "$archive" | sha256sum --check
           tar --extract --gzip --file "$archive" --directory "$tmp" --strip-components=1 cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny
           "$tmp/cargo-deny" --all-features --manifest-path ./Cargo.toml --log-level warn check
+
+  coverage:
+    name: Coverage (ratcheting floor, 70 % minimum)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the pushed commit
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          for attempt in 1 2 3 4; do
+            git fetch -q --depth=1 origin "$GITHUB_SHA" && break
+            sleep 10
+          done
+          git checkout -q FETCH_HEAD
+          # The recorded baseline lives on its own branch; none yet means the
+          # 70 % floor alone governs.
+          mkdir -p .forge/state
+          if git fetch -q --depth=1 origin refs/heads/ci/coverage-baseline 2>/dev/null; then
+            git show FETCH_HEAD:coverage-baseline.json > .forge/state/coverage-baseline.json
+            cat .forge/state/coverage-baseline.json
+          else
+            echo "no recorded baseline yet"
+          fi
+
+      - name: System packages
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential clang libclang-dev pkg-config fuse3 curl ca-certificates git python3 \
+            swtpm swtpm-tools tpm2-tools softhsm2 opensc tang jose clevis socat
+
+      - name: Rust toolchain with LLVM tools
+        run: |
+          set -eux
+          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --component llvm-tools-preview
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: cargo-llvm-cov 0.9.4 (checksum pinned)
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          archive="$tmp/cargo-llvm-cov.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482 "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$HOME/.cargo/bin"
+          cargo llvm-cov --version
+
+      - name: Measure line coverage
+        env:
+          TEAGARDEN_REQUIRE_TPM: "1"
+          TEAGARDEN_REQUIRE_HSM: "1"
+          TEAGARDEN_REQUIRE_TANG: "1"
+        run: |
+          set -eu
+          export PATH="$PATH:/usr/libexec"
+          cargo llvm-cov --workspace --all-targets --locked --no-report
+          cargo llvm-cov report --summary-only | tail -25
+          cargo llvm-cov report --cobertura --output-path cobertura.xml
+
+      - name: Ratchet gate
+        run: |
+          set -eu
+          update=""
+          if [ "$GITHUB_EVENT_NAME" = push ] && { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF" = refs/heads/integration ]; }; then
+            update="--update-baseline"
+          fi
+          python3 .forge/coverage_ratchet.py cobertura.xml --format cobertura \
+            --floor 70 --tolerance 0.25 --baseline .forge/state/coverage-baseline.json $update
+
+      - name: Record a higher baseline
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/integration')
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if [ ! -f .forge/state/updated ]; then echo "baseline unchanged"; exit 0; fi
+          work="$(mktemp -d)"
+          cd "$work"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          if git fetch -q origin refs/heads/ci/coverage-baseline 2>/dev/null; then
+            git checkout -q -b baseline FETCH_HEAD
+          else
+            git checkout -q --orphan baseline
+          fi
+          cp "$GITHUB_WORKSPACE/.forge/state/coverage-baseline.json" coverage-baseline.json
+          git add coverage-baseline.json
+          git -c user.name="git.arf.io CI" -c user.email="ci@git.arf.io" \
+            commit -q -m "Record coverage $(python3 -c 'import json;print(json.load(open("coverage-baseline.json"))["coverage"])') % at ${GITHUB_SHA}"
+          # Not forced: a concurrent run that recorded first wins, and this
+          # one says so instead of overwriting it.
+          git push -q origin HEAD:refs/heads/ci/coverage-baseline \
+            || echo "::warning::another run updated ci/coverage-baseline first; not overwritten"
+
+  promote:
+    name: Hand main to GitHub for a pull request
+    needs: [linux, dependencies, coverage]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out main with its history
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          git fetch -q origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Push to GitHub forge/main and open the pull request
+        env:
+          GH_TOKEN: ${{ secrets.GH_PROMOTE_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::secret GH_PROMOTE_TOKEN is not set on hedon/teagarden-fs; nothing was sent to GitHub"
+            exit 1
+          fi
+          umask 077
+          hdr="$(mktemp)"
+          trap 'rm -f "$hdr"' EXIT
+          # The token stays out of argv: git reads it from the environment,
+          # curl from a header file.
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: Basic $basic" \
+            git push https://github.com/arf-io/teagarden-fs.git "$GITHUB_SHA:refs/heads/forge/main"
+          # Not forced: forge/main only moves forward with this main. A
+          # rejection means someone else moved it and needs a person.
+          printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$GH_TOKEN" > "$hdr"
+          api=https://api.github.com/repos/arf-io/teagarden-fs
+          open="$(curl -fsS -H @"$hdr" "$api/pulls?state=open&base=main&head=arf-io:forge/main" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[0]["number"] if d else "")')"
+          if [ -n "$open" ]; then
+            echo "GitHub pull request #$open is open and now includes $GITHUB_SHA"
+            exit 0
+          fi
+          short="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+          python3 -c 'import json,sys; print(json.dumps({"title": "Promote git.arf.io main (%s)" % sys.argv[1], "head": "forge/main", "base": "main", "body": "CI, the dependency check and the coverage gate passed on git.arf.io (hedon/teagarden-fs main at %s). Merge with a merge commit." % sys.argv[2]}))' "$short" "$GITHUB_SHA" \
+            | curl -fsS -H @"$hdr" -X POST --data @- "$api/pulls" \
+            | python3 -c 'import json,sys; print("opened", json.load(sys.stdin)["html_url"])'
