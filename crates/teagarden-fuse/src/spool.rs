@@ -210,7 +210,9 @@ pub(crate) struct Intent {
     pub confirmed: Option<i64>,
     pub file_hash: [u8; 32],
     /// Whether this upload's acknowledged parts were sent through a wire
-    /// seal. Intents written before sealing existed read as `false`.
+    /// seal. Intents written before sealing existed read as `false`. Set
+    /// with the plan when the transport seals, so starting the upload needs
+    /// no second intent save (`begin_sealed` saves only when it changes it).
     #[serde(default)]
     pub sealed: bool,
 }

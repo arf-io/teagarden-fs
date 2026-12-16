@@ -836,6 +836,16 @@ impl CryptFs {
         }
     }
 
+    /// Whether uploads through this filesystem's transport go out sealed.
+    /// A spool planned for such a transport records `sealed` in the same
+    /// intent save as its plan, so starting the upload writes nothing more.
+    fn transport_seals(&self) -> bool {
+        self.transport
+            .as_ref()
+            .and_then(|transport| transport.wire_keys())
+            .is_some_and(|keys| keys.can_seal())
+    }
+
     fn sdo_meta_key_for_generation(&self, generation: u64) -> &SymmetricKey {
         self.sdo_generation_meta_keys
             .get(&generation)
@@ -2561,6 +2571,8 @@ impl CryptFs {
                 spool.intent.publication_id = rand::thread_rng().gen();
                 spool.intent.metadata = next.metadata.clone();
                 spool.intent.plan = Some(next);
+                // No part of the new upload is acknowledged yet.
+                spool.intent.sealed = self.transport_seals();
                 spool.save().map_err(|_| libc::EIO)?;
             }
         }
@@ -2600,6 +2612,11 @@ impl CryptFs {
             spool.intent.metadata = plan.metadata.clone();
             spool.intent.plan = Some(plan);
             spool.intent.file_hash = file_hash;
+            // Parts acknowledged without the seal must still restart under
+            // it (`begin_sealed`), so only an upload with none is marked.
+            if spool.intent.acknowledged.is_empty() && self.transport_seals() {
+                spool.intent.sealed = true;
+            }
             spool.save().map_err(|_| libc::EIO)?;
         }
         let plan = spool.intent.plan.as_ref().ok_or(libc::EIO)?.clone();
