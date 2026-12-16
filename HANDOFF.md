@@ -36,8 +36,8 @@ a drive from the remote." Plan: docs/design/TDD-traffic-shape.md, section 6,
   commits; changelog has the two messages an older build gives.
 - Each fix was removed once and its test failed (results in the report of this
   change; the guards are listed in the TDD "Tests").
-- Tests on this branch after the review changes: telegram 129, core lib 322,
-  cli (all targets) 352, fuse 198 passed, none failed; clippy clean with and
+- Tests on this branch after the review changes: telegram 131, core lib 322,
+  cli (all targets) 354, fuse 198 passed, none failed; clippy clean with and
   without `teagarden-cli/key-rotation`; rustfmt clean. The key-rotation test
   suite was not run (known failing for wire-seal keys across root rotation,
   fixed elsewhere).
