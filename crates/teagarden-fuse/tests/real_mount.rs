@@ -29,6 +29,23 @@ use teagarden_store::opaque_schema::OpaqueSchema;
 use teagarden_store::schema::logical_tables;
 use teagarden_telegram::mock::MockTransport;
 
+/// A mock transport with wire-seal keys installed, as every mount has:
+/// uploads are sealed and UUID-named, and reads open them. A transport with
+/// no keys refuses plaintext file objects, as production does, so a portable
+/// mount over a bare `MockTransport::new()` cannot publish anything.
+fn keyed_mock() -> MockTransport {
+    use teagarden_telegram::client::BlockTransport as _;
+    let mock = MockTransport::new();
+    mock.install_wire_keys(teagarden_core::wire::WireKeys::new(
+        Some([0x11; 32]),
+        Some([0x22; 32]),
+        None,
+        Some([0x33; 32]),
+    ))
+    .expect("install test wire keys");
+    mock
+}
+
 /// True when an unprivileged FUSE mount is plausible on this host.
 fn fuse_available() -> bool {
     Path::new("/dev/fuse").exists() && (which("fusermount3") || which("fusermount"))
@@ -267,7 +284,7 @@ fn mount_with_recovery_transport(
         }
     }
 
-    let transport = transport.unwrap_or_else(|| Arc::new(MockTransport::new()));
+    let transport = transport.unwrap_or_else(|| Arc::new(keyed_mock()));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let fs = CryptFs::new(
         conn,
@@ -1088,7 +1105,7 @@ fn real_sdo_mount_directory_attributes_are_portable_or_refused() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut persisted = false;
         for id in 1..=m.transport.message_count() as i64 {
-            if let Some(wire) = m.transport.get_raw(id) {
+            if let Some(wire) = m.transport.get_document(id) {
                 if wire.starts_with(b"TGFV") {
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
@@ -1183,7 +1200,8 @@ fn real_sdo_large_cp_uploads_one_version_once_with_parallel_parts() {
         let mut wire_bytes = 0;
         let mut content_matches = true;
         for id in 1..=m.transport.message_count() as i64 {
-            let wire = m.transport.get_raw(id).unwrap();
+            let stored = m.transport.get_raw(id).unwrap();
+            let wire = m.transport.get_document(id).unwrap();
             if wire.starts_with(b"TGFV") {
                 let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                     &wire,
@@ -1203,7 +1221,8 @@ fn real_sdo_large_cp_uploads_one_version_once_with_parallel_parts() {
                     assert_eq!(&envelope.header_wire[..6], b"TGHD\x02\0");
                     content_matches &= object.content == bytes;
                     versions.push(object.metadata.version_id);
-                    wire_bytes += wire.len();
+                    // What was sent is the sealed, padded document.
+                    wire_bytes += stored.len();
                 }
             }
         }
@@ -1286,7 +1305,7 @@ fn real_sdo_cp_overwrite_and_empty_close_publish_one_version_per_save() {
             );
             let records: Vec<_> = (1..=m.transport.message_count() as i64)
                 .filter_map(|id| {
-                    let wire = m.transport.get_raw(id)?;
+                    let wire = m.transport.get_document(id)?;
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
                         uuid::Uuid::from_bytes([0x61; 16]),
@@ -1334,7 +1353,7 @@ fn real_sdo_cp_overwrite_and_empty_close_publish_one_version_per_save() {
 fn redirect_versions(m: &Mount) -> Vec<teagarden_core::sdo::SdoFileObjectV3> {
     (1..=m.transport.message_count() as i64)
         .filter_map(|id| {
-            let wire = m.transport.get_raw(id)?;
+            let wire = m.transport.get_document(id)?;
             teagarden_core::sdo::SdoFileObjectV3::decode(
                 &wire,
                 uuid::Uuid::from_bytes([0x61; 16]),
@@ -1376,7 +1395,7 @@ fn remount_portable(m: &mut Mount) {
         uuid::Uuid::from_bytes([0x62; 16]),
     );
     let documents = (1..=m.transport.message_count() as i64)
-        .filter_map(|id| m.transport.get_raw(id).map(|wire| (id, wire)))
+        .filter_map(|id| m.transport.get_document(id).map(|wire| (id, wire)))
         .collect();
     fs.apply_remote_sdo_batch(documents, 0).unwrap();
     m.session = Some(fuser::spawn_mount2(fs, &m.mountpoint, &[]).unwrap());
@@ -1549,7 +1568,7 @@ fn last2_recovery_upload_failure_keeps_pending_and_mounts() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let transport = Arc::new(MockTransport::new());
+    let transport = Arc::new(keyed_mock());
     *transport.fail_uploads.lock().unwrap() = Some("offline while preparing".into());
     {
         let m = mount_with_recovery_transport(
