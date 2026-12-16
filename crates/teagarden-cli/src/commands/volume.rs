@@ -16645,7 +16645,9 @@ mod tests {
             owner_key.as_deref(),
         )
         .await;
-        let old_attach = old_attach.err().expect("the old password must not attach");
+        let Err(old_attach) = old_attach else {
+            panic!("the old password must not attach");
+        };
         assert!(
             format!("{old_attach:#}").contains("no TGHD header found in Telegram topic"),
             "the old password finds no header at all (the migration deletes the superseded header revisions): {old_attach:#}"
