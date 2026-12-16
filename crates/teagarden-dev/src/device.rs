@@ -5051,8 +5051,8 @@ mod tests {
     }
 
     /// With the device's seal keys installed, every segment, head and checkpoint
-    /// goes up sealed and randomly padded, so no two documents share a size and
-    /// none is the segment size. Ranged reads still fetch only the seal head, the
+    /// goes up sealed and padded to a size drawn from its size bucket, so the
+    /// documents do not share the segment size. Ranged reads still fetch only the seal head, the
     /// tail probe and one record, and a fresh machine recovers from the head.
     #[tokio::test]
     async fn sealed_segments_are_padded_and_still_read_ranged_and_recover() {
@@ -5086,13 +5086,15 @@ mod tests {
                 raw.len() >= inner.len() + 16 * 1024,
                 "message {id} is not padded"
             );
+            // The size is drawn from the inner size's bucket, not fixed.
+            let (low, high) = teagarden_core::wire::size_bucket(inner.len() as u64);
+            assert!((low..high).contains(&(raw.len() as u64)), "message {id}");
             sizes.push(raw.len());
         }
         assert!(sizes.len() >= 3, "{sizes:?}");
-        let count = sizes.len();
         sizes.sort_unstable();
         sizes.dedup();
-        assert_eq!(sizes.len(), count, "two documents share a size");
+        assert!(sizes.len() >= 2, "every document has one size: {sizes:?}");
 
         let mut d = reopen(&t, &dir, ranged_config());
         t.reset_counters();
