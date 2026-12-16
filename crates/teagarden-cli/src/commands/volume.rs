@@ -3095,23 +3095,20 @@ async fn refresh_device_transition(
     }
     let (private, _) =
         load_or_create_device_keypair(&opened.paths.base_dir, &opened.hierarchy.wrapping)?;
-    let mut before = None;
+    let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+        transport,
+        opened.config.telegram_group_id,
+        &opened.config.topic_set()?.all(),
+        None,
+        None,
+        None,
+    )?;
     let mut candidates = Vec::new();
     loop {
-        let page = teagarden_telegram::topic_poller::list_set_page(
-            transport,
-            opened.config.telegram_group_id,
-            &opened.config.topic_set()?.all(),
-            None,
-            None,
-            before,
-            100,
-        )
-        .await?;
+        let page = pager.next_page(100).await?;
         if page.raw_message_ids.is_empty() {
             break;
         }
-        before = page.raw_message_ids.last().copied();
         for document in page.documents {
             if transport.download_range(document.message_id, 0, 4).await? != b"TGKU" {
                 continue;
@@ -3278,7 +3275,9 @@ async fn scan_topic_sdo_objects(
         );
         set.all()
     };
-    let mut cursor = None;
+    let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+        transport, group_id, &topics, None, None, None,
+    )?;
     let mut records = Vec::new();
     let mut scanned_versions: Vec<ScannedSdoVersion> = Vec::new();
     let mut announcements = Vec::new();
@@ -3290,18 +3289,16 @@ async fn scan_topic_sdo_objects(
     let mut max_clock = (0u64, 0u64);
     let mut high_water_message_id = 0i64;
     loop {
-        let page = teagarden_telegram::topic_poller::list_set_page(
-            transport, group_id, &topics, None, None, cursor, 100,
-        )
-        .await
-        .context("enumerate TGFV history in the volume's Telegram topics")?;
+        let page = pager
+            .next_page(100)
+            .await
+            .context("enumerate TGFV history in the volume's Telegram topics")?;
         if page.raw_message_ids.is_empty() {
             break;
         }
         if high_water_message_id == 0 {
             high_water_message_id = page.raw_message_ids[0];
         }
-        cursor = page.raw_message_ids.last().copied();
         for document in page.documents {
             let prefix = transport
                 .download_range(document.message_id, 0, 34)
@@ -4960,25 +4957,22 @@ async fn export_objects_command(
     std::fs::create_dir(out_dir)
         .with_context(|| format!("create export directory {}", out_dir.display()))?;
     let result = async {
-        let mut before = None;
+        let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+            client,
+            opened.config.telegram_group_id,
+            &export_topics,
+            None,
+            None,
+            None,
+        )
+        .map_err(utils::telegram_err)?;
         let mut written = 0usize;
         let mut provenance = serde_json::Map::new();
         loop {
-            let page = teagarden_telegram::topic_poller::list_set_page(
-                client,
-                opened.config.telegram_group_id,
-                &export_topics,
-                None,
-                None,
-                before,
-                100,
-            )
-            .await
-            .map_err(utils::telegram_err)?;
+            let page = pager.next_page(100).await.map_err(utils::telegram_err)?;
             if page.raw_message_ids.is_empty() {
                 break;
             }
-            let next_before = page.raw_message_ids.last().copied();
             for document in page.documents {
                 if document.group_id != opened.config.telegram_group_id
                     || !newest_header.topic_set().contains(document.topic_id)
@@ -5057,7 +5051,6 @@ async fn export_objects_command(
                 file.sync_all()?;
                 written += 1;
             }
-            before = next_before;
             if page.exhausted {
                 break;
             }

@@ -17,22 +17,264 @@ pub struct TopicPollBatch {
     pub documents: Vec<DocumentInfo>,
 }
 
+/// Raw messages a pager asks one topic for in one request, the most Telegram
+/// returns.
+const FETCH: usize = 100;
+
+/// One topic's share of a set read: what was fetched and not yet returned, and
+/// where the next request for this topic starts.
+struct Lane {
+    topic: i64,
+    /// Fetched raw ids not yet returned, newest first.
+    buffer: std::collections::VecDeque<i64>,
+    documents: std::collections::HashMap<i64, DocumentInfo>,
+    /// Exclusive offset of this topic's next request: the oldest id it returned.
+    offset: Option<i64>,
+    /// The topic has no messages older than `offset` (it returned a short page).
+    exhausted: bool,
+}
+
 /// Page the union of a volume's topics, newest first, with the semantics of
 /// [`BlockTransport::list_topic_page`] (`min_message_id` and `max_message_id`
 /// exclusive bounds, `offset_id` an exclusive descending cursor).
 ///
-/// Message ids are channel-wide and increasing, so merging each topic's page by
-/// id gives the union's true order, and the top `limit` of the union lie within
-/// the top `limit` of each topic. With one topic this is the single call.
+/// Message ids are channel-wide and increasing, so merging the topics by id
+/// gives the union's true order, and the top `limit` of the union lie within
+/// the top `limit` of each topic. With one topic this is that topic's pages.
 ///
-/// The first page of a read (no `offset_id` and no `max_message_id`) is taken in
-/// two passes, so that a message that lands in one topic between the reads of
-/// two topics is not skipped by a cursor taken from the other. Pass 1 asks every
-/// topic for its newest id; M is the largest. Pass 2 reads every topic with
-/// the exclusive bound M + 1. Everything with id <= M was assigned before pass 2
-/// began, so pass 2 sees it; whatever is assigned later has id > M. Later pages
-/// lie below an id already seen, so they need no second pass. See
+/// A pager keeps, for each topic, the messages it fetched and has not yet
+/// returned, and the offset of that topic's next request. A topic is asked
+/// again only when its buffer does not reach down to the page's cutoff (the
+/// `limit`-th newest id buffered) and it has more to give; the messages that
+/// topic holds below its buffer are all older than its oldest buffered id, so
+/// nothing at or above the cutoff can be missing. Without this each page asked
+/// every topic for a full page and used about one topic's worth of it. See
 /// `docs/design/TDD-traffic-shape.md`, "Several topics per volume".
+///
+/// The first page of a read (no `offset_id` and no `max_message_id`) of more
+/// than one topic is taken in two passes, so that a message that lands in one
+/// topic between the reads of two topics is not skipped by a cursor taken from
+/// the other. Pass 1 asks every topic for its newest id; M is the largest.
+/// Pass 2 reads every topic below the bound M + 1, which is sent as the offset
+/// as well as `max_id`: Telegram slices a page by offset and limit first and
+/// only then filters by `min_id`/`max_id`, so a bound that is not also the
+/// offset would cut a page short when messages arrived in between. Everything
+/// with id <= M was assigned before pass 2 began, so pass 2 sees it; whatever
+/// is assigned later has id > M.
+pub struct SetPager<'a> {
+    transport: &'a dyn BlockTransport,
+    group_id: i64,
+    min_message_id: Option<i64>,
+    max_message_id: Option<i64>,
+    offset_id: Option<i64>,
+    fetch: usize,
+    lanes: Vec<Lane>,
+    started: bool,
+}
+
+impl<'a> SetPager<'a> {
+    /// A pager over `topics` (the home topic first, as [`TopicSet::all`] gives
+    /// them). `offset_id` and `max_message_id` are exclusive upper bounds.
+    ///
+    /// [`TopicSet::all`]: teagarden_core::topics::TopicSet::all
+    pub fn new(
+        transport: &'a dyn BlockTransport,
+        group_id: i64,
+        topics: &[i64],
+        min_message_id: Option<i64>,
+        max_message_id: Option<i64>,
+        offset_id: Option<i64>,
+    ) -> Result<Self> {
+        if topics.is_empty() {
+            return Err(TelegramError::Api("a volume has no topics to read".into()));
+        }
+        Ok(Self {
+            transport,
+            group_id,
+            min_message_id,
+            max_message_id,
+            offset_id,
+            fetch: FETCH,
+            lanes: topics
+                .iter()
+                .map(|&topic| Lane {
+                    topic,
+                    buffer: Default::default(),
+                    documents: Default::default(),
+                    offset: None,
+                    exhausted: false,
+                })
+                .collect(),
+            started: false,
+        })
+    }
+
+    /// Ask each topic for `fetch` messages per request instead of a full
+    /// page; for a read that takes one page only.
+    fn fetching(mut self, fetch: usize) -> Self {
+        self.fetch = fetch.clamp(1, FETCH);
+        self
+    }
+
+    /// Fix the read's upper bound and each topic's first offset. For several
+    /// topics without a bound this is pass 1.
+    async fn start(&mut self) -> Result<()> {
+        let mut bound = self.max_message_id;
+        if self.offset_id.is_none() && self.max_message_id.is_none() && self.lanes.len() > 1 {
+            let mut newest: Option<i64> = None;
+            for lane in &self.lanes {
+                let page = self
+                    .transport
+                    .list_topic_page(self.group_id, lane.topic, self.min_message_id, None, None, 1)
+                    .await?;
+                if let Some(&id) = page.raw_message_ids.first() {
+                    newest = newest.max(Some(id));
+                }
+            }
+            let Some(newest) = newest else {
+                for lane in &mut self.lanes {
+                    lane.exhausted = true;
+                }
+                self.started = true;
+                return Ok(());
+            };
+            bound = Some(
+                newest
+                    .checked_add(1)
+                    .ok_or_else(|| TelegramError::Api("topic message ID overflow".into()))?,
+            );
+        }
+        self.max_message_id = bound;
+        // Both bounds are exclusive and descending, so the lower one is the offset.
+        let offset = match (self.offset_id, bound) {
+            (Some(offset), Some(bound)) => Some(offset.min(bound)),
+            (offset, bound) => offset.or(bound),
+        };
+        for lane in &mut self.lanes {
+            lane.offset = offset;
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// Ask topic `index` for its next `fetch` messages.
+    async fn refill(&mut self, index: usize) -> Result<()> {
+        let lane = &self.lanes[index];
+        let page = self
+            .transport
+            .list_topic_page(
+                self.group_id,
+                lane.topic,
+                self.min_message_id,
+                self.max_message_id,
+                lane.offset,
+                self.fetch,
+            )
+            .await?;
+        if page.raw_message_ids.is_empty() && !page.exhausted {
+            return Err(TelegramError::Api(
+                "topic pagination returned an empty nonterminal page".into(),
+            ));
+        }
+        let lane = &mut self.lanes[index];
+        if let Some(&oldest) = page.raw_message_ids.last() {
+            if lane.offset.is_some_and(|offset| oldest >= offset) {
+                return Err(TelegramError::Api(
+                    "topic pagination did not advance its raw-message cursor".into(),
+                ));
+            }
+            lane.offset = Some(oldest);
+        }
+        lane.exhausted = page.exhausted;
+        lane.buffer.extend(page.raw_message_ids);
+        for document in page.documents {
+            lane.documents.insert(document.message_id, document);
+        }
+        Ok(())
+    }
+
+    /// The `limit`-th newest id buffered across the topics, if that many are.
+    fn cutoff(&self, limit: usize) -> Option<i64> {
+        let mut buffered: Vec<i64> = self
+            .lanes
+            .iter()
+            .flat_map(|lane| lane.buffer.iter().copied())
+            .collect();
+        if buffered.len() < limit {
+            return None;
+        }
+        buffered.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+        buffered.get(limit - 1).copied()
+    }
+
+    /// The next page of the union: up to `limit` raw ids newest first, the
+    /// documents among them, and whether nothing older remains.
+    pub async fn next_page(&mut self, limit: usize) -> Result<TopicDocumentPage> {
+        let limit = limit.min(FETCH);
+        if limit == 0 {
+            return Ok(TopicDocumentPage {
+                documents: Vec::new(),
+                raw_message_ids: Vec::new(),
+                exhausted: true,
+            });
+        }
+        if !self.started {
+            self.start().await?;
+        }
+        loop {
+            let cutoff = self.cutoff(limit);
+            let stale: Vec<usize> = self
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| {
+                    !lane.exhausted
+                        && match (lane.buffer.back(), cutoff) {
+                            (Some(&oldest), Some(cutoff)) => oldest > cutoff,
+                            _ => true,
+                        }
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if stale.is_empty() {
+                break;
+            }
+            for index in stale {
+                self.refill(index).await?;
+            }
+        }
+        let cutoff = self.cutoff(limit);
+        let mut raw = Vec::new();
+        let mut documents = Vec::new();
+        for lane in &mut self.lanes {
+            while lane
+                .buffer
+                .front()
+                .is_some_and(|&id| cutoff.is_none_or(|cutoff| id >= cutoff))
+            {
+                let id = lane.buffer.pop_front().expect("front was just seen");
+                raw.push(id);
+                if let Some(document) = lane.documents.remove(&id) {
+                    documents.push(document);
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+        documents.sort_unstable_by_key(|document| std::cmp::Reverse(document.message_id));
+        let exhausted = self
+            .lanes
+            .iter()
+            .all(|lane| lane.exhausted && lane.buffer.is_empty());
+        Ok(TopicDocumentPage {
+            documents,
+            raw_message_ids: raw,
+            exhausted,
+        })
+    }
+}
+
+/// One page of the union of `topics`: [`SetPager`] asked once, for a read
+/// that continues from a cursor (`offset_id`) or takes a single page.
 pub async fn list_set_page(
     transport: &dyn BlockTransport,
     group_id: i64,
@@ -42,81 +284,17 @@ pub async fn list_set_page(
     offset_id: Option<i64>,
     limit: usize,
 ) -> Result<TopicDocumentPage> {
-    let [first, rest @ ..] = topics else {
-        return Err(TelegramError::Api("a volume has no topics to read".into()));
-    };
-    if rest.is_empty() {
-        return transport
-            .list_topic_page(
-                group_id,
-                *first,
-                min_message_id,
-                max_message_id,
-                offset_id,
-                limit,
-            )
-            .await;
-    }
-    let limit = limit.min(100);
-    if limit == 0 {
-        return Ok(TopicDocumentPage {
-            documents: Vec::new(),
-            raw_message_ids: Vec::new(),
-            exhausted: true,
-        });
-    }
-    let mut bound = max_message_id;
-    // Telegram slices a page by offset_id and limit first; min_id and max_id
-    // only filter that slice. Pass 2's bound is therefore also its offset.
-    let mut offset_id = offset_id;
-    if offset_id.is_none() && max_message_id.is_none() {
-        let mut newest: Option<i64> = None;
-        for &topic in topics {
-            let page = transport
-                .list_topic_page(group_id, topic, min_message_id, None, None, 1)
-                .await?;
-            if let Some(&id) = page.raw_message_ids.first() {
-                newest = newest.max(Some(id));
-            }
-        }
-        let Some(newest) = newest else {
-            return Ok(TopicDocumentPage {
-                documents: Vec::new(),
-                raw_message_ids: Vec::new(),
-                exhausted: true,
-            });
-        };
-        bound = Some(
-            newest
-                .checked_add(1)
-                .ok_or_else(|| TelegramError::Api("topic message ID overflow".into()))?,
-        );
-        offset_id = bound;
-    }
-    let mut raw = Vec::new();
-    let mut documents = Vec::new();
-    let mut every_topic_exhausted = true;
-    for &topic in topics {
-        let page = transport
-            .list_topic_page(group_id, topic, min_message_id, bound, offset_id, limit)
-            .await?;
-        every_topic_exhausted &= page.exhausted;
-        raw.extend(page.raw_message_ids);
-        documents.extend(page.documents);
-    }
-    raw.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
-    raw.dedup();
-    let overflow = raw.len() > limit;
-    raw.truncate(limit);
-    let cutoff = raw.last().copied();
-    documents.sort_unstable_by_key(|document| std::cmp::Reverse(document.message_id));
-    documents.dedup_by_key(|document| document.message_id);
-    documents.retain(|document| cutoff.is_some_and(|cutoff| document.message_id >= cutoff));
-    Ok(TopicDocumentPage {
-        documents,
-        raw_message_ids: raw,
-        exhausted: every_topic_exhausted && !overflow,
-    })
+    SetPager::new(
+        transport,
+        group_id,
+        topics,
+        min_message_id,
+        max_message_id,
+        offset_id,
+    )?
+    .fetching(limit)
+    .next_page(limit)
+    .await
 }
 
 /// [`collect_set_batch`] for a volume with one topic.
@@ -150,17 +328,16 @@ pub async fn collect_set_batch(
     page_size: usize,
 ) -> Result<TopicPollBatch> {
     let limit = page_size.clamp(1, 100);
-    let first = list_set_page(
+    let mut pager = SetPager::new(
         transport,
         group_id,
         topics,
         Some(after_message_id),
         None,
         None,
-        limit,
-    )
-    .await?;
-    let Some(high_water_id) = first.raw_message_ids.first().copied() else {
+    )?;
+    let mut page = pager.next_page(limit).await?;
+    let Some(high_water_id) = page.raw_message_ids.first().copied() else {
         return Ok(TopicPollBatch {
             high_water_id: after_message_id,
             raw_message_ids: Vec::new(),
@@ -174,41 +351,18 @@ pub async fn collect_set_batch(
             documents: Vec::new(),
         });
     }
-    let exclusive_max = high_water_id
-        .checked_add(1)
-        .ok_or_else(|| TelegramError::Api("topic message ID overflow".into()))?;
-    let mut offset = None;
     let mut raw_desc = Vec::new();
     let mut documents_desc = Vec::new();
     loop {
-        let page = if offset.is_none() {
-            first.clone()
-        } else {
-            list_set_page(
-                transport,
-                group_id,
-                topics,
-                Some(after_message_id),
-                Some(exclusive_max),
-                offset,
-                limit,
-            )
-            .await?
-        };
-        if page.raw_message_ids.is_empty() && !page.exhausted {
-            return Err(TelegramError::Api(
-                "topic pagination returned an empty nonterminal page".into(),
-            ));
-        }
-        offset = page.raw_message_ids.last().copied();
         raw_desc.extend(page.raw_message_ids);
         documents_desc.extend(page.documents);
         if page.exhausted {
             break;
         }
-        if offset.is_none() {
+        page = pager.next_page(limit).await?;
+        if page.raw_message_ids.is_empty() && !page.exhausted {
             return Err(TelegramError::Api(
-                "topic pagination did not advance its raw-message cursor".into(),
+                "topic pagination returned an empty nonterminal page".into(),
             ));
         }
     }

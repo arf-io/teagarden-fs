@@ -9,7 +9,7 @@ use teagarden_core::topics::TopicSet;
 use teagarden_core::wire::WireKeys;
 use teagarden_telegram::client::{BlockTransport, ForumAdmin};
 use teagarden_telegram::mock::MockTransport;
-use teagarden_telegram::topic_poller::{collect_set_batch, list_set_page};
+use teagarden_telegram::topic_poller::{collect_set_batch, list_set_page, SetPager};
 use teagarden_telegram::topic_watch::TopicWake;
 
 const GROUP: i64 = -100;
@@ -325,6 +325,96 @@ async fn a_single_topic_batch_with_the_same_arrival_loses_nothing() {
     let mut read = batch.raw_message_ids.clone();
     read.extend(&next.raw_message_ids);
     assert_eq!(missing(&read, 1..=151), Vec::<i64>::new());
+}
+
+/// Every message of `pager`, newest first, with the page sizes it was cut into.
+async fn drain(pager: &mut SetPager<'_>, limit: usize) -> (Vec<i64>, Vec<usize>) {
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        let page = pager.next_page(limit).await.unwrap();
+        assert!(page.raw_message_ids.len() <= limit);
+        assert!(
+            !page.raw_message_ids.is_empty() || page.exhausted,
+            "an empty page ends the read"
+        );
+        assert_eq!(
+            page.documents
+                .iter()
+                .map(|document| document.message_id)
+                .collect::<Vec<_>>(),
+            page.raw_message_ids,
+            "every message here is a document"
+        );
+        sizes.push(page.raw_message_ids.len());
+        seen.extend(page.raw_message_ids);
+        if page.exhausted {
+            return (seen, sizes);
+        }
+    }
+}
+
+/// A scan of 3000 messages over four topics used to ask every topic for a full
+/// page at every page and take a quarter of each: 124 requests. Each topic is
+/// now asked again only when its buffer no longer reaches the page's cutoff, so
+/// the cost is close to one request per hundred messages, plus the first
+/// page's probe of each topic.
+#[tokio::test]
+async fn a_scan_of_four_topics_costs_about_a_request_per_hundred_messages() {
+    let mock = MockTransport::new();
+    let topics = [10i64, 11, 12, 13];
+    for id in 1..=3000i64 {
+        put(&mock, id, topics[(id as usize * 7919) % topics.len()]);
+    }
+    let before = mock.topic_page_requests();
+    let mut pager = SetPager::new(&mock, GROUP, &topics, None, None, None).unwrap();
+    let (seen, _) = drain(&mut pager, 100).await;
+    let requests = mock.topic_page_requests() - before;
+    eprintln!("3000 messages over 4 topics: {requests} getReplies requests");
+    assert_eq!(seen, (1..=3000).rev().collect::<Vec<_>>());
+    assert!(requests <= 40, "{requests} getReplies requests for 3000 messages");
+}
+
+/// Messages spread unevenly: one topic holds most, one a few, one none. Every
+/// page size reads the union once, in order, with each page full until the last.
+#[tokio::test]
+async fn a_pager_reads_skewed_topics_once_in_order_at_every_page_size() {
+    let mock = MockTransport::new();
+    let topics = [10i64, 11, 12, 13];
+    let mut state = 12345u64;
+    for id in 1..=517i64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let topic = match (state >> 33) % 20 {
+            0..=13 => topics[0],
+            14..=17 => topics[1],
+            _ => topics[2],
+        };
+        put(&mock, id, topic);
+    }
+    for limit in [1usize, 7, 40, 99, 100] {
+        let mut pager = SetPager::new(&mock, GROUP, &topics, None, None, None).unwrap();
+        let (seen, sizes) = drain(&mut pager, limit).await;
+        assert_eq!(seen, (1..=517).rev().collect::<Vec<_>>(), "limit {limit}");
+        let (last, full) = sizes.split_last().unwrap();
+        assert!(full.iter().all(|size| *size == limit), "limit {limit}: {sizes:?}");
+        assert!(*last <= limit);
+    }
+}
+
+/// The two-pass first page and the pager: a message lands between the passes
+/// of a scan, and the pager's later pages (taken from buffers, not from a
+/// cursor) still skip nothing.
+#[tokio::test]
+async fn a_pager_scan_with_an_arrival_between_the_passes_skips_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    for id in 1..=250 {
+        put(&mock, id, [10, 11, 12][id as usize % 3 / 2]);
+    }
+    let injected = mock.clone();
+    mock.after_topic_page_request(3, move || put(&injected, 251, 10));
+    let mut pager = SetPager::new(mock.as_ref(), GROUP, &[10, 11, 12], None, None, None).unwrap();
+    let (seen, _) = drain(&mut pager, 100).await;
+    assert_eq!(seen, (1..=250).rev().collect::<Vec<_>>());
 }
 
 #[tokio::test(start_paused = true)]
