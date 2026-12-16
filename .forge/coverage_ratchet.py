@@ -1,8 +1,7 @@
 """Ratcheting code-coverage floor gate.
 
-Vendored from arf-forge-ops (forgeops/coverage_ratchet.py on demonic,
-/tank/home/hedon/forge-ops/arf-forge-ops) with three changes for this
-repository:
+Vendored from the maintainers' forge tooling (forgeops/coverage_ratchet.py
+in arf-forge-ops) with three changes for this repository:
 
 * the baseline file is passed with --baseline (CI reads it from the branch
   `ci/coverage-baseline`, so the ratchet never pushes to main);

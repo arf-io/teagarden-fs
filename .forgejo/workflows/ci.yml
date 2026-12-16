@@ -1,11 +1,10 @@
-# CI on git.arf.io (Forgejo Actions, runner ci-runner-3001 on demonic).
+# CI on git.arf.io (Forgejo Actions, on the project's self-hosted runner).
 #
 # The GitHub workflow in .github/workflows/ci.yml cannot run here:
 # - its runner labels (ubuntu-24.04, macos-15) do not exist on this forge;
 # - Forgejo fetches `uses:` actions from data.forgejo.org, and that fetch fails
-#   on this instance (see the wiki page "git.arf.io -- Augments Bulk
-#   Migration"), so every step here is a plain `run:` and the checkout is a
-#   native `git fetch` of the pushed commit.
+#   on this instance, so every step here is a plain `run:` and the checkout
+#   is a native `git fetch` of the pushed commit.
 #
 # Forgejo reads .forgejo/workflows and ignores .github/workflows when this
 # directory exists; GitHub ignores this directory. The two workflows run the
