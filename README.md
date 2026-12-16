@@ -88,3 +88,9 @@ See [key slots](docs/USER_GUIDE.md#key-slots) and [documentation](docs/README.md
 ## Releases
 
 Every push to `main` reads the version in the workspace `Cargo.toml`; if the tag `v<version>` does not exist yet, the release workflow runs the tests, builds Linux and macOS archives with SHA-256 files plus a source archive, and publishes the tag and a GitHub release with notes from the commit subjects since the previous tag. If the tag exists, nothing happens, so raising the version number cuts a release.
+
+## License
+
+Apache License, Version 2.0 ([LICENSE](LICENSE)), from the first release after
+1.0.0. Tea Garden FS 1.0.0 and earlier were released under the MIT License; see
+[NOTICE](NOTICE).
