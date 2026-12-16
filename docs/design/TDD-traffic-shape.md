@@ -176,6 +176,17 @@ change it there.
   takes its pushes from the user session. Not verified against live
   Telegram: that a user session is pushed every new message in a forum
   supergroup it belongs to.
+- After the security review (December 2026):
+  - watches and deliveries use the bare channel id, so the Bot API's `-100…`
+    form names the same channel;
+  - a session that logs in interactively starts reading its update stream
+    as well;
+  - when a timed re-read finds documents no push announced, the watcher
+    logs it once and re-reads every 30–90 s until a re-read finds nothing
+    new. That bounds the delay if pushes do not arrive. A mount's own
+    uploads can trigger it, at the cost of a few extra reads.
+  - Residual: anyone who can post in the topic sees the topic read 0.5–3 s
+    later, which shows a mount is live.
 - Headers: every file object's TGFE trailer already carries the complete
   header, so the header travels with every file. With sealing and padding, a
   standalone header document is indistinguishable from any other document.
