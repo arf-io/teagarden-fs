@@ -32,13 +32,13 @@
 //! # Capacity
 //!
 //! Telegram allows 255 characters in a supergroup description. The encoder
-//! promises that any payload up to [`codec_capacity`] bytes fits, whatever its
+//! promises that any payload up to [`crate::volume::description::codec_capacity`] bytes fits, whatever its
 //! bits: the capacity is derived from the longest word of each list, not from
 //! averages.
 //!
 //! # Encryption
 //!
-//! Every description is exactly [`codec_capacity`] (30) codec bytes, so it is
+//! Every description is exactly [`crate::volume::description::codec_capacity`] (30) codec bytes, so it is
 //! always six sentences and the codec's own length byte is always 30: the text
 //! shows neither the note's length nor whether there is a note.
 //!
@@ -284,7 +284,7 @@ impl BitWriter {
 
 /// Turn `data` into English-looking sentences of at most 255 characters.
 ///
-/// Fails with [`DescriptionError::TooLong`] above [`codec_capacity`] bytes.
+/// Fails with [`DescriptionError::TooLong`] above [`crate::volume::description::codec_capacity`] bytes.
 pub fn encode_bytes(data: &[u8]) -> Result<String, DescriptionError> {
     let max = codec_capacity();
     if data.len() > max {
@@ -462,7 +462,7 @@ fn note_block(note: &[u8]) -> Vec<u8> {
 }
 
 /// The group description text for `plaintext` under `key`: always six
-/// sentences, [`codec_capacity`] codec bytes.
+/// sentences, [`crate::volume::description::codec_capacity`] codec bytes.
 ///
 /// With `None` the text carries random bytes, so a group without a note still
 /// has an ordinary-looking description of the same shape; it cannot be told

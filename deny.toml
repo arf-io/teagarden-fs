@@ -54,6 +54,15 @@ ignore = [
     # with an RSA key. Marvin additionally needs many timed decryption oracle
     # queries; a local interactive unlock is not such an oracle.
     { id = "RUSTSEC-2023-0071", reason = "rsa Marvin timing sidechannel via age/ssh; no fixed release exists. Mitigated in-tree: ssh-rsa recipients are refused at enrollment (keypair.rs:81-84, test ssh_rsa_recipients_are_rejected), so no slot is RSA-encrypted. Residual documented in deny.toml." },
+
+    # curve25519-dalek AVX-512 scalar multiplication bug. For 4.0.0-4.1.3 the
+    # advisory's own table says the faulty backend exists only when the crate is
+    # compiled with a NIGHTLY compiler and then run on a CPU with avx512ifma and
+    # avx512vl. Every TeaGarden build uses the stable toolchain (CI installs
+    # `stable`; rust-version 1.89), so the backend is not compiled in. 4.1.3 is
+    # the newest 4.x release (`cargo info curve25519-dalek@4`); 5.x needs
+    # ed25519-dalek 3 and an age release built on it. Revisit with that upgrade.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend bug; affects 4.x only when compiled with nightly; TeaGarden builds on stable; no fixed 4.x release; 5.x needs ed25519-dalek 3 and an age upgrade" },
 ]
 
 [licenses]

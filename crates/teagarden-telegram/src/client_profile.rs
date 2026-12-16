@@ -1,13 +1,13 @@
 //! The client identity TeaGarden presents to Telegram in `initConnection`.
 //!
 //! grammers fills those fields with the library's own defaults (device model
-//! "<OS> <bitness>", app version "0.10.0"), which every TeaGarden user would
+//! `"<OS> <bitness>"`, app version `"0.10.0"`), which every TeaGarden user would
 //! share. TeaGarden instead builds one profile per installation from the host,
 //! stores it next to the session in `client-profile.json` (mode 0600) and reuses
 //! it at every login: a profile that changed at each login would show up in the
 //! account's session list as a new device each time.
 //!
-//! Configuration overrides ([`ClientProfileOverrides`]) are applied on top of
+//! Configuration overrides ([`crate::client_profile::ClientProfileOverrides`]) are applied on top of
 //! the stored profile each time it is loaded. They are not written to the file,
 //! so removing an override returns to the stable generated profile.
 //!
