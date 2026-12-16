@@ -178,6 +178,13 @@ pub fn session_file_path() -> PathBuf {
         .join("teagarden.session")
 }
 
+/// Client identity overrides from `TEAGARDEN_CLIENT_*` (environment or `.env`).
+/// Every connection passes these, so a login, a mount and an upload all send the
+/// same profile.
+pub fn client_profile_overrides() -> teagarden_telegram::client_profile::ClientProfileOverrides {
+    teagarden_telegram::client_profile::ClientProfileOverrides::from_env()
+}
+
 /// The TeaGarden configuration directory — the ONE place every config file
 /// (`.env`, `teagarden.fstab`, `group.json`, `identity.keypair`, the default session)
 /// is resolved from.

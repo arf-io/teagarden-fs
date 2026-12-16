@@ -196,6 +196,22 @@ pub(crate) async fn leave_chat_at(api_base: &str, token: &str, group_id: i64) ->
     bot_api_result(token, "leaveChat", resp).await.map(drop)
 }
 
+/// Set the bot's display name (Bot API `setMyName`), using the bot's own token.
+/// Descriptions are not touched: they stay empty.
+pub async fn set_my_name(token: &str, name: &str) -> Result<()> {
+    set_my_name_at(BOT_API, token, name).await
+}
+
+pub(crate) async fn set_my_name_at(api_base: &str, token: &str, name: &str) -> Result<()> {
+    let resp = short_lived_client()?
+        .post(format!("{api_base}/bot{token}/setMyName"))
+        .form(&[("name", name)])
+        .send()
+        .await
+        .map_err(|e| TelegramError::Api(format!("Bot API setMyName: {}", redact(token, e))))?;
+    bot_api_result(token, "setMyName", resp).await.map(drop)
+}
+
 /// Convert a raw supergroup id to the Bot-API `-100`-prefixed chat id.
 /// (A supergroup with raw id `4320408240` is `-1004320408240` to the Bot API.)
 fn to_bot_api_chat_id(group_id: i64) -> i64 {
@@ -605,6 +621,79 @@ mod tests {
             .await
             .expect_err("400");
         assert!(e.to_string().contains("chat not found"), "{e}");
+        assert_no_token(&e);
+    }
+
+    /// The text of a form-encoded request body, decoded (`+` is a space).
+    fn form_fields(request: &str) -> Vec<(String, String)> {
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        body.split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                let decode = |text: &str| {
+                    let text = text.replace('+', " ");
+                    let mut out = Vec::new();
+                    let bytes = text.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' && i + 2 < bytes.len() {
+                            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                            out.push(u8::from_str_radix(hex, 16).unwrap());
+                            i += 3;
+                        } else {
+                            out.push(bytes[i]);
+                            i += 1;
+                        }
+                    }
+                    String::from_utf8(out).unwrap()
+                };
+                (decode(key), decode(value))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn set_my_name_posts_only_the_name() {
+        let (base, seen) = canned_server("200 OK", r#"{"ok":true,"result":true}"#).await;
+        super::set_my_name_at(&base, TOKEN, "Maya Brooks")
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "exactly one Bot API call: {requests:?}");
+        let req = &requests[0];
+        assert!(
+            req.starts_with(&format!("POST /bot{TOKEN}/setMyName ")),
+            "{req}"
+        );
+        assert_eq!(
+            form_fields(req),
+            vec![("name".to_string(), "Maya Brooks".to_string())],
+            "the name is the only field; no description is sent"
+        );
+        assert!(!req.contains("setMyDescription") && !req.contains("setMyShortDescription"));
+    }
+
+    #[tokio::test]
+    async fn set_my_name_refusals_are_errors_without_the_token() {
+        let (base, _) = canned_server(
+            "429 Too Many Requests",
+            r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3600"}"#,
+        )
+        .await;
+        let e = super::set_my_name_at(&base, TOKEN, "Maya Brooks")
+            .await
+            .expect_err("429");
+        assert!(e.to_string().contains("retry after 3600"), "{e}");
+        assert_no_token(&e);
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let e = super::set_my_name_at(&format!("http://127.0.0.1:{port}"), TOKEN, "x")
+            .await
+            .expect_err("refused");
         assert_no_token(&e);
     }
 
