@@ -1,3 +1,49 @@
+# HANDOFF: feat/multi-topic
+
+Updated 2026-12-15. Branch `feat/multi-topic` from 3395d3b (the combined
+`check/traffic-shape-combined`), worktree
+`/Users/hedon/teagarden-fs-wt/wt-multi-topic`. Not pushed. The older sections
+below belong to `fix/opaque-wire-objects` and are kept for their pointers.
+
+## Request
+
+"We can have multiple topics, and the files can go into any one of the topics
+randomly, along with the rebuildable journal/sqldb that can be used to recover
+a drive from the remote." Plan: docs/design/TDD-traffic-shape.md, section 6,
+"Several topics per volume".
+
+## Done
+
+- Home topic stays `telegram_topic_id`; the set is `topics::TopicSet`, recorded
+  in header member `extra_topics` and config field `extra_topic_ids` (both
+  absent when empty, so old volumes keep their bytes and MACs).
+- Transports hold an optional set (`set_upload_topics`); uploads spread at
+  random, `upload_home` (standalone headers) goes home; Bot API uses
+  `message_thread_id`; a topic read no longer rebinds the upload topic.
+- Reads: `topic_poller::list_set_page` / `collect_set_batch` merge topics by id,
+  with a two-pass first page that closes the cursor race with the single
+  persisted cursor (proof in the TDD). Watcher: `TopicWake::watch_set`.
+- CLI: create (1 to 3 extras), attach (set from the header), mount, history,
+  export, delete (all topics).
+- Tests: core 315+3, telegram 94+1 lib + 9 integration, cli 238+6 (see the
+  final report for the run); guards removed once each.
+
+## Next actions, in order
+
+1. Live Telegram test: create, check each topic receives documents, attach on a
+   second computer, mount, write, delete.
+2. `volume add-topic`: needs the poller to adopt a header that adds topics
+   mid-mount first (TDD, "Not built").
+3. Real-client no-rebind rule has no test without Telegram.
+
+## Gotchas
+
+- The cli unit suite takes ~17 minutes on a loaded machine.
+- A build before this change cannot attach a volume with extra topics (header
+  parse fails on the unknown member); that is intended.
+
+---
+
 # HANDOFF: fix/opaque-wire-objects
 
 Updated 2026-12-15. Branch `fix/opaque-wire-objects` from `main` at b84a430,

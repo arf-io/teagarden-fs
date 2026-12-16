@@ -3,7 +3,8 @@
 Solution-Design: docs/SECURITY_MODEL.md
 
 Status: in progress (December 2026). Implemented: section 1 (padding) and
-section 2 (MIME type) on `fix/opaque-wire-objects`. Follows
+section 2 (MIME type) on `fix/opaque-wire-objects`; several topics per volume
+(section 6) on `feat/multi-topic`. Follows
 [TDD-wire-seal.md](TDD-wire-seal.md), which made every document's content and
 name opaque. This document covers what an observer can still learn from the
 shape of the traffic and from how the client presents itself, and what
@@ -371,17 +372,64 @@ that the watcher starts from is the scan's high-water id.
 them each round with `select_all`, so a push in any topic wakes it. Resync
 timers are unchanged.
 
-**Tests** (against `MockTransport`): uploads spread over every topic and stay
-inside the set; header round trip and absence; a config and header written
-before this change work unchanged; the cursor race with a message injected
-between the reads; a read does not rebind the upload topic; headers always land
-in the home topic; fresh-computer attach and read-back across 3 topics; a push
-in any topic wakes the watcher. Each guard was removed once to see its test
-fail; the results are in the commit messages.
+**As built.**
+- The set is installed on a transport by `wire_seal::install` (from the local
+  config; every command that installs the seal keys gets it), by
+  `prepare_sdo_mount` (from the authenticated header, which wins) and by the
+  history commands (from the header they discover). `volume create` installs
+  it on the creating session.
+- Device records and key handoffs are file objects and spread like any other;
+  only standalone headers go to the home topic (`upload_home`). Readers read
+  every topic, so nothing depends on where a handoff sits.
+- `volume delete` deletes the extra topics first and the home topic last. If
+  one deletion fails the local volume is left in place, and a retry meets the
+  topics already deleted; that retry has not been tried against Telegram.
+- The mock does not list metadata snapshots as topic messages (it never did);
+  it records the topic of every upload, snapshots included, for tests
+  (`MockTransport::upload_topic_of`). That a snapshot or delta posted to an
+  extra topic is found again is therefore covered by the fetch-by-id design,
+  not by a listing test.
+- The watcher's topic set is fixed when the mount starts. A header that adds
+  topics later is picked up at the next mount.
 
-Not verified without live Telegram: that `GetReplies` for a topic honours the
-`max_id` bound the way the mock does (it is the same field the existing
-single-topic read already sends).
+**Not built: `volume add-topic`.** Publishing a new header with one more topic
+is small, but a computer that is mounted when it happens keeps watching its old
+set and would not read files that land in the new topic until it remounts.
+Making the poller adopt a changed header set is its own change, so adding
+topics waits for it. The header rule (a successor may add, never drop) and the
+transport call (`set_upload_topics` replaces the set) are ready for it.
+
+**Tests** (against `MockTransport`; none touches Telegram):
+- core: header round trip and absence, a header and a config written before
+  this change decode and open unchanged, the canonical-form rules, the
+  successor rule;
+- telegram: uploads spread over every topic and none outside the set, `upload_home`
+  always home, a read does not move the upload topic, merged paging covers
+  the union once in order, the cursor race on both the watcher's batch and the
+  newest-first scan, the watcher wait, a `MultiTransport` forwards the set,
+  Bot API posts name the chosen `message_thread_id` (a local HTTP server
+  reads the form);
+- cli: `create` makes 1 to 3 extras and records them in the config and the
+  first header; a volume with no extras mounts, writes and attaches as before;
+  every header revision lands in home; the watcher wakes and reads on a push
+  in any topic and ignores a topic outside the set; `delete` removes every
+  topic; a fresh computer attaches from the group, the home topic and the
+  password, and rebuilds a 3-topic volume with 90 files, then writes into all
+  three topics itself.
+
+Each guard was removed once and its test failed (results in the commit
+messages for core and telegram; cli below). cli: header upload by
+`upload_block` fails `every_header_revision_goes_to_the_home_topic`; a scan of
+the home topic only fails the fresh-computer test; a watcher on the home topic
+only fails the watcher test; skipping `record_extra_topics` fails three tests;
+deleting only the home topic fails the delete test; forwarding the set to the
+first session only fails the `MultiTransport` test.
+
+Not verified without live Telegram: that `messages.getReplies` honours
+`max_id` the way the mock does (the same field the single-topic read already
+sends), that a user session is pushed every message of every topic it
+belongs to, and the real client's no-rebind rule (the same rule is tested on
+the mock).
 
 ## 7. Block-device segments
 
