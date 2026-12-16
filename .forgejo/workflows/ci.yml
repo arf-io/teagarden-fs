@@ -48,6 +48,10 @@ env:
   CARGO_NET_RETRY: "5"
   RUSTFLAGS: "-D warnings"
   RUST_BACKTRACE: "1"
+  # The runner has 16 GiB for up to three jobs, and many tests derive keys
+  # with a memory-hard KDF: one test thread per core got the CLI test binary
+  # killed (SIGKILL). Four threads is what GitHub's 4-core runners use.
+  RUST_TEST_THREADS: "4"
 
 jobs:
   linux:
@@ -88,19 +92,20 @@ jobs:
             build-essential clang libclang-dev pkg-config fuse3 curl ca-certificates git ripgrep \
             swtpm swtpm-tools tpm2-tools softhsm2 opensc tang jose clevis socat
 
+      - name: Machine id and an unprivileged build user
+        run: bash .forge/build-user.sh
+
       - name: Rust toolchain
         run: |
           set -eux
-          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustc --version
-          cargo --version
+          runuser -u builder -- sh -c "curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy"
+          runuser -u builder -- /home/builder/.cargo/bin/rustc --version
+          runuser -u builder -- /home/builder/.cargo/bin/cargo --version
 
       - name: Format
         if: matrix.features == 'default'
-        run: cargo fmt --all -- --check
+        run: runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH" cargo fmt --all -- --check
 
       - name: Clippy and tests with software TPM, SoftHSM and Tang
         env:
@@ -110,22 +115,23 @@ jobs:
           TEAGARDEN_REQUIRE_TANG: "1"
         run: |
           set -eu
-          export PATH="$PATH:/usr/libexec"
-          features=""
-          if [ "$FEATURE_SET" = key-rotation ]; then
-            features="--features key-rotation"
-          fi
-          cargo clippy --workspace --all-targets --locked $features -- -D warnings
-          cargo test --workspace --all-targets --locked --no-fail-fast $features
-          cargo test --workspace --doc --locked $features
+          runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH:/usr/libexec" bash -eu -c '
+            features=""
+            if [ "$FEATURE_SET" = key-rotation ]; then
+              features="--features key-rotation"
+            fi
+            cargo clippy --workspace --all-targets --locked $features -- -D warnings
+            cargo test --workspace --all-targets --locked --no-fail-fast $features
+            cargo test --workspace --doc --locked $features
+          '
 
       - name: CLI help snapshot is current
         if: matrix.features == 'default'
-        run: bash scripts/check-docs-help.sh
+        run: runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH" bash scripts/check-docs-help.sh
 
       - name: No unclassified stubs
         if: matrix.features == 'default'
-        run: bash scripts/check-stubs.sh
+        run: runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH" bash scripts/check-stubs.sh
 
   dependencies:
     name: Dependency advisories and licenses
@@ -251,12 +257,14 @@ jobs:
             build-essential clang libclang-dev pkg-config fuse3 curl ca-certificates git python3 \
             swtpm swtpm-tools tpm2-tools softhsm2 opensc tang jose clevis socat
 
+      - name: Machine id and an unprivileged build user
+        run: bash .forge/build-user.sh
+
       - name: Rust toolchain with LLVM tools
         run: |
           set -eux
-          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable --component llvm-tools-preview
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          runuser -u builder -- sh -c "curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --component llvm-tools-preview"
 
       - name: cargo-llvm-cov 0.9.4 (checksum pinned)
         run: |
@@ -266,8 +274,9 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 --output "$archive" \
             https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
           printf '%s  %s\n' d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482 "$archive" | sha256sum --check
-          tar --extract --gzip --file "$archive" --directory "$HOME/.cargo/bin"
-          cargo llvm-cov --version
+          tar --extract --gzip --file "$archive" --directory /home/builder/.cargo/bin
+          chown builder: /home/builder/.cargo/bin/cargo-llvm-cov
+          runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH" cargo llvm-cov --version
 
       - name: Measure line coverage
         env:
@@ -276,10 +285,11 @@ jobs:
           TEAGARDEN_REQUIRE_TANG: "1"
         run: |
           set -eu
-          export PATH="$PATH:/usr/libexec"
-          cargo llvm-cov --workspace --all-targets --locked --no-report
-          cargo llvm-cov report --summary-only | tail -25
-          cargo llvm-cov report --cobertura --output-path cobertura.xml
+          runuser -u builder -- env PATH="/home/builder/.cargo/bin:$PATH:/usr/libexec" bash -eu -c '
+            cargo llvm-cov --workspace --all-targets --locked --no-report
+            cargo llvm-cov report --summary-only | tail -25
+            cargo llvm-cov report --cobertura --output-path cobertura.xml
+          '
 
       - name: Ratchet gate
         run: |
