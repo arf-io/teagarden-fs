@@ -13,8 +13,8 @@ device. The Apple silicon build and non-mount tests have passed. The
 status of native macOS mounts, physical FIDO2 and live Telegram revocation.
 
 Each saved file version is one self-describing encrypted Telegram document (TGFV),
-with a supported new-save plaintext maximum of 2,092,860,184 bytes on ordinary
-accounts or 4,189,980,184 bytes with Telegram Premium. Segmented encryption allows
+with a supported new-save plaintext maximum of 2,092,843,656 bytes on ordinary
+accounts or 4,189,963,656 bytes with Telegram Premium. Segmented encryption allows
 partial reads. A downloaded new-format document can be decrypted with
 `teagarden decrypt` and its password or recovery sentence alone. The volume
 header (TGHD2) is signed by the owner. See [the object format](docs/OBJECT_FORMAT.md).
@@ -74,9 +74,10 @@ has no earlier observation, so establish policy freshness separately.
 Directory decrypt restores files and explicit visible empty directories, including
 nested directories and their modes and modification times. Keep independent
 backups: Telegram can remove account data, and losing all usable
-credentials makes encrypted data inaccessible. Telegram can see account, network,
-message timing and object sizes; TGHD has a public framing and TGFV has a public
-prefix. See the [security model](docs/SECURITY_MODEL.md). Symbolic links are
+credentials makes encrypted data inaccessible. Every document is sealed and named
+with a random UUID, so Telegram sees no product name, format marker or volume
+identifier; it can still see account, network, message timing and object sizes.
+See the [security model](docs/SECURITY_MODEL.md). Symbolic links are
 refused with `ENOTSUP` on portable volumes.
 
 Key-protected volumes support recovery sentences and hardware-factor slots.

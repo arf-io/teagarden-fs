@@ -27,6 +27,8 @@ struct DecodedVersion {
 }
 
 /// Decrypt one downloaded object or all TGFV objects in a directory.
+/// [`run_with_volume`] without a Telegram group and topic.
+#[cfg(test)]
 pub fn run(
     input: &Path,
     output: Option<&Path>,
@@ -35,6 +37,32 @@ pub fn run(
     only_file_id: Option<Uuid>,
     owner_public_key: Option<&str>,
     include_unverified: bool,
+) -> Result<()> {
+    run_with_volume(
+        input,
+        output,
+        password_file,
+        recovery_file,
+        only_file_id,
+        owner_public_key,
+        include_unverified,
+        None,
+    )
+}
+
+/// Decrypt downloaded or exported file objects. `volume_topic` is the
+/// volume's `GROUP_ID:TOPIC_ID`, which opening sealed documents with a
+/// password needs.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_volume(
+    input: &Path,
+    output: Option<&Path>,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+    only_file_id: Option<Uuid>,
+    owner_public_key: Option<&str>,
+    include_unverified: bool,
+    volume_topic: Option<&str>,
 ) -> Result<()> {
     if password_file.is_some() && recovery_file.is_some() {
         bail!("choose only one of --password-file and --recovery-file");
@@ -51,6 +79,27 @@ pub fn run(
     if input_meta.file_type().is_symlink() {
         bail!("input must not be a symbolic link");
     }
+    let default_output = if input_meta.is_dir() {
+        input.join("decrypted")
+    } else {
+        input
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("decrypted")
+    };
+    let topic = volume_topic.map(parse_group_topic).transpose()?;
+    let staged = super::wire_seal_files::stage(
+        input,
+        input_meta.is_dir(),
+        credential.as_bytes(),
+        is_recovery,
+        topic,
+    )?;
+    let (input, input_meta) = match &staged {
+        Some(staged) => (staged.input.as_path(), fs::symlink_metadata(&staged.input)?),
+        None => (input, input_meta),
+    };
+    let output = Some(output.unwrap_or(default_output.as_path()));
     let (directory, requested_objects) = if input_meta.is_dir() {
         let mut objects = Vec::new();
         for entry in fs::read_dir(input).with_context(|| format!("read {}", input.display()))? {
@@ -387,6 +436,17 @@ pub fn run(
         out_dir.display()
     );
     Ok(())
+}
+
+/// Parse `GROUP_ID:TOPIC_ID`.
+fn parse_group_topic(value: &str) -> Result<(i64, i64)> {
+    let (group, topic) = value
+        .split_once(':')
+        .context("--volume takes the Telegram group and topic as GROUP_ID:TOPIC_ID")?;
+    Ok((
+        group.trim().parse().context("invalid Telegram group id")?,
+        topic.trim().parse().context("invalid Telegram topic id")?,
+    ))
 }
 
 fn has_magic(path: &Path, magic: &[u8; 4]) -> Result<bool> {
@@ -1372,6 +1432,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         fs::write(
             input.join("teagarden-header-v1.tgh"),
@@ -1606,6 +1667,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         assert_eq!(
             derive_header_hierarchy(&password_header, exported_root.as_bytes(), true)
@@ -1666,6 +1728,7 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         };
         assert_eq!(
             derive_header_hierarchy(&protected_header, b"protected-password", false)

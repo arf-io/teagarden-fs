@@ -37,11 +37,14 @@ pub const MAX_TGFV3_HEADER_BYTES: u64 = 64 * 1024;
 pub const MAX_TGFE_BYTES: u64 = MAX_HEADER_SIZE as u64 + 40;
 const DOCUMENT_CAPS: [u64; 2] = [2_000 * 1024 * 1024, 4_000 * 1024 * 1024];
 
-/// Worst-case complete wire size, reserving all supported v3/TGFE framing.
+/// Worst-case complete wire size, reserving all supported v3/TGFE framing
+/// and the wire seal every upload carries.
 pub const fn sdo_v3_upload_bound(plaintext: u64) -> Option<u64> {
     let segments = plaintext.div_ceil(SDO_SEGMENT_SIZE as u64);
     match plaintext.checked_add(segments * 16) {
-        Some(n) => n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES),
+        Some(n) => {
+            n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES + crate::wire::SEAL_RESERVED_LEN)
+        }
         None => None,
     }
 }
@@ -636,6 +639,153 @@ pub struct HeaderDocument {
     /// Immutable first access cutoff for each revoked installation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocation_cutoffs: BTreeMap<Uuid, RevocationCutoff>,
+    /// Wire-seal keys every member needs to write sealed documents (TGHD2
+    /// only). The header itself always travels sealed, so these are never
+    /// visible on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<HeaderWireKeys>,
+}
+
+/// The wire-seal keys a sealed volume's header carries (see `crate::wire`),
+/// encrypted under a key derived from the hierarchy root, so that the header
+/// and every copy of it (TGFE envelopes, exports) reveal them only to someone
+/// who can unlock the volume.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderWireKeys {
+    /// XChaCha20-Poly1305 nonce and ciphertext of the keys, lowercase hex.
+    pub sealed: String,
+}
+
+/// The keys inside [`HeaderWireKeys`].
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct WireMemberKeys {
+    /// Random per-volume key.
+    pub volume: [u8; 32],
+    /// Password opener.
+    pub password: [u8; 32],
+    /// Recovery-slot opener, for key-protected volumes with a recovery slot.
+    pub recovery: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for HeaderWireKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderWireKeys")
+    }
+}
+
+impl std::fmt::Debug for WireMemberKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WireMemberKeys")
+    }
+}
+
+const HEADER_WIRE_CONTEXT: &[u8] = b"teagarden.header.wire.v1";
+const HEADER_WIRE_NONCE_CONTEXT: &[u8] = b"teagarden.header.wire.nonce.v1";
+/// Bound on the encrypted member's hex length.
+const MAX_HEADER_WIRE_HEX: usize = 1024;
+
+impl HeaderWireKeys {
+    fn cipher(root: &SymmetricKey) -> Result<XChaCha20Poly1305> {
+        let key = crate::crypto::kdf::hkdf_derive(root, HEADER_WIRE_CONTEXT)?;
+        XChaCha20Poly1305::new_from_slice(key.as_bytes())
+            .map_err(|e| CoreError::Encryption(e.to_string()))
+    }
+
+    fn aad(volume_id: Uuid) -> Vec<u8> {
+        let mut aad = HEADER_WIRE_CONTEXT.to_vec();
+        aad.extend_from_slice(volume_id.as_bytes());
+        aad
+    }
+
+    /// Encrypt `keys` for the header of `volume_id`. Deterministic: the nonce
+    /// is a keyed hash of the plaintext, so a header rebuilt from the same
+    /// state is byte-identical (pending-header retries depend on that), and
+    /// equal members reveal only that they are equal.
+    pub fn seal(keys: &WireMemberKeys, root: &SymmetricKey, volume_id: Uuid) -> Result<Self> {
+        let mut plain = Vec::with_capacity(97);
+        plain.extend_from_slice(&keys.volume);
+        plain.extend_from_slice(&keys.password);
+        match keys.recovery {
+            Some(recovery) => {
+                plain.push(1);
+                plain.extend_from_slice(&recovery);
+            }
+            None => plain.push(0),
+        }
+        let nonce_key = crate::crypto::kdf::hkdf_derive(root, HEADER_WIRE_NONCE_CONTEXT)?;
+        let mut hasher = ::blake3::Hasher::new_keyed(nonce_key.as_bytes());
+        hasher.update(&plain);
+        hasher.update(volume_id.as_bytes());
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&hasher.finalize().as_bytes()[..24]);
+        let sealed = Self::cipher(root)?
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &plain,
+                    aad: &Self::aad(volume_id),
+                },
+            )
+            .map_err(|e| CoreError::Encryption(e.to_string()));
+        use zeroize::Zeroize as _;
+        plain.zeroize();
+        let mut wire = nonce.to_vec();
+        wire.extend_from_slice(&sealed?);
+        Ok(Self {
+            sealed: hex::encode(wire),
+        })
+    }
+
+    /// Decrypt the keys with the volume's hierarchy root.
+    pub fn open(&self, root: &SymmetricKey, volume_id: Uuid) -> Result<WireMemberKeys> {
+        self.check_format()?;
+        let wire = hex::decode(&self.sealed)
+            .map_err(|e| CoreError::Manifest(format!("header wire member: {e}")))?;
+        let mut plain = zeroize::Zeroizing::new(
+            Self::cipher(root)?
+                .decrypt(
+                    XNonce::from_slice(&wire[..24]),
+                    chacha20poly1305::aead::Payload {
+                        msg: &wire[24..],
+                        aad: &Self::aad(volume_id),
+                    },
+                )
+                .map_err(|_| {
+                    CoreError::Manifest("header wire member does not open for this volume".into())
+                })?,
+        );
+        let recovery = match (plain.len(), plain.get(64)) {
+            (65, Some(0)) => None,
+            (97, Some(1)) => Some(plain[65..97].try_into().expect("32 bytes")),
+            _ => return Err(CoreError::Manifest("malformed header wire member".into())),
+        };
+        let keys = WireMemberKeys {
+            volume: plain[..32].try_into().expect("32 bytes"),
+            password: plain[32..64].try_into().expect("32 bytes"),
+            recovery,
+        };
+        use zeroize::Zeroize as _;
+        plain.zeroize();
+        Ok(keys)
+    }
+
+    /// Shape check that needs no key: lowercase hex of a bounded ciphertext.
+    pub fn check_format(&self) -> Result<()> {
+        let len = self.sealed.len();
+        if !len.is_multiple_of(2)
+            || !(2 * (24 + 65 + 16)..=MAX_HEADER_WIRE_HEX).contains(&len)
+            || !self
+                .sealed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(CoreError::Manifest(
+                "header wire member must be bounded lowercase hex".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl HeaderDocument {
@@ -665,6 +815,16 @@ impl HeaderDocument {
                 .generation_cutoffs
                 .iter()
                 .any(|(generation, cutoff)| self.generation_cutoffs.get(generation) != Some(cutoff))
+            // Once sealed, a volume stays sealed: the member is carried
+            // forward byte for byte, except across a root rotation. A rotation
+            // raises the key generation, re-encrypts the member under the new
+            // root and replaces the password and recovery openers; it is the
+            // only revision allowed to change the member, and it may not drop it.
+            || previous.wire.as_ref().is_some_and(|wire| {
+                self.wire.as_ref() != Some(wire)
+                    && (self.wire.is_none()
+                        || self.key_generation.unwrap_or(0) <= previous.key_generation.unwrap_or(0))
+            })
         {
             return Err(CoreError::Manifest(
                 "owner policy rollback or changed immutable cutoff; retaining the observed policy"
@@ -882,11 +1042,15 @@ impl HeaderDocument {
                 || !self.revoked_device_ids.is_empty()
                 || !self.revoked_account_bindings.is_empty()
                 || self.rotation_state.is_some()
-                || self.generation_boundary_message_id.is_some())
+                || self.generation_boundary_message_id.is_some()
+                || self.wire.is_some())
         {
             return Err(CoreError::Serialization(
                 "TGHD1 cannot carry TGHD2 fields".into(),
             ));
+        }
+        if let Some(wire) = &self.wire {
+            wire.check_format()?;
         }
         if self.format == 2 {
             let key = self
@@ -955,6 +1119,7 @@ impl HeaderDocument {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
         }
     }
 }
@@ -2598,6 +2763,117 @@ mod vector_fixture {
             include_str!("sdo_password_block_vector.fixture"),
             "synthetic password/header/block/manifest fixture changed"
         );
+    }
+}
+
+#[cfg(test)]
+mod header_wire_member_tests {
+    use super::*;
+
+    /// Known answer: successors carry the member byte for byte, so its
+    /// format must not drift.
+    #[test]
+    fn header_wire_member_known_answer() {
+        let keys = WireMemberKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        };
+        let member = HeaderWireKeys::seal(
+            &keys,
+            &SymmetricKey::from_bytes([4; 32]),
+            Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        assert_eq!(member.sealed, KAT_MEMBER);
+    }
+    const KAT_MEMBER: &str = "029522512a915e7ccadc0b19fcba1b4496d9083c38cccbd87e53473347c766c2f417de3afcb963bb88e9a2305854aaa3c5a7043011e597652cfbde7cc957e06d26a4b8ffea0edcc5a668ef8c9a1d826a15a9f325ad2bbae40ec928ce2c2176eddd5bd511d913ab8c14";
+
+    #[test]
+    fn header_wire_member_is_encrypted_bound_and_never_changes() {
+        let root = SymmetricKey::from_bytes([4; 32]);
+        let volume_id = Uuid::from_bytes([3; 16]);
+        let keys = WireMemberKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: Some([5; 32]),
+        };
+        let member = HeaderWireKeys::seal(&keys, &root, volume_id).unwrap();
+        member.check_format().unwrap();
+        for secret in [[1u8; 32], [2; 32], [5; 32]] {
+            assert!(!member.sealed.contains(&hex::encode(secret)));
+        }
+        let opened = member.open(&root, volume_id).unwrap();
+        assert_eq!(
+            (opened.volume, opened.password, opened.recovery),
+            ([1; 32], [2; 32], Some([5; 32]))
+        );
+        assert!(member
+            .open(&SymmetricKey::from_bytes([6; 32]), volume_id)
+            .is_err());
+        assert!(member.open(&root, Uuid::from_bytes([7; 16])).is_err());
+        let mut tampered = member.clone();
+        let last = if tampered.sealed.ends_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        let end = tampered.sealed.len() - 1;
+        tampered.sealed.replace_range(end.., last);
+        assert!(tampered.open(&root, volume_id).is_err());
+        assert!(HeaderWireKeys {
+            sealed: "AB".repeat(60)
+        }
+        .check_format()
+        .is_err());
+        assert!(HeaderWireKeys {
+            sealed: "ab".repeat(600)
+        }
+        .check_format()
+        .is_err());
+
+        let mut previous = HeaderDocument::test_fixture();
+        previous.wire = Some(member.clone());
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.require_policy_successor(&previous).unwrap();
+        let mut dropped = next.clone();
+        dropped.wire = None;
+        assert!(dropped.require_policy_successor(&previous).is_err());
+        // Sealing the same keys again gives the same member; other keys do not.
+        assert_eq!(
+            HeaderWireKeys::seal(&keys, &root, volume_id).unwrap(),
+            member
+        );
+        let mut resealed = next.clone();
+        let other = WireMemberKeys {
+            volume: [9; 32],
+            ..keys.clone()
+        };
+        resealed.wire = Some(HeaderWireKeys::seal(&other, &root, volume_id).unwrap());
+        assert!(resealed.require_policy_successor(&previous).is_err());
+        // A rotation (higher key generation) may replace the member under the
+        // new root, but still may not drop it.
+        let mut rotated = resealed.clone();
+        rotated.key_generation = Some(previous.key_generation.unwrap_or(0) + 1);
+        rotated.require_policy_successor(&previous).unwrap();
+        let mut rotated_without = rotated.clone();
+        rotated_without.wire = None;
+        assert!(rotated_without.require_policy_successor(&previous).is_err());
+        // Equal or lower generations never change it.
+        let mut same_generation = resealed.clone();
+        same_generation.key_generation = previous.key_generation;
+        assert!(same_generation.require_policy_successor(&previous).is_err());
+        let mut unsealed = previous.clone();
+        unsealed.wire = None;
+        next.require_policy_successor(&unsealed).unwrap();
+
+        // TGHD1 cannot carry the member.
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        assert_eq!(previous.format, 1);
+        assert!(previous.encode(&integrity).is_err());
+        previous.wire = None;
+        previous.encode(&integrity).unwrap();
     }
 }
 

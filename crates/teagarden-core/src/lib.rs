@@ -28,3 +28,5 @@ pub mod sentence;
 pub mod snapshot;
 /// Volume management: key/epoch lifecycle, lockout, and the volume manager.
 pub mod volume;
+/// Opaque wire seal applied to every document stored in Telegram.
+pub mod wire;

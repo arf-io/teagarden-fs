@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+- Every document a volume sends to Telegram is sealed and named with a random
+  UUID. Telegram no longer sees `teagarden-*.tgh`/`.tgf`/`.tgk` names, format
+  magics, the volume UUID, group and topic ids, salt, KDF cost, slot labels,
+  owner key or header JSON. See docs/OBJECT_FORMAT.md ("Wire seal") and
+  docs/design/TDD-wire-seal.md.
+- Transports refuse to upload a plaintext header, file object or handoff when
+  no wire-seal keys are installed.
+- New `teagarden volume seal` for volumes created with 1.0.0: run it on the
+  owner's computer (password, and the recovery sentence for key-protected
+  volumes), then on every other computer. Mount refuses a volume that has no
+  wire-seal keys on the computer and names this command. Documents uploaded
+  by 1.0.0 stay in Telegram unchanged until deleted.
+- `teagarden decrypt` opens documents saved straight from Telegram. With a
+  password it needs the volume's `--volume GROUP_ID:TOPIC_ID` (or a volume
+  attached on the computer); a recovery or exported-root sentence needs
+  nothing more.
+- The supported new-save plaintext maxima are 16,528 bytes smaller to make
+  room for the seal and its padding: 2,092,843,656 bytes on ordinary accounts
+  and 4,189,963,656 bytes with Premium.
+- Every sealed document is randomly padded at both ends to a size drawn from
+  a fixed grid of buckets (64 KiB, then each edge an eighth larger), so its
+  size shows only its bucket: every small document goes out as 64 to 72 KiB.
+  The inner length is authenticated. Documents go up as
+  `application/octet-stream`.
+- 1.0.0 cannot read sealed documents: upgrade every computer before sealing a
+  shared volume.
+- An upload that 1.0.0 left partly sent starts over sealed instead of
+  resuming; its earlier parts were plaintext.
+- Republish, revert, restore-version, slot changes and device revocation
+  refuse before any local change on a computer without the volume's
+  wire-seal keys (on a 1.0.0 volume: until `teagarden volume seal` has run);
+  restore opens sealed snapshots.
+- Header discovery skips topic documents that are not valid headers instead of
+  failing.
+- With the experimental `key-rotation` build, a root rotation or device
+  revocation carries the wire-seal keys across: the volume key is kept (so
+  documents sealed before still open), the password and recovery openers are
+  recomputed from the new password and the new recovery sentence, the rotated
+  header carries the keys under the new root, and a computer that adopts the
+  rotation stores them under its new wrapping key. A fresh attach with the new
+  password or the new sentence finds the rotated headers, and uploads after a
+  rotation are sealed instead of refused. A rotated header may replace the
+  header's `wire` member only at a higher key generation.
+
 ## 1.0.0
 
 TeaGarden provides a personal encrypted filesystem backed by the user's own

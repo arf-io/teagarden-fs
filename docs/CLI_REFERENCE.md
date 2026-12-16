@@ -171,6 +171,7 @@ Usage: teagarden volume [OPTIONS] <COMMAND>
 Commands:
   create           Create a new encrypted volume, stored as its own topic in your private Telegram storage group
   attach           Attach this computer to an existing Telegram forum topic
+  seal             Seal what a volume sends to Telegram (volumes created with 1.0.0)
   mount            Mount a volume at the given path, or at the teagarden.fstab mountpoint if omitted
   unmount          Unmount a mounted volume
   restore          Legacy-only: restore a block volume's metadata DB from its latest Telegram snapshot
@@ -224,6 +225,33 @@ Options:
       --recovery-file <PATH>    Unlock with the current recovery sentence from this file
       --owner-public-key <HEX>  Owner public key copied from the creating computer (required for TGHD2)
   -h, --help                    Print help
+```
+
+### teagarden volume seal
+
+```text
+Seal what a volume sends to Telegram (volumes created with 1.0.0).
+
+On the owner's computer this gives the volume its wire-seal keys and publishes them in the sealed header; on any other computer it fetches them. A key-protected volume is sealed with both its password and its recovery sentence.
+
+Usage: teagarden volume seal [OPTIONS] <VOLUME>
+
+Arguments:
+  <VOLUME>
+          Volume display name or UUID (prefix match accepted)
+
+Options:
+      --password-file <PATH>
+          Read the volume password from a file instead of prompting
+
+  -v, --verbose
+          Enable verbose logging (sets RUST_LOG=debug)
+
+      --recovery-file <PATH>
+          Read the recovery sentence from this file
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ### teagarden volume mount
@@ -1268,5 +1296,6 @@ Options:
       --file-id <UUID>                 Show only this file's version history by permanent UUID
       --owner-public-key <HEX>         Enforce a previously established owner public key during recovery
       --include-unverified             Recover objects with missing owner source provenance and label them UNVERIFIED
+      --volume <GROUP_ID:TOPIC_ID>     The volume's Telegram group and topic (GROUP_ID:TOPIC_ID). Opening documents downloaded straight from Telegram with a password needs them; without this flag the volumes attached on this computer are tried. A recovery or exported-root sentence does not need them
   -h, --help                           Print help
 ```

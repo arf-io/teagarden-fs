@@ -7,6 +7,68 @@ the 16 raw UUID bytes in network byte order. JSON is UTF-8. Readers must reject
 unknown versions, unknown JSON members, duplicate members, trailing bytes, and
 lengths that do not exactly match the input.
 
+## Wire seal
+
+Every document a volume uploads to Telegram is sealed, and its Telegram
+filename is a random UUIDv4 with no extension. The formats below describe the
+inner document; on the wire each one is wrapped as:
+
+| Offset | Length | Meaning |
+| ---: | ---: | --- |
+| 0 | 24 | nonce: keyed BLAKE3(WK, `nonce` ‖ seed), first 24 bytes |
+| 24 | 8 | check: keyed BLAKE3(WK, `check` ‖ nonce), first 8 bytes |
+| 32 | 32 | WK XOR keyed BLAKE3(P, `password` ‖ nonce) |
+| 64 | 32 | WK XOR keyed BLAKE3(S, `recovery` ‖ nonce), or derived filler |
+| 96 | 32 | WK XOR keyed BLAKE3(T, `root` ‖ nonce) |
+| 128 | 16 | inner length N (8 bytes, little-endian) and its 8-byte tag, encrypted |
+| 144 | F | front padding, encrypted zeros |
+| 144 + F | N | inner document, encrypted |
+| 144 + F + N | B | back padding, encrypted zeros |
+
+Everything from offset 128 is XORed with XChaCha20(BLAKE3 derive_key(stream
+context, WK), nonce), starting at keystream offset 0. The tag is the first 8
+bytes of keyed BLAKE3(keyed BLAKE3(WK, `length` ‖ nonce), N as 8 bytes
+little-endian); a reader rejects a document whose tag does not match. With
+`pad = keyed BLAKE3(WK, "pad" ‖ nonce)`, `F` is the first 8 bytes of `pad`
+(little-endian) modulo 16384. The total size is drawn from a size bucket:
+the edges are `e0 = 65536` and `e(k+1) = e(k) + floor(e(k) / 8)`, the bucket
+is the first `[e(k), e(k+1))` with `e(k) >= N + 144 + 16384`, and the total
+is `e(k) + (next 8 bytes of pad, little-endian, mod (e(k+1) - e(k)))`. If
+the transport's limit (2,097,152,000 bytes, 4,194,304,000 with Premium,
+52,428,800 through the Bot API) falls inside the bucket, the bucket ends at
+the limit; if it falls below the bucket, the range is from the unpadded size
+`144 + F + N` to the limit. `B` is the total minus `144 + F + N`. A reader
+that has opened the prefix knows `F` and reads inner byte `i` at offset
+`144 + F + i`.
+
+WK is the volume's random 32-byte wire key. P is derived from the volume
+password with Argon2id (256 MiB, 4 passes, 4 lanes) over a salt derived from the
+Telegram group and topic ids; S from the 32 bytes a recovery-slot sentence
+decodes to; T from the 32-byte hierarchy root (also what an exported-root
+sentence decodes to). A reader tries WK, then each opener it holds: an opener
+recovers a candidate WK from its wrap, which is accepted when it reproduces the
+check. Documents no installed key opens are read as they are, so documents
+uploaded before sealing remain readable. The seal adds no authentication; the
+inner formats authenticate themselves. Derivation contexts and the exact
+construction are in `crates/teagarden-core/src/wire.rs`; the design is in
+[design/TDD-wire-seal.md](design/TDD-wire-seal.md).
+
+A sealed TGHD2 header carries the wire keys every writer needs in an optional
+`wire` member, `{"sealed": HEX}`. `HEX` is lowercase hexadecimal of a 24-byte
+nonce followed by the XChaCha20-Poly1305 encryption of WK ‖ P ‖ `00`, or
+WK ‖ P ‖ `01` ‖ S's opener key for a key-protected volume with a recovery slot.
+The key is HKDF-SHA256 of the hierarchy root with info
+`teagarden.header.wire.v1`; the associated data is that context followed by
+the 16 raw volume UUID bytes. The nonce is the first 24 bytes of keyed BLAKE3
+over the plaintext and the volume UUID bytes, keyed with HKDF-SHA256 of the
+hierarchy root with info `teagarden.header.wire.nonce.v1`, so the same keys
+always give the same member. The header, and every copy of it in TGFE
+envelopes and exports, therefore reveals the wire keys only to someone who can
+unlock the volume. TGHD1 must not carry `wire`. Once a revision carries
+`wire`, every later revision must carry the identical member, except that a
+revision with a higher key generation (a root rotation, `key-rotation` builds)
+may replace it with a member sealed under the new root, and may not drop it.
+
 ## TGHD volume header
 
 ### TGHD format 1 (legacy)
@@ -129,11 +191,12 @@ last segment, otherwise 0). This binds order, count, finality, and version.
 `content_sha256` authenticates the complete reconstructed plaintext in addition
 to each segment's AEAD tag.
 
-The supported new-save plaintext maximum is 2,092,860,184 bytes for ordinary
-accounts and 4,189,980,184 bytes for Premium accounts. The corresponding wire
+The supported new-save plaintext maximum is 2,092,843,656 bytes for ordinary
+accounts and 4,189,963,656 bytes for Premium accounts. The corresponding wire
 caps are 2,097,152,000 and 4,194,304,000 bytes. The plaintext bound reserves
 65,536 bytes for the complete TGFV3 header, 4,194,344 bytes for TGFE
-JSON, framing and MAC, and a 16-byte tag per 1,048,576-byte segment. At each
+JSON, framing and MAC, 128 bytes for the wire seal (see "Wire seal" below),
+and a 16-byte tag per 1,048,576-byte segment. At each
 maximum the reserved wire bound equals the transport cap; one additional
 plaintext byte exceeds it. Premium status is checked before upload. Paths are at most 4096 bytes and 256
 components; absolute, empty, dot, dot-dot, and NUL components are rejected.

@@ -6832,6 +6832,21 @@ impl Filesystem for CryptFs {
 
 #[cfg(test)]
 mod tests {
+    /// A mock transport with wire-seal keys installed, as every mount has:
+    /// uploads are sealed and UUID-named, reads open them.
+    fn sealed_mock() -> teagarden_telegram::mock::MockTransport {
+        use teagarden_telegram::client::BlockTransport as _;
+        let mock = teagarden_telegram::mock::MockTransport::new();
+        mock.install_wire_keys(teagarden_core::wire::WireKeys::new(
+            Some([0x11; 32]),
+            Some([0x22; 32]),
+            None,
+            Some([0x33; 32]),
+        ))
+        .expect("install test wire keys");
+        mock
+    }
+
     use super::*;
 
     #[test]
@@ -6900,7 +6915,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -6934,7 +6949,7 @@ mod tests {
             .expect("file version persists");
 
         assert_eq!(transport.message_count(), 1, "one complete file object");
-        let wire = transport.get_raw(1).expect("single upload is TGFV");
+        let wire = transport.get_document(1).expect("single upload is TGFV");
         assert_eq!(&wire[..4], b"TGFV");
         assert_eq!(u16::from_le_bytes(wire[4..6].try_into().unwrap()), 3);
         let object =
@@ -6964,7 +6979,7 @@ mod tests {
             .unwrap();
         fs.commit_sdo_version(&pending).unwrap();
 
-        let wire = transport.get_raw(pending.stored.message_id).unwrap();
+        let wire = transport.get_document(pending.stored.message_id).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -6988,7 +7003,7 @@ mod tests {
 
         fs.rmdir_impl(0, 1, OsStr::new("empty")).unwrap();
 
-        let wire = transport.get_raw(1).unwrap();
+        let wire = transport.get_document(1).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7022,7 +7037,7 @@ mod tests {
 
         let records: Vec<_> = (1..=6)
             .map(|id| {
-                let wire = transport.get_raw(id).unwrap();
+                let wire = transport.get_document(id).unwrap();
                 teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                     .unwrap()
                     .metadata
@@ -7054,7 +7069,7 @@ mod tests {
         fs.publish_sdo_device_announcement("workstation", 7654321, Some(4567))
             .unwrap();
 
-        let wire = transport.get_raw(1).unwrap();
+        let wire = transport.get_document(1).unwrap();
         assert_eq!(wire.get(..4), Some(b"TGFV".as_slice()));
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
@@ -7078,7 +7093,7 @@ mod tests {
         );
         fs.publish_sdo_device_announcement("workstation", 7654321, Some(8910))
             .unwrap();
-        let wire = transport.get_raw(2).unwrap();
+        let wire = transport.get_document(2).unwrap();
         let renewed =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7103,7 +7118,7 @@ mod tests {
         );
         fs.publish_sdo_device_announcement("workstation", 7654322, None)
             .unwrap();
-        let wire = transport.get_raw(3).unwrap();
+        let wire = transport.get_document(3).unwrap();
         let changed =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7279,7 +7294,7 @@ mod tests {
         fs.sdo_key_generation = 1;
         fs.flush_impl(2, fh).unwrap();
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             1,
             &key,
@@ -7461,7 +7476,7 @@ mod tests {
                 1
             );
             let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-                &transport.get_raw(1).unwrap(),
+                &transport.get_document(1).unwrap(),
                 uuid::Uuid::from_bytes([0x61; 16]),
                 0,
                 &fs.meta_key,
@@ -7506,7 +7521,7 @@ mod tests {
         drop(recovered);
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -7603,7 +7618,7 @@ mod tests {
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
         assert_eq!(transport.message_count(), 1);
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -7629,7 +7644,8 @@ mod tests {
         let path = spool.intent_path.clone();
         let version = spool.intent.metadata.version_id;
         let acknowledged = spool.intent.acknowledged.clone();
-        let parts = spool
+        // The inner document's parts; the sealed upload adds its padding.
+        let inner_parts = spool
             .intent
             .plan
             .as_ref()
@@ -7637,7 +7653,7 @@ mod tests {
             .wire_len()
             .div_ceil(512 * 1024) as usize;
         assert!(acknowledged.len() > 4);
-        assert!(acknowledged.len() < parts);
+        assert!(acknowledged.len() < inner_parts);
         let before = transport.file_upload_metrics().2;
         assert_eq!(spool.written, bytes.len() as u64);
         drop(spool);
@@ -7645,15 +7661,19 @@ mod tests {
         // Reopen the durable files, rather than retaining the in-memory progress.
         fs.handles.remove_spool(true, fh);
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert_eq!(transport.message_count(), 1);
+        // Every part of the stored (sealed, padded) document was sent exactly
+        // once across the two attempts.
+        let stored = transport.message_ids()[0];
+        let parts = (transport.get_raw(stored).unwrap().len() as u64).div_ceil(512 * 1024) as usize;
         assert_eq!(
             transport.file_upload_metrics().2 - before,
             parts - acknowledged.len(),
             "acknowledged offsets must never be sent again"
         );
-        assert_eq!(transport.message_count(), 1);
         assert!(!path.exists());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -7662,6 +7682,56 @@ mod tests {
         assert_eq!(object.metadata.version_id, version);
         assert_eq!(object.content, bytes);
         assert_eq!(std::fs::read_dir(fs.spool_root()).unwrap().count(), 0);
+    }
+
+    /// An upload left in flight by a release without the wire seal has parts
+    /// on Telegram that are plaintext. Resuming it under the seal must start
+    /// over rather than splice sealed parts onto them.
+    #[test]
+    fn an_upload_acknowledged_without_the_seal_restarts_under_it() {
+        let (mut fs, transport, _runtime) = audit_portable_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        fs.transient_spool_root = directory.path().join("spools");
+        transport.set_file_part_window(4);
+        transport.fail_file_part_once(17);
+        let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
+        let bytes = vec![0x53; 20 * 1024 * 1024];
+        fs.write_impl(2, fh, 1000, 0, &bytes).unwrap();
+        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        let held = fs.handles.spool(true, fh).unwrap();
+        let mut spool = held.lock().unwrap();
+        assert!(spool.intent.sealed);
+        assert!(!spool.intent.acknowledged.is_empty());
+        // What a 1.0.0 intent reads as: acknowledged parts, no seal.
+        spool.intent.sealed = false;
+        spool.save().unwrap();
+        let parts = spool
+            .intent
+            .plan
+            .as_ref()
+            .unwrap()
+            .wire_len()
+            .div_ceil(512 * 1024) as usize;
+        let before = transport.file_upload_metrics().2;
+        drop(spool);
+        drop(held);
+        fs.handles.remove_spool(true, fh);
+        assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert!(
+            transport.file_upload_metrics().2 - before >= parts,
+            "every part is sent again under the seal"
+        );
+        assert_eq!(transport.message_count(), 1);
+        let raw = transport.get_raw(1).unwrap();
+        assert!(!raw.windows(4).any(|w| w == b"TGFV"));
+        let object = teagarden_core::sdo::SdoFileObjectV3::decode(
+            &transport.get_document(1).unwrap(),
+            uuid::Uuid::from_bytes([0x61; 16]),
+            0,
+            &fs.meta_key,
+        )
+        .unwrap();
+        assert_eq!(object.content, bytes);
     }
 
     #[test]
@@ -8016,7 +8086,7 @@ mod tests {
         );
         assert!(fs.test_pending_get(&retry_id).unwrap().is_none());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -8028,7 +8098,7 @@ mod tests {
             retry_clock
         );
         assert_eq!(object.metadata.previous_version_id, Some(predecessor));
-        assert_eq!(transport.get_raw(2).unwrap(), exact_retry_wire);
+        assert_eq!(transport.get_document(2).unwrap(), exact_retry_wire);
     }
 
     #[test]
@@ -8185,7 +8255,7 @@ mod tests {
         fs.apply_remote_sdo_batch(vec![(30, replacement_header)], 30)
             .unwrap();
         rt.block_on(transport.delete_message(17)).unwrap();
-        assert!(transport.get_raw(17).is_none());
+        assert!(transport.get_document(17).is_none());
         assert_eq!(
             fs.sdo_version_store()
                 .get(version_id.as_bytes())
@@ -8212,7 +8282,7 @@ mod tests {
         let schema_key = SymmetricKey::from_bytes([0x42; 32]);
         let meta_key = SymmetricKey::from_bytes([0x43; 32]);
         let data_key = SymmetricKey::from_bytes([0x44; 32]);
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let conn = Connection::open(&db_path).unwrap();
         let schema = OpaqueSchema::new(schema_key.clone(), &logical_tables());
@@ -8279,7 +8349,7 @@ mod tests {
             .unwrap()
             .is_none());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &meta_key,
@@ -8553,7 +8623,7 @@ mod tests {
         // Flush succeeds in the already-mounted process; it has not been given a
         // password or recovery sentence for the new generation.
         fs.flush_impl(2, fh).unwrap();
-        let uploaded = transport.get_raw(2).unwrap();
+        let uploaded = transport.get_document(2).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&uploaded, volume_id, 1, &new_meta)
                 .unwrap();
@@ -8589,7 +8659,16 @@ mod tests {
         let start = 1024 * 1024 + 17;
         let got = fs.read_sdo_range(2, start as u64, 83).unwrap();
         assert_eq!(got, content[start..start + 83]);
-        assert_eq!(transport.bytes_served(), 1024 * 1024 + 16);
+        // The touched segment and its tag, plus the document's 128-byte seal
+        // prefix and 8-byte length field, fetched once to learn its keystream
+        // and padding. The padding itself is never fetched.
+        assert_eq!(
+            transport.bytes_served(),
+            1024 * 1024
+                + 16
+                + teagarden_core::wire::SEAL_PREFIX_LEN as u64
+                + teagarden_core::wire::LENGTH_FIELD_LEN
+        );
     }
 
     #[test]
@@ -8674,7 +8753,7 @@ mod tests {
 
         fs.persist_data(2, b"first").unwrap();
         let first = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8684,7 +8763,7 @@ mod tests {
 
         fs.persist_data(2, b"second").unwrap();
         let second = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8721,7 +8800,7 @@ mod tests {
             .unwrap();
         fs.persist_data(2, b"rename identity").unwrap();
         let first = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8743,14 +8822,14 @@ mod tests {
             transport.message_count()
         );
         let moved = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
         )
         .unwrap();
         let tombstone = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(3).unwrap(),
+            &transport.get_document(3).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8802,7 +8881,7 @@ mod tests {
             .with_transport(transport.clone());
         fresh.store().insert(&Inode::root()).unwrap();
         let messages = (1..=5)
-            .map(|id| (id, transport.get_raw(id).unwrap()))
+            .map(|id| (id, transport.get_document(id).unwrap()))
             .collect();
         fresh.apply_remote_sdo_batch(messages, 5).unwrap();
         assert!(fresh.store().lookup(1, "audit.bin").unwrap().is_none());
@@ -8903,7 +8982,7 @@ mod tests {
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let head_path = dir.path().join("journal_head.json");
@@ -8963,7 +9042,7 @@ mod tests {
 
         // 3) Fetch + decrypt the delta and replay its changeset into a fresh DB.
         let blob = transport
-            .get_raw(head.parent_msg_id)
+            .get_document(head.parent_msg_id)
             .expect("delta message present in the channel");
         let (hdr, changeset) =
             teagarden_core::volume::metadata_journal::decrypt_delta(&data_key, &blob).unwrap();
@@ -9081,7 +9160,7 @@ mod tests {
                 .unwrap();
         }
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         // Publish the base snapshot (DB-with-root) to the channel + write HEAD.
@@ -9128,7 +9207,7 @@ mod tests {
         // Rebuild from the channel alone.
         let t2 = transport.clone();
         let recovered = recover_from_head(&data_key, final_head, &db_path, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -9178,7 +9257,7 @@ mod tests {
                 .unwrap();
         }
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         // Base snapshot (DB-with-root) + HEAD.
@@ -9243,7 +9322,7 @@ mod tests {
         // Rebuild from the channel alone.
         let t2 = transport.clone();
         recover_from_head(&data_key, final_head, &db_path, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -9332,7 +9411,7 @@ mod tests {
             c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
 
-        let tx = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let tx = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let base = encrypt_snapshot(&data, 1, &std::fs::read(&db).unwrap()).unwrap();
         let base_msg = rt.block_on(tx.sync_metadata(&base)).unwrap();
@@ -9522,7 +9601,7 @@ mod tests {
 
         let t2 = tx.clone();
         recover_from_head(&data, final_head, &db, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -10213,7 +10292,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let fs = CryptFs::new(
             conn,
@@ -10436,7 +10515,7 @@ mod tests {
         assert_eq!(transport.message_count(), 1);
 
         // Transport stores ciphertext — it must not equal plaintext
-        let raw = transport.get_raw(block.message_id).unwrap();
+        let raw = transport.get_document(block.message_id).unwrap();
         assert_ne!(raw, data, "transport should hold ciphertext, not plaintext");
 
         // Round-trip via download_block returns the original plaintext
@@ -10519,7 +10598,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -10567,7 +10646,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let fs = CryptFs::new(
             conn,
@@ -10663,7 +10742,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -10813,7 +10892,9 @@ mod tests {
         let records = fs.flush_chunks_to_transport(5, &data).unwrap();
         assert_eq!(records.len(), 1);
 
-        let raw = transport.get_raw(records[0].record.message_id).unwrap();
+        let raw = transport
+            .get_document(records[0].record.message_id)
+            .unwrap();
         assert_ne!(raw, data, "stored bytes must be encrypted, not plaintext");
     }
 
@@ -11544,7 +11625,7 @@ mod journal_chain_tests {
                 Some((real, served)) if id == real => served,
                 _ => id,
             };
-            mock.get_raw(id)
+            mock.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("{id} gone")))
         })
     }
@@ -11576,7 +11657,7 @@ mod journal_chain_tests {
         );
         let orphan = (0..100_000)
             .rev()
-            .find(|i| mock.get_raw(*i).is_some())
+            .find(|i| mock.get_document(*i).is_some())
             .unwrap();
         let g = Inode::new_file(new_ino, 1, "notes.txt".into(), 0o644, 1000, 1000);
         fs.journaled_txn(|| fs.store().insert(&g).map_err(|_| libc::EIO))

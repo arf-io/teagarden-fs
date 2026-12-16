@@ -1,0 +1,126 @@
+# HANDOFF: traffic shape (wire seal and what still identified the app)
+
+Updated 2026-12-15. Worktree `/Users/hedon/teagarden-fs-wt/claude-20261215-0955`.
+Every branch below is pushed to GitHub (`origin`, arf-io/teagarden-fs) and to
+the forge (`claude-forge:hedon/tgcryptfs.git`, always with
+`--no-follow-tags`), except where marked.
+
+## Request
+
+1. Every document sent to Telegram is named with a UUID and carries nothing
+   readable: the wire seal on `fix/opaque-wire-objects`.
+2. Operator follow-up on 15 December 2026:
+   - push to git.arf.io and its CI;
+   - give the refusals in republish, revert, restore-version and revocation
+     their own tests;
+   - remove what still identified the app: sizes, MIME type, client
+     identity, group names and descriptions, bot titles and names, polling,
+     one topic per volume.
+
+## Branches and merge order
+
+Merge `fix/opaque-wire-objects` first. The feature branches each contain it
+and can follow in any order. They conflict only on neighbouring
+CHANGELOG.md and `crates/teagarden-telegram/src/mock.rs` additions; keep
+both sides. `feat/multi-topic` contains all of them and goes last.
+
+| Branch | What it does | Design |
+|---|---|---|
+| `fix/opaque-wire-objects` | Wire seal. Refusal tests for every publishing command. Sizes drawn from fixed buckets (64 KiB, then each edge plus an eighth). Authenticated 16-byte length field. `application/octet-stream`. Transport read hardening. Seal keys carried across a root rotation (`key-rotation` build). | TDD-wire-seal, TDD-traffic-shape §1–2 |
+| `feat/push-updates` | Watcher wakes on Telegram's pushed updates. Random 3–9 min re-read, or 30–90 s after a re-read finds documents no push announced. Update stream drained, including after an interactive login. Channel ids normalised. | TDD-traffic-shape §6 |
+| `feat/device-seal` | Block-device segments, heads and checkpoints sealed and padded with keys from the device root. Checked sealed tail reads. `p3_device_e2e` seals too. | TDD-traffic-shape §7, BLOCK_DEVICE |
+| `feat/client-identity` | Per-installation `ConnectionParams` profile (`client-profile.json`) instead of grammers' defaults. Random bot admin titles and `setMyName` display names. Username warnings. | TDD-traffic-shape §3 |
+| `feat/group-shape` | Group titles from nine templates, with no hex suffix. Random topic icon colour. Encrypted 17-byte note carried in English-looking sentences in the group's about text. `teagarden group description`. Atomic `group.json`. | TDD-traffic-shape §4 |
+| `feat/multi-topic` | One to three extra topics per volume. Uploads spread over them; reads merge them. See the notes below. | TDD-traffic-shape §6 "Several topics" |
+
+## Validation (mock transports; no live Telegram)
+
+- `check/traffic-shape-combined-3` (local only) is the four feature branches
+  merged together, including the rotation fix:
+  - `cargo test --workspace --all-targets --features teagarden-telegram/test-util`:
+    1537 passed, 0 failed;
+  - the same with `key-rotation`: 1573 passed, 0 failed;
+  - clippy `-D warnings` for both feature sets: clean;
+  - `cargo fmt --check`: clean.
+- Fix branch alone, at ebbfc94: default 1458 passed, 0 failed; with
+  `key-rotation`, 1494 passed, 0 failed.
+- Mutation checks each failed their test with the fix removed:
+  - the refusal guards;
+  - every rotation seal step (list in the rotation commit messages);
+  - the missed-push short re-read;
+  - the slow idle re-read (150 reads in 10 min with the old 4 s timer).
+- `feat/multi-topic`: see that branch's HANDOFF and its commits.
+
+## Next actions, in order
+
+1. Operator: re-register the forge runner. `forgejo-runner-ci` (container
+   124151201 on demonic) was seen logging "unregistered runner", so every
+   forge run waits. It needs a Forgejo admin registration token. The agent
+   account cannot read container state (`pct` needs root).
+2. Operator: create `hedon/teagarden-fs` on git.arf.io, where push-to-create
+   is off, or name the repository to use. The branches are in
+   `hedon/tgcryptfs` for now, whose own history is unrelated.
+3. Operator: create `integration` from `main` on GitHub. Then open the PRs
+   in merge order:
+   ```
+   gh pr create --base integration --head fix/opaque-wire-objects
+   gh pr create --base integration --head feat/push-updates
+   ```
+   Do the same for the other branches. No PR is open and nothing is merged.
+4. Live Telegram test. Not done.
+   - Create a volume, attach on a second computer, mount on both, write.
+   - Check that a push wakes the other mount within seconds.
+   - In a Telegram client, check:
+     - document names, sizes and MIME type;
+     - the session-list entry;
+     - the group title and about text;
+     - bot titles and names;
+     - the topics.
+   - `dev create`, write, and read back.
+5. Not built:
+   - BotFather automation for creating bots;
+   - `volume add-topic`;
+   - a retired-topics header member (an admin deleting an extra topic stops
+     reads of the set);
+   - a `keyslot enroll` for passwords (it would need the bootstrap described
+     in TDD-wire-seal "Known limitations").
+
+## Operator decisions and facts
+
+- The operator deleted the old plaintext documents on 15 December 2026.
+  1.0.0 volumes whose documents are gone cannot be attached, sealed or
+  restored from Telegram; only their local directories hold data.
+- MIME type: `application/octet-stream`, the type ordinary clients send for
+  a file they cannot classify. An empty type was distinctive, and naming a
+  false type would invite previews and invite checks against the bytes.
+- The application name in Telegram's session list comes from the api_id
+  registered at my.telegram.org. Only the account owner can change it.
+- Open: whether unopenable documents posted after sealing should be treated
+  as foreign (the seal cutoff in TDD-wire-seal).
+
+## Gotchas
+
+- Build caches:
+  - use `CARGO_TARGET_DIR=$HOME/.cache/teagarden-target-<name>` (off the NFS
+    pool);
+  - the disk is about 96% full;
+  - one full-workspace run takes about 15 minutes per feature set.
+- CI runs the whole suite with `--features key-rotation` as well. Run both.
+- `teagarden-telegram`'s `sdo_enumeration` test needs `--features test-util`.
+- Push with `--no-follow-tags`: `push.followTags=true` once pushed `v1.0.0`
+  to the forge, and that tag had to be deleted.
+- Mock transport helpers:
+  - `uploaded_filenames()` returns wire (UUID) names, and
+    `uploaded_labels()` the caller's labels;
+  - `get_raw` returns sealed bytes, and `get_document` opened bytes;
+  - `message_ids()` lists stored messages;
+  - `push_topic_message()` simulates a pushed update;
+  - faking a 1.0.0 upload needs `allow_plaintext_uploads(true)` or
+    `put_document`.
+- A test that counts upload parts must count the stored (sealed, padded)
+  document, not the inner size.
+- Header members must be deterministic: a pending header revision is
+  retried only when its bytes are unchanged.
+- The `tdd_needs_sdd.py` hook strips a leading `../` from `Solution-Design:`.
+  Use a repo-root-relative path.
+- No Asana tools were connected in these sessions, so no Asana task exists.

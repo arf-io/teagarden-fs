@@ -37,7 +37,7 @@ sentence or hardware factors.
 way in, and names `teagarden key export` and `volume create --key-protection`.
 
 Each file version is one Telegram document. The supported new-save plaintext maximum is
-2,092,860,184 bytes on ordinary accounts or 4,189,980,184 bytes with Premium. Each revision is a new object
+2,092,843,656 bytes on ordinary accounts or 4,189,963,656 bytes with Premium. Each revision is a new object
 linked in encrypted metadata; earlier messages remain unchanged.
 
 ### Local state
@@ -95,6 +95,27 @@ directory is left untouched if the header cannot be authenticated.
 
 Back up `owner-signing.key` separately. This mode-0600 file holds the owner
 signing key; the volume password does not protect it.
+
+### Sealing a volume made with 1.0.0
+
+Everything a volume sends to Telegram is sealed and named with a random UUID
+(see [SECURITY_MODEL.md](SECURITY_MODEL.md)). A new volume is sealed from the
+start, and attaching it stores its wire-seal keys on the new computer. A volume
+created with 1.0.0 has no wire-seal keys, and mount refuses it until it is
+sealed:
+
+```bash
+# On the owner's computer (the one holding owner-signing.key), unmounted:
+teagarden volume seal personal --password-file ~/volume-password.txt
+# A key-protected volume is sealed with its recovery sentence as well:
+teagarden volume seal personal --password-file ~/volume-password.txt --recovery-file ~/recovery-sentence.txt
+# Then on every other computer that uses the volume:
+teagarden volume seal personal
+```
+
+Upgrade every computer first: 1.0.0 cannot read sealed documents. Sealing does
+not change documents already in Telegram; those keep their old plaintext names
+and framing until they are deleted.
 
 ## Device revocation
 
@@ -189,7 +210,7 @@ time to appear on other computers.
 Ordinary writes use an encrypted on-disk spool. Renaming an open file saves any
 pending changes before moving it, which can add a version to the file's history.
 The supported new-save plaintext maximum is
-2,092,860,184 bytes on ordinary accounts or 4,189,980,184 bytes with Premium. Hard links are unsupported and symbolic link creation is
+2,092,843,656 bytes on ordinary accounts or 4,189,963,656 bytes with Premium. Hard links are unsupported and symbolic link creation is
 refused with `ENOTSUP`. If a killed process leaves a stale mount, run `volume
 unmount` on the mount point and mount again. `--allow-other` requires the FUSE
 configuration described in [Supported platforms](SUPPORTED_PLATFORMS.md#linux).
@@ -313,6 +334,9 @@ topic, credential and owner public key, as shown above. For a downloaded
 self-describing file, `teagarden decrypt FILE --password-file PASSWORD_FILE`
 recovers it independently; `--recovery-file` accepts a recovery-slot sentence or
 an exported hierarchy-root sentence, including for key-protected volumes.
+Documents saved straight from Telegram are sealed: with a password, also pass
+the volume's `--volume GROUP_ID:TOPIC_ID` (volumes attached on the computer are
+tried without it); a recovery or exported-root sentence opens them on its own.
 Directory decrypt restores files and explicit visible empty directories, including
 nested empty directories, directory modes and modification times. It applies
 directory attributes after children; deleted directories remain deleted and

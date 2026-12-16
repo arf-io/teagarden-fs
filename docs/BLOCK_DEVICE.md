@@ -274,9 +274,10 @@ is not a backup.
 - **Traffic shape is visible.** Telegram sees when and how much you write. Every
   segment is padded to the full segment size, and checkpoints are padded to a
   multiple of 4 KiB, so individual write sizes are not visible.
-- **Upload names.** Segments and checkpoints are uploaded under 12 random hex
-  characters with no extension. The name carries no segment id or role and is
-  never read back (documents are fetched by message id).
+- **Upload names.** Segments and checkpoints are uploaded under a random UUID
+  with no extension, like every other TeaGarden document. The name carries no
+  segment id or role and is never read back (documents are fetched by message
+  id).
 
 For the exact formats, see [FORMAT.md](FORMAT.md). For the cryptography, see
 [SECURITY_MODEL.md](SECURITY_MODEL.md).

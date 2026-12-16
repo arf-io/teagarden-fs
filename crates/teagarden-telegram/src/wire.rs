@@ -1,0 +1,755 @@
+//! What every transport sends: a random UUID as the document name and, once a
+//! volume's keys are installed, sealed bytes (see `teagarden_core::wire`).
+//!
+//! Callers keep passing a descriptive label to the upload methods (tests use it
+//! to gate and find uploads); no transport ever sends it. Readers keep working
+//! on inner-document offsets: a transport with keys installed opens sealed
+//! documents on download, including byte ranges, and passes legacy plaintext
+//! documents through unchanged so existing volumes stay readable.
+//!
+//! A transport without keys refuses to upload anything that starts with a
+//! plaintext inner format (TGHD, TGFV, TGKU). A command path that forgets to
+//! install keys therefore fails instead of publishing cleartext.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{self, Read};
+use std::sync::{Arc, Mutex, RwLock};
+
+use teagarden_core::wire::{
+    self, WireKeys, WireLayout, WireStream, LENGTH_FIELD_LEN, MAX_FRONT_PAD, SEAL_PREFIX_LEN,
+};
+
+use crate::error::{Result, TelegramError};
+use crate::transfer::UploadSource;
+
+/// MIME type of every uploaded document: what Telegram's apps send for a file
+/// whose type they do not recognise.
+pub const DOCUMENT_MIME_TYPE: &str = "application/octet-stream";
+
+/// Largest document the Bot API accepts through `sendDocument` (50 MB).
+pub const BOT_API_DOCUMENT_LIMIT: u64 = 50 * 1024 * 1024;
+
+/// The name every uploaded document carries on the wire: a fresh random UUID,
+/// no extension. The caller's label is never sent.
+pub fn wire_document_name() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Upper bound on remembered per-message seal classifications.
+const STREAM_CACHE_LIMIT: usize = 4096;
+
+/// What is known about one sealed message: its keystream and inner length.
+#[derive(Clone)]
+struct Opened {
+    stream: WireStream,
+    inner_len: u64,
+}
+
+/// What the start of a stored document says about it.
+enum Head {
+    /// Sealed for these keys, with a verified inner length.
+    Sealed(Opened),
+    /// Not sealed for these keys. `known` is false when the head was shorter
+    /// than a seal head, so a later, complete read may still find a seal.
+    Plain { known: bool },
+    /// The prefix opens but the length field is cut short or does not verify.
+    Damaged,
+}
+
+impl Head {
+    /// The classification to cache, if the head settles it.
+    fn cacheable(&self) -> Option<Option<Opened>> {
+        match self {
+            Head::Sealed(opened) => Some(Some(opened.clone())),
+            Head::Plain { known: true } => Some(None),
+            Head::Plain { known: false } | Head::Damaged => None,
+        }
+    }
+}
+
+/// Classify a document by the bytes at its start.
+fn open_head(keys: &WireKeys, head: &[u8]) -> Head {
+    let Some(stream) = keys.open_prefix(head) else {
+        return Head::Plain {
+            known: head.len() >= SEAL_PREFIX_LEN + LENGTH_FIELD_LEN as usize,
+        };
+    };
+    match head
+        .get(SEAL_PREFIX_LEN..)
+        .map(|field| stream.inner_len(field))
+    {
+        Some(Ok(inner_len)) => Head::Sealed(Opened { stream, inner_len }),
+        _ => Head::Damaged,
+    }
+}
+
+fn damaged() -> TelegramError {
+    TelegramError::Download(
+        "a sealed document is truncated or its length field does not verify".into(),
+    )
+}
+
+fn short_read() -> TelegramError {
+    TelegramError::Download("a sealed document returned fewer bytes than it holds".into())
+}
+
+/// Bytes at the start of a sealed document that hold the prefix, the length
+/// field and the largest front padding.
+const HEAD_LEN: u64 = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + MAX_FRONT_PAD;
+
+/// Installed seal keys plus the per-message classification cache.
+#[derive(Default)]
+pub struct WireState {
+    keys: RwLock<Option<Arc<WireKeys>>>,
+    streams: Mutex<HashMap<i64, Option<Opened>>>,
+    /// The transport's document size limit; `None` follows the user-session
+    /// limits (`wire::default_document_cap`).
+    cap: Option<u64>,
+}
+
+impl WireState {
+    /// State for a transport whose documents may not exceed `cap` bytes.
+    pub fn with_document_cap(cap: u64) -> Self {
+        Self {
+            cap: Some(cap),
+            ..Self::default()
+        }
+    }
+
+    fn cap_for(&self, inner_len: u64) -> u64 {
+        self.cap
+            .unwrap_or_else(|| wire::default_document_cap(inner_len))
+    }
+
+    /// Install (or replace) the keys for this transport's volume.
+    pub fn install(&self, keys: WireKeys) -> Result<()> {
+        if !keys.can_open() {
+            return Err(TelegramError::Upload(
+                "wire seal keys are empty; refusing to install".into(),
+            ));
+        }
+        *self.keys.write().expect("wire keys lock") = Some(Arc::new(keys));
+        self.streams.lock().expect("wire stream cache").clear();
+        Ok(())
+    }
+
+    /// The installed keys, if any.
+    pub fn keys(&self) -> Option<Arc<WireKeys>> {
+        self.keys.read().expect("wire keys lock").clone()
+    }
+
+    /// Bytes to send for an in-memory upload: sealed when keys are installed;
+    /// unchanged when none are installed and the bytes are not a plaintext
+    /// inner format; otherwise an error.
+    pub fn prepare_upload<'a>(&self, data: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+        match self.keys() {
+            Some(keys) => {
+                if !keys.can_seal() {
+                    return Err(TelegramError::Upload(
+                        "this computer has only opening keys for the volume's wire seal and \
+                         cannot publish; run `teagarden volume seal VOLUME`"
+                            .into(),
+                    ));
+                }
+                let sealed = wire::seal(&keys, data, self.cap_for(data.len() as u64))
+                    .map_err(|e| TelegramError::Upload(format!("wire seal: {e}")))?;
+                Ok(std::borrow::Cow::Owned(sealed))
+            }
+            None if wire::is_plaintext_object(data) => Err(refuse_plaintext()),
+            None => Ok(std::borrow::Cow::Borrowed(data)),
+        }
+    }
+
+    /// Wrap a streamed upload: seal it, or guard it against plaintext.
+    pub fn prepare_source<'a>(
+        &self,
+        source: &'a mut (dyn UploadSource + 'a),
+    ) -> Result<Box<dyn UploadSource + 'a>> {
+        match self.keys() {
+            Some(keys) => {
+                // Parts an earlier, unsealed attempt acknowledged are
+                // plaintext on Telegram's side: the source restarts first.
+                source
+                    .begin_sealed()
+                    .map_err(|e| TelegramError::Upload(format!("prepare sealed upload: {e}")))?;
+                let cap = self.cap_for(source.size());
+                Ok(Box::new(SealedSource::new(&keys, source, cap)?))
+            }
+            None => Ok(Box::new(GuardedSource::new(source))),
+        }
+    }
+
+    /// Open a complete downloaded document. Documents these keys do not open
+    /// (legacy plaintext, or nothing installed) are returned unchanged.
+    pub fn open_download(&self, message_id: i64, raw: Vec<u8>) -> Vec<u8> {
+        let Some(keys) = self.keys() else {
+            return raw;
+        };
+        let head = open_head(&keys, &raw);
+        if let Some(known) = head.cacheable() {
+            self.remember(message_id, known);
+        }
+        match head {
+            Head::Sealed(opened) => {
+                let start = opened.stream.inner_start();
+                let inner = start.checked_add(opened.inner_len).and_then(|end| {
+                    raw.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+                });
+                // A truncated document is returned as it is; its inner
+                // format's own authentication rejects it.
+                let Some(inner) = inner else { return raw };
+                let mut inner = inner.to_vec();
+                if opened.stream.apply(0, &mut inner).is_err() {
+                    return raw;
+                }
+                inner
+            }
+            // A damaged sealed document is returned as it is; its inner
+            // format's own authentication rejects it.
+            Head::Plain { .. } | Head::Damaged => raw,
+        }
+    }
+
+    /// Read inner bytes `[offset, offset + len)` through `raw`, a reader of the
+    /// stored document's bytes.
+    pub async fn read_range<F, Fut>(
+        &self,
+        message_id: i64,
+        offset: u64,
+        len: u32,
+        raw: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn(u64, u32) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>>>,
+    {
+        let Some(keys) = self.keys() else {
+            return raw(offset, len).await;
+        };
+        let opened = match self.cached(message_id) {
+            Some(known) => known,
+            None if offset == 0 => {
+                // One request covers the prefix, the length field, the largest
+                // front padding and the requested start.
+                let want = u32::try_from(HEAD_LEN)
+                    .ok()
+                    .and_then(|head| len.checked_add(head))
+                    .ok_or_else(|| {
+                        TelegramError::Download("range too large for a sealed document".into())
+                    })?;
+                let mut bytes = raw(0, want).await?;
+                let head = open_head(&keys, &bytes);
+                if let Some(known) = head.cacheable() {
+                    self.remember(message_id, known);
+                }
+                return match head {
+                    Head::Sealed(opened) => {
+                        let start = opened.stream.inner_start() as usize;
+                        let take = (len as u64).min(opened.inner_len) as usize;
+                        let mut inner = bytes
+                            .get(start..start + take)
+                            .ok_or_else(short_read)?
+                            .to_vec();
+                        opened
+                            .stream
+                            .apply(0, &mut inner)
+                            .map_err(|e| TelegramError::Download(e.to_string()))?;
+                        Ok(inner)
+                    }
+                    Head::Plain { .. } => {
+                        bytes.truncate(len as usize);
+                        Ok(bytes)
+                    }
+                    Head::Damaged => Err(damaged()),
+                };
+            }
+            None => {
+                let bytes = raw(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
+                let head = open_head(&keys, &bytes);
+                if let Some(known) = head.cacheable() {
+                    self.remember(message_id, known);
+                }
+                match head {
+                    Head::Sealed(opened) => Some(opened),
+                    Head::Plain { .. } => None,
+                    Head::Damaged => return Err(damaged()),
+                }
+            }
+        };
+        match opened {
+            Some(opened) => {
+                // Check the range before fetching anything.
+                if !WireStream::range_fits(offset, u64::from(len)) {
+                    return Err(TelegramError::Download(
+                        "range is beyond any sealed document".into(),
+                    ));
+                }
+                // Bytes past the inner document are padding: a read there
+                // ends where the document ends, as on an unsealed one.
+                if offset >= opened.inner_len {
+                    return Ok(Vec::new());
+                }
+                let len = u64::from(len).min(opened.inner_len - offset) as u32;
+                let start = opened
+                    .stream
+                    .inner_start()
+                    .checked_add(offset)
+                    .ok_or_else(damaged)?;
+                let mut bytes = raw(start, len).await?;
+                if bytes.len() < len as usize {
+                    return Err(short_read());
+                }
+                opened
+                    .stream
+                    .apply(offset, &mut bytes)
+                    .map_err(|e| TelegramError::Download(e.to_string()))?;
+                Ok(bytes)
+            }
+            None => raw(offset, len).await,
+        }
+    }
+
+    /// Tail reads serve the block device, whose segments are never sealed.
+    pub fn check_tail_read(&self) -> Result<()> {
+        if self.keys().is_some() {
+            return Err(TelegramError::Download(
+                "tail reads are not available on a transport carrying sealed documents".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn cached(&self, message_id: i64) -> Option<Option<Opened>> {
+        self.streams
+            .lock()
+            .expect("wire stream cache")
+            .get(&message_id)
+            .cloned()
+    }
+
+    /// Drop what is known about a message's seal, for a message whose bytes
+    /// were replaced.
+    pub fn forget(&self, message_id: i64) {
+        self.streams
+            .lock()
+            .expect("wire stream cache")
+            .remove(&message_id);
+    }
+
+    fn remember(&self, message_id: i64, stream: Option<Opened>) {
+        let mut streams = self.streams.lock().expect("wire stream cache");
+        if streams.len() >= STREAM_CACHE_LIMIT && !streams.contains_key(&message_id) {
+            streams.clear();
+        }
+        streams.insert(message_id, stream);
+    }
+}
+
+fn refuse_plaintext() -> TelegramError {
+    TelegramError::Upload(
+        "refusing to upload a plaintext-framed document: this volume's wire seal keys are \
+         not installed (run `teagarden volume seal` for a volume created before sealing)"
+            .into(),
+    )
+}
+
+/// A streamed upload with the seal prefix in front and the body keystream
+/// applied. The nonce is derived from the source's durable upload and
+/// publication ids, so a resumed upload produces byte-identical parts.
+pub struct SealedSource<'a> {
+    inner: &'a mut (dyn UploadSource + 'a),
+    prefix: [u8; SEAL_PREFIX_LEN],
+    stream: WireStream,
+    layout: WireLayout,
+    position: u64,
+}
+
+impl<'a> SealedSource<'a> {
+    /// Seal `inner` with `keys`, padded within `cap` bytes.
+    pub fn new(keys: &WireKeys, inner: &'a mut (dyn UploadSource + 'a), cap: u64) -> Result<Self> {
+        if !keys.can_seal() {
+            return Err(TelegramError::Upload(
+                "this computer has only opening keys for the volume's wire seal and \
+                 cannot publish; run `teagarden volume seal VOLUME`"
+                    .into(),
+            ));
+        }
+        let mut seed = Vec::with_capacity(24);
+        seed.extend_from_slice(&inner.upload_id().to_le_bytes());
+        seed.extend_from_slice(&inner.publication_id().to_le_bytes());
+        seed.extend_from_slice(&inner.size().to_le_bytes());
+        let prefix = keys
+            .seal_prefix(&seed)
+            .map_err(|e| TelegramError::Upload(format!("wire seal: {e}")))?;
+        let stream = keys
+            .open_prefix(&prefix)
+            .ok_or_else(|| TelegramError::Upload("wire seal prefix does not open".into()))?;
+        let layout = stream
+            .layout(inner.size(), cap)
+            .map_err(|e| TelegramError::Upload(format!("wire seal: {e}")))?;
+        Ok(Self {
+            inner,
+            prefix,
+            stream,
+            layout,
+            position: 0,
+        })
+    }
+}
+
+impl Read for SealedSource<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let prefix_len = SEAL_PREFIX_LEN as u64;
+        if self.position >= self.layout.total_len() {
+            return Ok(0);
+        }
+        if self.position < prefix_len {
+            let start = self.position as usize;
+            let n = out.len().min(SEAL_PREFIX_LEN - start);
+            out[..n].copy_from_slice(&self.prefix[start..start + n]);
+            self.position += n as u64;
+            return Ok(n);
+        }
+        let seal_err = |e: teagarden_core::error::CoreError| io::Error::other(e.to_string());
+        // Body regions: length field, front padding, inner, back padding.
+        let body = self.position - prefix_len;
+        let inner_from = LENGTH_FIELD_LEN + self.layout.front;
+        let inner_to = inner_from + self.layout.inner;
+        let body_end = inner_to + self.layout.back;
+        let n = if body < LENGTH_FIELD_LEN {
+            let field = self
+                .stream
+                .length_field(self.layout.inner)
+                .map_err(seal_err)?;
+            let from = body as usize;
+            let n = out.len().min(field.len() - from);
+            out[..n].copy_from_slice(&field[from..from + n]);
+            n
+        } else if (inner_from..inner_to).contains(&body) {
+            let room = out.len().min((inner_to - body) as usize);
+            let n = self.inner.read(&mut out[..room])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "upload source ended before its declared size",
+                ));
+            }
+            self.stream
+                .apply_body(body, &mut out[..n])
+                .map_err(seal_err)?;
+            n
+        } else {
+            // Padding: keystream over zeros.
+            let region_end = if body < inner_from {
+                inner_from
+            } else {
+                body_end
+            };
+            let n = out.len().min((region_end - body) as usize);
+            out[..n].fill(0);
+            self.stream
+                .apply_body(body, &mut out[..n])
+                .map_err(seal_err)?;
+            n
+        };
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl UploadSource for SealedSource<'_> {
+    fn size(&self) -> u64 {
+        self.layout.total_len()
+    }
+    fn upload_id(&self) -> i64 {
+        self.inner.upload_id()
+    }
+    fn publication_id(&self) -> i64 {
+        self.inner.publication_id()
+    }
+    fn acknowledged(&self, part: usize) -> bool {
+        self.inner.acknowledged(part)
+    }
+    fn acknowledge(&mut self, part: usize) -> io::Result<()> {
+        self.inner.acknowledge(part)
+    }
+    fn local_write_meter(&self) -> Option<Arc<crate::transfer::LocalWriteStats>> {
+        self.inner.local_write_meter()
+    }
+}
+
+/// A streamed upload on a transport without keys: passes bytes through, but
+/// fails the upload if they start with a plaintext inner format.
+pub struct GuardedSource<'a> {
+    inner: &'a mut (dyn UploadSource + 'a),
+    head: Vec<u8>,
+    checked: bool,
+}
+
+impl<'a> GuardedSource<'a> {
+    /// Guard `inner`.
+    pub fn new(inner: &'a mut (dyn UploadSource + 'a)) -> Self {
+        Self {
+            inner,
+            head: Vec::with_capacity(4),
+            checked: false,
+        }
+    }
+}
+
+impl Read for GuardedSource<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if !self.checked {
+            let take = (4 - self.head.len()).min(n);
+            self.head.extend_from_slice(&out[..take]);
+            if self.head.len() == 4 || n == 0 {
+                self.checked = true;
+                if wire::is_plaintext_object(&self.head) {
+                    return Err(io::Error::other(refuse_plaintext().to_string()));
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl UploadSource for GuardedSource<'_> {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn upload_id(&self) -> i64 {
+        self.inner.upload_id()
+    }
+    fn publication_id(&self) -> i64 {
+        self.inner.publication_id()
+    }
+    fn acknowledged(&self, part: usize) -> bool {
+        self.inner.acknowledged(part)
+    }
+    fn acknowledge(&mut self, part: usize) -> io::Result<()> {
+        self.inner.acknowledge(part)
+    }
+    fn local_write_meter(&self) -> Option<Arc<crate::transfer::LocalWriteStats>> {
+        self.inner.local_write_meter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::SliceSource;
+
+    fn keys() -> WireKeys {
+        WireKeys::new(Some([1; 32]), Some([2; 32]), None, Some([4; 32]))
+    }
+
+    #[test]
+    fn names_are_uuids_without_extension() {
+        let name = wire_document_name();
+        assert!(uuid::Uuid::parse_str(&name).is_ok(), "{name}");
+        assert!(!name.contains('.'));
+        assert_ne!(name, wire_document_name());
+    }
+
+    #[test]
+    fn without_keys_plaintext_formats_are_refused_and_opaque_bytes_pass() {
+        let state = WireState::default();
+        assert!(state.prepare_upload(b"TGFV\x03\x00rest").is_err());
+        assert!(state.prepare_upload(b"TGHD\x02\x00{}").is_err());
+        assert!(state.prepare_upload(b"TGKU....").is_err());
+        assert_eq!(&*state.prepare_upload(&[9u8; 40]).unwrap(), &[9u8; 40][..]);
+    }
+
+    #[test]
+    fn streamed_seal_matches_buffer_open_and_is_deterministic() {
+        let inner: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let state = WireState::default();
+        state.install(keys()).unwrap();
+        let read_all = |source: &mut SliceSource<'_>| {
+            let mut sealed = SealedSource::new(&keys(), source, wire::MAX_DOCUMENT_LEN).unwrap();
+            let size = sealed.size();
+            let least = inner.len() as u64 + SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN;
+            assert!(size >= least + wire::MIN_TOTAL_PAD, "{size}");
+            assert!(size <= wire::max_sealed_len(inner.len() as u64), "{size}");
+            let mut out = Vec::new();
+            let mut chunk = vec![0u8; 512 * 1024 + 3];
+            loop {
+                let n = sealed.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(out.len() as u64, size);
+            out
+        };
+        let mut source = SliceSource::new(&inner);
+        let first = read_all(&mut source);
+        // Same durable ids give the same bytes (resumed uploads).
+        let mut again = SliceSource::with_ids(&inner, source.upload_id(), source.publication_id());
+        assert_eq!(read_all(&mut again), first);
+        assert_eq!(state.open_download(7, first.clone()), inner);
+        assert!(!wire::is_plaintext_object(&first));
+    }
+
+    #[test]
+    fn guarded_source_fails_on_plaintext_head() {
+        let doc = b"TGFV\x03\x00 body".to_vec();
+        let mut source = SliceSource::new(&doc);
+        let mut guarded = GuardedSource::new(&mut source);
+        let mut out = [0u8; 64];
+        assert!(guarded.read(&mut out).is_err());
+        let opaque = vec![0x55u8; 100];
+        let mut source = SliceSource::new(&opaque);
+        let mut guarded = GuardedSource::new(&mut source);
+        assert_eq!(guarded.read(&mut out).unwrap(), 64);
+    }
+
+    #[tokio::test]
+    async fn range_reads_open_sealed_and_pass_legacy_documents() {
+        let inner: Vec<u8> = (0..20_000u32).map(|i| (i * 13) as u8).collect();
+        let sealed = wire::seal(&keys(), &inner, wire::MAX_DOCUMENT_LEN).unwrap();
+        let legacy = b"TGFV\x03\x00legacy body".to_vec();
+        let state = WireState::default();
+        state.install(keys()).unwrap();
+        let reader = |doc: Vec<u8>| {
+            move |offset: u64, len: u32| {
+                let doc = doc.clone();
+                async move {
+                    let start = (offset as usize).min(doc.len());
+                    let end = (start + len as usize).min(doc.len());
+                    Ok(doc[start..end].to_vec())
+                }
+            }
+        };
+        let head = state
+            .read_range(1, 0, 4, reader(sealed.clone()))
+            .await
+            .unwrap();
+        assert_eq!(head, inner[..4]);
+        for (offset, len) in [(0u64, 20_000u32), (5, 100), (19_990, 50)] {
+            let got = state
+                .read_range(1, offset, len, reader(sealed.clone()))
+                .await
+                .unwrap();
+            let end = (offset as usize + len as usize).min(inner.len());
+            assert_eq!(got, inner[offset as usize..end]);
+        }
+        assert_eq!(
+            state
+                .read_range(2, 0, 4, reader(legacy.clone()))
+                .await
+                .unwrap(),
+            b"TGFV"
+        );
+        assert_eq!(
+            state
+                .read_range(2, 6, 6, reader(legacy.clone()))
+                .await
+                .unwrap(),
+            b"legacy"
+        );
+        assert_eq!(state.open_download(3, legacy.clone()), legacy);
+
+        // A first read at a nonzero offset opens the head, then reads the range.
+        for (id, offset) in [(4i64, 777u64), (5, 19_999), (6, 0)] {
+            let got = state
+                .read_range(id, offset, 10, reader(sealed.clone()))
+                .await
+                .unwrap();
+            let end = (offset as usize + 10).min(inner.len());
+            assert_eq!(got, inner[offset as usize..end]);
+        }
+        // Past the inner end there is nothing, not padding.
+        assert!(state
+            .read_range(1, 20_000, 10, reader(sealed.clone()))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_capped_transport_never_sends_more_than_its_limit() {
+        let cap = 100_000u64;
+        let state = WireState::with_document_cap(cap);
+        state.install(keys()).unwrap();
+        let near = vec![7u8; (cap - wire::SEAL_RESERVED_LEN) as usize];
+        for _ in 0..20 {
+            let sealed = state.prepare_upload(&near).unwrap();
+            assert!(sealed.len() as u64 <= cap, "{}", sealed.len());
+            assert_eq!(state.open_download(9, sealed.into_owned()), near);
+        }
+        let over = vec![7u8; cap as usize];
+        assert!(state.prepare_upload(&over).is_err());
+    }
+    /// A read cut short is never remembered as "not sealed", a forged length
+    /// is an error rather than padding or plaintext, and a sealed range that
+    /// comes back short is an error.
+    #[tokio::test]
+    async fn short_and_forged_reads_are_errors_not_plaintext() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let inner: Vec<u8> = (0..20_000u32).map(|i| (i * 11) as u8).collect();
+        let sealed = wire::seal(&keys(), &inner, wire::MAX_DOCUMENT_LEN).unwrap();
+        let state = WireState::default();
+        state.install(keys()).unwrap();
+
+        // The first request returns 50 bytes; later ones are complete.
+        let cut_once = Arc::new(AtomicBool::new(true));
+        let flaky = |doc: Vec<u8>, cut: Arc<AtomicBool>| {
+            move |offset: u64, len: u32| {
+                let doc = doc.clone();
+                let cut = cut.clone();
+                async move {
+                    let start = (offset as usize).min(doc.len());
+                    let mut end = (start + len as usize).min(doc.len());
+                    if cut.swap(false, Ordering::SeqCst) {
+                        end = end.min(start + 50);
+                    }
+                    Ok(doc[start..end].to_vec())
+                }
+            }
+        };
+        let first = state
+            .read_range(1, 100, 10, flaky(sealed.clone(), cut_once.clone()))
+            .await
+            .unwrap();
+        // Too short to classify: returned as stored, and not remembered.
+        assert_eq!(first, sealed[100..110]);
+        let second = state
+            .read_range(1, 100, 10, flaky(sealed.clone(), cut_once.clone()))
+            .await
+            .unwrap();
+        assert_eq!(second, inner[100..110]);
+
+        // A sealed range that comes back short is an error.
+        let cut = Arc::new(AtomicBool::new(false));
+        state
+            .read_range(2, 0, 4, flaky(sealed.clone(), cut.clone()))
+            .await
+            .unwrap();
+        cut.store(true, Ordering::SeqCst);
+        assert!(state
+            .read_range(2, 1000, 5000, flaky(sealed.clone(), cut.clone()))
+            .await
+            .is_err());
+
+        // A forged length field: an error for ranges, the raw bytes (which the
+        // inner format rejects) for whole downloads, and never remembered.
+        let mut forged = sealed.clone();
+        forged[SEAL_PREFIX_LEN] ^= 1;
+        let never = Arc::new(AtomicBool::new(false));
+        for offset in [0u64, 500] {
+            assert!(state
+                .read_range(3, offset, 10, flaky(forged.clone(), never.clone()))
+                .await
+                .is_err());
+        }
+        assert_eq!(state.open_download(3, forged.clone()), forged);
+        assert!(state.cached(3).is_none());
+    }
+}

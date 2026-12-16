@@ -219,6 +219,18 @@ impl BlockTransport for MultiTransport {
     fn channel_ref(&self) -> Option<(i64, i64, i64)> {
         self.transports[0].channel_ref()
     }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        // Every session must seal: blocks may go out through any of them.
+        for transport in &self.transports {
+            transport.install_wire_keys(keys.clone())?;
+        }
+        Ok(())
+    }
+
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        self.transports[0].wire_keys()
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +257,14 @@ mod tests {
         let user = Arc::new(MockTransport::new());
         let bot = Arc::new(MockTransport::new());
         let multi = MultiTransport::new(vec![user.clone(), bot.clone()]);
+        multi
+            .install_wire_keys(teagarden_core::wire::WireKeys::new(
+                Some([1; 32]),
+                Some([2; 32]),
+                None,
+                Some([3; 32]),
+            ))
+            .unwrap();
         for _ in 0..3 {
             multi
                 .upload_file_object(b"TGFV file", "file.tgf")
@@ -253,5 +273,16 @@ mod tests {
         }
         assert_eq!(user.message_count(), 3);
         assert_eq!(bot.message_count(), 0);
+        assert!(bot.wire_keys().is_some(), "every session must seal");
+    }
+
+    #[tokio::test]
+    async fn unsealed_sessions_refuse_plaintext_file_objects() {
+        let multi = MultiTransport::new(vec![Arc::new(MockTransport::new())]);
+        let err = multi
+            .upload_file_object(b"TGFV file", "file.tgf")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("plaintext"), "{err}");
     }
 }

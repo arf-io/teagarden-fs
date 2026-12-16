@@ -39,6 +39,7 @@ async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<
         "TGFV volume is missing its Telegram topic"
     );
     let transport = history_transport().await?;
+    super::wire_seal::install_parts(transport.as_ref(), &v.base_dir, &v.hierarchy, v.volume_id)?;
     let (_, header, _) = super::volume::discover_latest_header(
         transport.as_ref(),
         v.group_id,
@@ -281,6 +282,7 @@ pub(crate) struct OpenedVolume {
     current_epoch: u32,
     group_id: i64,
     topic_id: i64,
+    volume_id: uuid::Uuid,
     base_dir: std::path::PathBuf,
     owner_public_key: Option<String>,
     is_tgfv: bool,
@@ -391,6 +393,7 @@ pub(crate) fn open_for_read(
         current_epoch: result.config.current_epoch,
         group_id: result.config.telegram_group_id,
         topic_id: result.config.telegram_topic_id,
+        volume_id: result.config.volume_id,
         base_dir: result.paths.base_dir,
         owner_public_key: result.config.sdo_owner_public_key.clone(),
         is_tgfv,
@@ -703,7 +706,7 @@ pub async fn restore_version(
     .await
 }
 
-async fn restore_version_in(
+pub(crate) async fn restore_version_in(
     volumes_dir: &std::path::Path,
     volume: &str,
     path: &str,
@@ -719,6 +722,8 @@ async fn restore_version_in(
         recovery_file,
     )?;
     anyhow::ensure!(v.is_tgfv, "volume restore-version requires a TGFV volume");
+    // It publishes a new version: refuse up front without the wire-seal keys.
+    super::wire_seal::require_local(&v.base_dir, &v.hierarchy.wrapping, v.volume_id)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -906,6 +911,19 @@ mod tests {
         config.sdo_author_device_id = Some(uuid::Uuid::from_bytes([0xc1; 16]));
         manager::save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path)
             .unwrap();
+        // A sealed volume: this computer holds wire-seal keys. The fixture's
+        // own documents below are written unsealed, as 1.0.0 left them.
+        super::super::wire_seal::store(
+            &created.paths.base_dir,
+            &created.hierarchy.wrapping,
+            created.config.volume_id,
+            &super::super::wire_seal::SealKeys {
+                volume: [0x5a; 32],
+                password: [0x5b; 32],
+                recovery: None,
+            },
+        )
+        .unwrap();
         let pass = dir.path().join("pw");
         std::fs::write(&pass, "pw").unwrap();
         let opened = open_for_read(
@@ -928,6 +946,14 @@ mod tests {
         let paths = ["docs/old.txt", "docs/new.txt", "docs/new.txt"];
         let authors = [author_a, author_b, author_b];
         let transport = std::sync::Arc::new(teagarden_telegram::mock::MockTransport::new_unbound());
+        // As `scan_tgfvs` does before any read or upload.
+        assert!(super::super::wire_seal::install_parts(
+            transport.as_ref(),
+            &created.paths.base_dir,
+            &created.hierarchy,
+            created.config.volume_id,
+        )
+        .unwrap());
         let mut header = HeaderDocument::test_fixture();
         header.volume_id = created.config.volume_id;
         header.group_id = 999_000_000;
@@ -1012,6 +1038,15 @@ mod tests {
         header.format = 2;
         header.revision = 2;
         header.owner_public_key = Some(pin.clone());
+        // A sealed volume's header carries the keys members learn on attach.
+        header.wire = super::super::wire_seal::load(
+            &opened.base_dir,
+            &opened.hierarchy.wrapping,
+            header.volume_id,
+        )
+        .unwrap()
+        .map(|keys| keys.to_header(&opened.hierarchy, header.volume_id).unwrap());
+        assert!(header.wire.is_some());
         let generation = u64::from(cfg!(feature = "key-rotation"));
         header.key_generation = Some(generation);
         header.generation_boundary_message_id = (generation > 0).then_some(110);
@@ -1570,6 +1605,7 @@ mod tests {
         assert_eq!(transport.message_count(), count + 1);
         let mut downgrade = header.clone();
         downgrade.format = 1;
+        downgrade.wire = None;
         downgrade.revision += 2;
         downgrade.owner_public_key = None;
         downgrade.key_generation = None;
@@ -1790,19 +1826,21 @@ mod tests {
             "restore must initialize Premium capability before uploading"
         );
         assert!(output.contains("Restored"), "{output}");
-        assert!(transport
-            .uploaded_filenames()
-            .contains(&"teagarden-file-v3.tgf".to_string()));
+        assert_eq!(
+            transport.uploaded_labels(),
+            vec!["teagarden-file-v3.tgf".to_string()]
+        );
+        let wire_name = &transport.uploaded_filenames()[0];
+        assert!(uuid::Uuid::parse_str(wire_name).is_ok(), "{wire_name}");
         assert_eq!(transport.message_count(), 5);
         use teagarden_telegram::client::BlockTransport;
         let docs = transport
             .list_topic_documents(999_000_000, 42, None, 100)
             .await
             .unwrap();
-        let restored_doc = docs
-            .iter()
-            .find(|doc| doc.filename == "teagarden-file-v3.tgf")
-            .unwrap();
+        let restored_doc = docs.iter().find(|doc| &doc.filename == wire_name).unwrap();
+        let sealed = transport.get_raw(restored_doc.message_id).unwrap();
+        assert!(!sealed.windows(4).any(|w| w == b"TGFV"));
         let restored_wire = transport
             .download_block(restored_doc.message_id)
             .await
