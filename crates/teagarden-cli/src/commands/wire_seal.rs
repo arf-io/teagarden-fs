@@ -296,7 +296,7 @@ pub(crate) fn settle(
 }
 
 /// This computer's keys for the volume, if it has any. [`LOCAL_FILE`] first;
-/// if it does not authenticate under `wrapping`, the copy [`stage`]d for it.
+/// if it does not authenticate under `wrapping`, the copy `stage` wrote for it.
 pub(crate) fn load(
     base_dir: &Path,
     wrapping: &SymmetricKey,

@@ -1,10 +1,10 @@
 //! Which topic an upload goes to when a volume has several.
 //!
-//! Each transport holds an optional [`TopicSet`], installed by the CLI with
+//! Each transport holds an optional [`teagarden_core::topics::TopicSet`], installed by the CLI with
 //! `BlockTransport::set_upload_topics`. Without one a transport uploads to its
-//! one selected topic, as it always did. With one, [`Placement::Spread`]
+//! one selected topic, as it always did. With one, [`crate::upload_topics::Placement::Spread`]
 //! uploads pick a topic of the set uniformly at random for each document and
-//! [`Placement::Home`] uploads go to the set's home topic. See
+//! [`crate::upload_topics::Placement::Home`] uploads go to the set's home topic. See
 //! `docs/design/TDD-traffic-shape.md`, "Several topics per volume".
 
 use std::sync::RwLock;
@@ -26,7 +26,7 @@ pub enum Placement {
 }
 
 impl Placement {
-    /// A [`Placement::Spread`] upload that carries a durable publication id is
+    /// A [`crate::upload_topics::Placement::Spread`] upload that carries a durable publication id is
     /// pinned to it; other placements are unchanged.
     pub fn pinned_to(self, publication: i64) -> Self {
         match self {

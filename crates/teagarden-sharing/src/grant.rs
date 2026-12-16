@@ -2,17 +2,17 @@
 //!
 //! A grant carries everything a recipient needs to open a volume with no owner
 //! password: the owner's non-secret
-//! [`VolumeConfig`](teagarden_core::volume::config::VolumeConfig) — since v3 with its
+//! [`teagarden_core::volume::config::VolumeConfig`] — since v3 with its
 //! verification hash and integrity HMAC removed, because for a password-rooted
 //! volume either one lets a holder of the file grind the password offline; the
-//! recipient recomputes both from the unwrapped root ([`SharedVolumeGrant::recipient_config`]) — and
+//! recipient recomputes both from the unwrapped root ([`crate::grant::SharedVolumeGrant::recipient_config`]) — and
 //! the volume's 32-byte hierarchy **root**, ML-KEM-wrapped to the recipient's
 //! public key and AEAD-bound to the complete config plus `(access_level,
 //! derivation, granted_by)`.
 //!
 //! Wrapping the *root* (not a data sub-key) is what makes the handoff real: from
 //! the root the recipient re-derives the entire
-//! [`KeyHierarchy`](teagarden_core::crypto::keys::KeyHierarchy) via
+//! [`teagarden_core::crypto::keys::KeyHierarchy`] via
 //! `derive_hierarchy_v1` — data, meta, schema, integrity, block-id, filename,
 //! manifest — and can therefore navigate and decrypt the whole filesystem, which
 //! a lone data key can never do.
