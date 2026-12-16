@@ -49,7 +49,14 @@ both sides. `feat/multi-topic` contains all of them and goes last.
   - every rotation seal step (list in the rotation commit messages);
   - the missed-push short re-read;
   - the slow idle re-read (150 reads in 10 min with the old 4 s timer).
-- `feat/multi-topic`: see that branch's HANDOFF and its commits.
+- `feat/multi-topic` at b6de0ce, with every branch above merged in:
+  - default features: 1588 passed, 0 failed;
+  - `key-rotation`: 1623 passed, 1 failed. The failure was
+    `a_rotation_moves_the_seal_to_the_new_credentials_and_keeps_old_documents`,
+    which listed only the home topic while its marker went to a random topic.
+    It was fixed in b6de0ce and passed 3 of 3 runs alone. The full suite was
+    not rerun after that test-only change.
+  - clippy for both feature sets: clean.
 
 ## Next actions, in order
 
