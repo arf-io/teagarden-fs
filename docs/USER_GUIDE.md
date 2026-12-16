@@ -37,7 +37,7 @@ sentence or hardware factors.
 way in, and names `teagarden key export` and `volume create --key-protection`.
 
 Each file version is one Telegram document. The supported new-save plaintext maximum is
-2,092,843,664 bytes on ordinary accounts or 4,189,963,664 bytes with Premium. Each revision is a new object
+2,092,843,656 bytes on ordinary accounts or 4,189,963,656 bytes with Premium. Each revision is a new object
 linked in encrypted metadata; earlier messages remain unchanged.
 
 ### Local state
@@ -210,7 +210,7 @@ time to appear on other computers.
 Ordinary writes use an encrypted on-disk spool. Renaming an open file saves any
 pending changes before moving it, which can add a version to the file's history.
 The supported new-save plaintext maximum is
-2,092,843,664 bytes on ordinary accounts or 4,189,963,664 bytes with Premium. Hard links are unsupported and symbolic link creation is
+2,092,843,656 bytes on ordinary accounts or 4,189,963,656 bytes with Premium. Hard links are unsupported and symbolic link creation is
 refused with `ENOTSUP`. If a killed process leaves a stale mount, run `volume
 unmount` on the mount point and mount again. `--allow-other` requires the FUSE
 configuration described in [Supported platforms](SUPPORTED_PLATFORMS.md#linux).

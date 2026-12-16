@@ -45,8 +45,10 @@ use crate::error::{CoreError, Result};
 /// Bytes the seal adds in front of every inner document.
 pub const SEAL_PREFIX_LEN: usize = 128;
 
-/// The encrypted inner-length field after the prefix.
-pub const LENGTH_FIELD_LEN: u64 = 8;
+/// The encrypted inner-length field after the prefix: the length (8 bytes,
+/// little-endian) and an 8-byte tag over it, so whoever stores the document
+/// cannot change the length unnoticed.
+pub const LENGTH_FIELD_LEN: u64 = 16;
 
 /// Front padding is uniform in `[0, MAX_FRONT_PAD)`.
 pub const MAX_FRONT_PAD: u64 = 16 * 1024;
@@ -54,8 +56,24 @@ pub const MAX_FRONT_PAD: u64 = 16 * 1024;
 /// Least total padding (front plus back) on any document.
 pub const MIN_TOTAL_PAD: u64 = 16 * 1024;
 
-/// Least spread of the random part of the total padding.
-pub const MIN_PAD_SPAN: u64 = 64 * 1024;
+/// Smallest sealed size: the lower edge of the first size bucket.
+pub const MIN_BUCKET: u64 = 64 * 1024;
+
+/// The size bucket `[low, high)` a document of `inner_len` bytes is drawn
+/// from. The edges are a fixed grid, `MIN_BUCKET` and then each edge plus an
+/// eighth of it (rounded down), so a sealed size shows which bucket the inner
+/// document fell in and nothing finer. The bucket is the first whose lower
+/// edge leaves room for the prefix, the length field, the largest front
+/// padding and the inner document; every document is padded by at least
+/// [`MIN_TOTAL_PAD`].
+pub fn size_bucket(inner_len: u64) -> (u64, u64) {
+    let need = SEAL_RESERVED_LEN.saturating_add(inner_len);
+    let mut low = MIN_BUCKET;
+    while low < need {
+        low = low.saturating_add(low / 8);
+    }
+    (low, low.saturating_add(low / 8))
+}
 
 /// Bytes the plaintext maxima reserve for the seal: the prefix, the length
 /// field and the largest front padding. The back padding is cut to fit.
@@ -80,11 +98,7 @@ pub fn default_document_cap(inner_len: u64) -> u64 {
 
 /// The largest sealed size an inner document of `inner_len` bytes can have.
 pub fn max_sealed_len(inner_len: u64) -> u64 {
-    SEAL_PREFIX_LEN as u64
-        + LENGTH_FIELD_LEN
-        + inner_len
-        + MIN_TOTAL_PAD
-        + MIN_PAD_SPAN.max(inner_len / 8)
+    size_bucket(inner_len).1 - 1
 }
 
 const NONCE_LEN: usize = 24;
@@ -101,6 +115,7 @@ const STREAM_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 stream key";
 const DEVICE_VOLUME_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 device volume key";
 const DEVICE_PASSWORD_KEY_CONTEXT: &str = "TeaGarden 2026-12-15 wire seal v1 device password key";
 const PAD_LABEL: &[u8] = b"pad";
+const LENGTH_LABEL: &[u8] = b"length";
 
 /// Inner formats that must never reach Telegram without a seal.
 const PLAINTEXT_MAGICS: [&[u8; 4]; 3] = [b"TGHD", b"TGFV", b"TGKU"];
@@ -302,6 +317,7 @@ pub struct WireStream {
     stream_key: [u8; 32],
     nonce: [u8; NONCE_LEN],
     pad: [u8; 32],
+    length_key: [u8; 32],
 }
 
 /// Where the parts of one sealed document lie, as wire offsets.
@@ -340,6 +356,7 @@ impl WireStream {
             stream_key: blake3::derive_key(STREAM_KEY_CONTEXT, volume_key),
             nonce,
             pad: *keyed(volume_key, &[PAD_LABEL, &nonce]),
+            length_key: *keyed(volume_key, &[LENGTH_LABEL, &nonce]),
         }
     }
 
@@ -371,7 +388,11 @@ impl WireStream {
     }
 
     /// Layout of a document carrying `inner_len` bytes, never longer than
-    /// `cap`. Fails when even the unpadded document exceeds `cap`.
+    /// `cap`. The total size is uniform within the inner document's size
+    /// bucket ([`size_bucket`]); a bucket reaching past `cap` is cut at it,
+    /// and a document whose bucket starts past `cap` is uniform between its
+    /// unpadded size and `cap`. Fails when even the unpadded document exceeds
+    /// `cap`.
     pub fn layout(&self, inner_len: u64, cap: u64) -> Result<WireLayout> {
         let front = self.front_pad();
         let base = SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN + front;
@@ -383,13 +404,16 @@ impl WireStream {
                     "a sealed document of {inner_len} bytes would exceed the {cap}-byte limit"
                 ))
             })?;
-        let span = MIN_PAD_SPAN.max(inner_len / 8);
-        let total_pad = MIN_TOTAL_PAD + self.pad_word(1) % (span + 1);
-        let back = (total_pad - front).min(cap - unpadded);
+        let (mut low, high) = size_bucket(inner_len);
+        let high = high.min(cap.saturating_add(1));
+        if low >= high {
+            low = unpadded;
+        }
+        let total = low + self.pad_word(1) % (high - low);
         Ok(WireLayout {
             front,
             inner: inner_len,
-            back,
+            back: total - unpadded,
         })
     }
 
@@ -412,21 +436,43 @@ impl WireStream {
         self.apply_body(body, buf)
     }
 
+    fn length_tag(&self, inner_len: u64) -> [u8; 8] {
+        keyed(&self.length_key, &[&inner_len.to_le_bytes()])[..8]
+            .try_into()
+            .expect("8 bytes")
+    }
+
+    /// The inner-length field for `inner_len` before encryption: the length
+    /// and its tag.
+    pub fn length_plain(&self, inner_len: u64) -> [u8; LENGTH_FIELD_LEN as usize] {
+        let mut field = [0u8; LENGTH_FIELD_LEN as usize];
+        field[..8].copy_from_slice(&inner_len.to_le_bytes());
+        field[8..].copy_from_slice(&self.length_tag(inner_len));
+        field
+    }
+
     /// The encrypted inner-length field for `inner_len`.
     pub fn length_field(&self, inner_len: u64) -> Result<[u8; LENGTH_FIELD_LEN as usize]> {
-        let mut field = inner_len.to_le_bytes();
+        let mut field = self.length_plain(inner_len);
         self.apply_body(0, &mut field)?;
         Ok(field)
     }
 
-    /// Decrypt the inner-length field (the 8 body bytes after the prefix).
+    /// Decrypt and check the inner-length field (the body bytes after the
+    /// prefix). Fails when it is truncated or its tag does not match.
     pub fn inner_len(&self, field: &[u8]) -> Result<u64> {
         let mut bytes: [u8; LENGTH_FIELD_LEN as usize] = field
             .get(..LENGTH_FIELD_LEN as usize)
             .and_then(|f| f.try_into().ok())
             .ok_or_else(|| CoreError::Encryption("sealed document is truncated".into()))?;
         self.apply_body(0, &mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        let inner_len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        if !ct_eq(&self.length_tag(inner_len), &bytes[8..]) {
+            return Err(CoreError::Encryption(
+                "sealed document's length field does not verify".into(),
+            ));
+        }
+        Ok(inner_len)
     }
 }
 
@@ -450,7 +496,7 @@ pub fn seal_with_seed(keys: &WireKeys, seed: &[u8], inner: &[u8], cap: u64) -> R
     let mut wire = vec![0u8; total];
     wire[..SEAL_PREFIX_LEN].copy_from_slice(&prefix);
     wire[SEAL_PREFIX_LEN..SEAL_PREFIX_LEN + LENGTH_FIELD_LEN as usize]
-        .copy_from_slice(&(inner.len() as u64).to_le_bytes());
+        .copy_from_slice(&stream.length_plain(inner.len() as u64));
     wire[start..start + inner.len()].copy_from_slice(inner);
     stream.apply_body(0, &mut wire[SEAL_PREFIX_LEN..])?;
     Ok(wire)
@@ -703,9 +749,9 @@ mod tests {
     // document), so its value is the one pinned before padding was added.
     const KAT_SEALED_PREFIX: &str =
         "314f54ed07924e6140754ff0332c4c9e5a2e02a6ad1a23c5375023bdc7c7943d97e98f7fe7e9418485042a9dc59da4b7da033a1afea50c8cd084789135e060db881c686ec9f8e0070f8a5c99bc3d6c2cb3eb7ead1a8be3587040c12200d5c5325543b28ea139968990e734ca51a11003bda13526311f2490879329140ab61de0";
-    const KAT_SEALED_LEN: usize = 73854;
+    const KAT_SEALED_LEN: usize = 71757;
     const KAT_SEALED_HASH: &str =
-        "0fbc35665a854dcbacfda3455df90df7f0230df8976ff75e67dc81c7789d0954";
+        "daea35ea0d882dc165b8dab0d50fa8accd55e31c58e927d971ce8e15bf6b62e7";
     const KAT_PASSWORD_KEY: &str =
         "62fa22749893f5241cdcf966c8b66b3cfa3e47010178fc623a44c97bd9ac2825";
     const KAT_RECOVERY_KEY: &str =
@@ -713,22 +759,82 @@ mod tests {
     const KAT_ROOT_KEY: &str = "99ca2bd1a381840a19d983b55ceb7ae5ab4548354eb9d8837d0da55bd559e9e1";
 
     /// Sizes vary, the padding stays inside its bounds, and the cap holds.
+    /// The size grid: fixed edges growing by an eighth, every bucket leaves
+    /// room for the reserve, and the size of a document shows only its
+    /// bucket: two different inner lengths in one bucket draw from the same
+    /// range of sizes.
+    #[test]
+    fn sizes_show_only_a_fixed_bucket() {
+        assert_eq!(size_bucket(0), (MIN_BUCKET, MIN_BUCKET + MIN_BUCKET / 8));
+        let mut previous = size_bucket(0);
+        for inner in [1u64, 1000, 47_000, 100_000, 8 << 20, 1 << 30] {
+            let (low, high) = size_bucket(inner);
+            assert!(low >= inner + SEAL_RESERVED_LEN, "{inner}");
+            assert_eq!(high, low + low / 8);
+            assert!(low >= previous.0);
+            previous = (low, high);
+        }
+        let keys = member(true);
+        let segment = 8u64 << 20;
+        assert_eq!(size_bucket(segment), size_bucket(segment - 4096));
+        let (low, high) = size_bucket(segment);
+        let sizes = |inner: u64| -> Vec<u64> {
+            (0..400u32)
+                .map(|n| {
+                    let stream = keys
+                        .open_prefix(&keys.seal_prefix(&n.to_le_bytes()).unwrap())
+                        .unwrap();
+                    stream.layout(inner, CAP).unwrap().total_len()
+                })
+                .collect()
+        };
+        for inner in [segment, segment - 4096] {
+            let drawn = sizes(inner);
+            assert!(drawn.iter().all(|size| (low..high).contains(size)));
+            // Both cover the whole bucket, so neither edge tracks the inner size.
+            let span = high - low;
+            assert!(*drawn.iter().min().unwrap() < low + span / 50);
+            assert!(*drawn.iter().max().unwrap() > high - span / 50);
+        }
+    }
+
+    /// Whoever stores a document cannot change its inner length: every bit of
+    /// the length field is covered by its tag.
+    #[test]
+    fn every_bit_of_the_length_field_is_authenticated() {
+        let keys = member(true);
+        let wire = seal_with_seed(&keys, b"length", INNER, CAP).unwrap();
+        assert_eq!(open(&keys, &wire).as_deref(), Some(INNER));
+        let field = SEAL_PREFIX_LEN..SEAL_PREFIX_LEN + LENGTH_FIELD_LEN as usize;
+        for byte in field {
+            for bit in 0..8 {
+                let mut forged = wire.clone();
+                forged[byte] ^= 1 << bit;
+                assert!(open(&keys, &forged).is_none(), "byte {byte} bit {bit}");
+                let stream = keys.open_prefix(&forged).unwrap();
+                assert!(stream.inner_len(&forged[SEAL_PREFIX_LEN..]).is_err());
+            }
+        }
+    }
+
     #[test]
     fn padding_is_random_bounded_and_capped() {
         let keys = member(true);
         let mut lengths = std::collections::HashSet::new();
         let mut fronts = std::collections::HashSet::new();
+        let (low, high) = size_bucket(INNER.len() as u64);
         for n in 0..200u32 {
             let wire = seal_with_seed(&keys, &n.to_le_bytes(), INNER, CAP).unwrap();
             let stream = keys.open_prefix(&wire).unwrap();
             let front = stream.front_pad();
             assert!(front < MAX_FRONT_PAD);
-            let pad =
-                wire.len() as u64 - SEAL_PREFIX_LEN as u64 - LENGTH_FIELD_LEN - INNER.len() as u64;
+            let size = wire.len() as u64;
             assert!(
-                (MIN_TOTAL_PAD..=MIN_TOTAL_PAD + MIN_PAD_SPAN).contains(&pad),
-                "{pad}"
+                (low..high).contains(&size),
+                "{size} outside [{low}, {high})"
             );
+            let pad = size - SEAL_PREFIX_LEN as u64 - LENGTH_FIELD_LEN - INNER.len() as u64;
+            assert!(pad >= MIN_TOTAL_PAD, "{pad}");
             assert_eq!(
                 stream.inner_len(&wire[SEAL_PREFIX_LEN..]).unwrap(),
                 INNER.len() as u64
@@ -747,12 +853,12 @@ mod tests {
             fronts.len()
         );
 
-        // Large documents pad by up to an eighth.
         let stream = keys
             .open_prefix(&keys.seal_prefix(b"big").unwrap())
             .unwrap();
         let layout = stream.layout(800_000_000, CAP).unwrap();
-        assert!(layout.front + layout.back <= MIN_TOTAL_PAD + 100_000_000);
+        let (low, high) = size_bucket(800_000_000);
+        assert!((low..high).contains(&layout.total_len()));
 
         // The cap cuts the back padding, never the inner bytes.
         let front = stream.front_pad();
