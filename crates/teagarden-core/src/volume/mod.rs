@@ -1,5 +1,8 @@
 /// Volume configuration types.
 pub mod config;
+/// English-looking group descriptions that carry an encrypted note.
+pub mod description;
+mod description_words;
 pub mod journal_head;
 #[cfg(test)]
 #[allow(dead_code, missing_docs)]

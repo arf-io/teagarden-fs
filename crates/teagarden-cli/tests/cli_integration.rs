@@ -48,13 +48,14 @@ fn top_level_commands() -> Vec<String> {
         .collect()
 }
 
-/// The 1.0 top-level command list, exactly and in order. Anything added to or
+/// The top-level command list (the 1.0 set plus `group`), exactly and in order. Anything added to or
 /// removed from the CLI surface must change this list deliberately.
 #[test]
 fn top_level_commands_are_exactly_the_1_0_set() {
     let mut expected = vec![
         "auth",
         "volume",
+        "group",
         "device",
         "configure",
         "status",

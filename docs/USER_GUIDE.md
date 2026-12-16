@@ -47,6 +47,33 @@ state. Back up the owner signing capability separately. An attached installation
 can reconstruct the volume from its Telegram topic and credential; preserve the
 owner public key independently for pinning.
 
+## The storage group and its description
+
+All volumes and devices live as topics in one private Telegram group. Its title
+is random (one of several shapes, so it does not look like a TeaGarden name)
+unless you pass `--group-name`, which is sent as typed. Its description is a
+few English-looking sentences, for example "Quiet otters wander in old
+harbors." They are not prose: each word is one byte of an encrypted note.
+
+```bash
+teagarden volume create --name personal --group-description "meet at six"
+teagarden group description                   # prints: meet at six
+teagarden group description --set "snowed in"  # replaces it
+teagarden group description --set ""           # clears it (random text)
+```
+
+- The note is at most 17 bytes. A longer one is refused with that limit,
+  before anything is sent to Telegram.
+- `--group-description` applies only when the command creates the group. For a
+  group that exists, use `group description --set`.
+- Without a note the description is random text, so every group has one.
+- The note is encrypted with a key kept in `group.json` in the configuration
+  directory, so the key goes wherever `group.json` goes (`auth export` and
+  `auth import` carry it). Without the key the sentences cannot be read. A
+  `group.json` written by an earlier version has no key; `group description
+  --set` makes one the first time.
+- `group description` reads the text from Telegram, so it needs your login.
+
 ## Moving to another computer
 
 ### Set up another computer without a code

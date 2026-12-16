@@ -123,6 +123,11 @@ enum Commands {
         #[command(subcommand)]
         action: VolumeAction,
     },
+    /// The shared Telegram storage group (its hidden description).
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
     /// Manage multi-computer installations in a portable volume.
     Device {
         #[command(subcommand)]
@@ -301,10 +306,18 @@ enum VolumeAction {
         key_protection: bool,
         /// Name for the shared Telegram storage group, created once on your first
         /// volume and reused by every volume after (has no effect if the group
-        /// already exists). If omitted, a random three-word name is used, so the
-        /// title reveals nothing about your data.
+        /// already exists). If omitted, a random name that reads like an ordinary
+        /// group title is used (the form varies), so it reveals nothing about
+        /// your data. A name you give is sent as typed.
         #[arg(long, value_name = "NAME")]
         group_name: Option<String>,
+        /// A short note to hide in the storage group's description, encrypted
+        /// and written as ordinary-looking sentences (at most 17 bytes). Read
+        /// it back with `teagarden group description`. Applies only when this
+        /// command creates the group; to change it later use `group
+        /// description --set`. If omitted, the description is random text.
+        #[arg(long, value_name = "TEXT")]
+        group_description: Option<String>,
     },
     /// Attach this computer to an existing Telegram forum topic.
     Attach {
@@ -690,6 +703,22 @@ enum DeviceAction {
 }
 
 #[derive(Subcommand)]
+enum GroupAction {
+    /// Show or set the description hidden in the storage group's about text.
+    ///
+    /// The group's description looks like ordinary sentences. It carries a short
+    /// note, encrypted with a key kept in `group.json` on your computers, so
+    /// without that key the sentences are all anyone can read. With no options
+    /// this prints the note, read from Telegram. The note holds at most 17 bytes.
+    Description {
+        /// Replace the note with TEXT (an empty TEXT clears it). Needs your
+        /// Telegram login.
+        #[arg(long, value_name = "TEXT")]
+        set: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum KeyAction {
     /// Rotate legacy block-volume encryption epochs. TGFV rotation is planned for a later release.
     ///
@@ -954,6 +983,10 @@ enum DevAction {
         /// --group-name`; same group, shared with volumes).
         #[arg(long, value_name = "NAME")]
         group_name: Option<String>,
+        /// A short note to hide in the storage group's description (see `volume
+        /// create --group-description`).
+        #[arg(long, value_name = "TEXT")]
+        group_description: Option<String>,
     },
     /// List registered devices.
     List,
@@ -1392,18 +1425,26 @@ async fn main() -> anyhow::Result<()> {
             }
         },
 
+        Commands::Group { action } => match action {
+            GroupAction::Description { set } => {
+                commands::group::description(set.as_deref()).await?;
+            }
+        },
+
         Commands::Volume { action } => match action {
             VolumeAction::Create {
                 name,
                 password_file,
                 key_protection,
                 group_name,
+                group_description,
             } => {
                 commands::volume::create(
                     name,
                     password_file.as_deref(),
                     key_protection,
                     group_name,
+                    group_description,
                 )
                 .await?;
             }
@@ -1776,6 +1817,7 @@ async fn main() -> anyhow::Result<()> {
                 dir,
                 password_file,
                 group_name,
+                group_description,
             } => {
                 commands::dev::create(
                     &name,
@@ -1784,6 +1826,7 @@ async fn main() -> anyhow::Result<()> {
                     dir.as_deref(),
                     password_file.as_deref(),
                     group_name.as_deref(),
+                    group_description.as_deref(),
                 )
                 .await?;
             }
