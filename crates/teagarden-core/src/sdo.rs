@@ -644,6 +644,11 @@ pub struct HeaderDocument {
     /// visible on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<HeaderWireKeys>,
+    /// Topic ids of the volume other than `topic_id` (the home topic), strictly
+    /// ascending. Absent when the volume has only its home topic, so such a
+    /// header encodes exactly as it did before extra topics existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_topics: Vec<i64>,
 }
 
 /// The wire-seal keys a sealed volume's header carries (see `crate::wire`),
@@ -825,6 +830,12 @@ impl HeaderDocument {
                     && (self.wire.is_none()
                         || self.key_generation.unwrap_or(0) <= previous.key_generation.unwrap_or(0))
             })
+            // Topics may be added, never dropped: a dropped topic would stop
+            // readers reading documents that are still there.
+            || previous
+                .extra_topics
+                .iter()
+                .any(|topic| !self.extra_topics.contains(topic))
         {
             return Err(CoreError::Manifest(
                 "owner policy rollback or changed immutable cutoff; retaining the observed policy"
@@ -1052,6 +1063,7 @@ impl HeaderDocument {
         if let Some(wire) = &self.wire {
             wire.check_format()?;
         }
+        crate::topics::validate_extra(self.topic_id, &self.extra_topics)?;
         if self.format == 2 {
             let key = self
                 .owner_public_key
@@ -1120,7 +1132,16 @@ impl HeaderDocument {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         }
+    }
+
+    /// The volume's topics: the home topic and the recorded extras. Fails when
+    /// the extras are not in canonical form. Decoding a header refuses such a
+    /// set, so this fails only for a header built in memory; it does not fall
+    /// back to the home topic alone, which would read the volume partially.
+    pub fn topic_set(&self) -> Result<crate::topics::TopicSet> {
+        crate::topics::TopicSet::new(self.topic_id, &self.extra_topics)
     }
 }
 
@@ -2874,6 +2895,81 @@ mod header_wire_member_tests {
         assert!(previous.encode(&integrity).is_err());
         previous.wire = None;
         previous.encode(&integrity).unwrap();
+    }
+
+    #[test]
+    fn header_topic_set_round_trips_and_is_absent_for_old_volumes() {
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        let mut header = HeaderDocument::test_fixture();
+        assert_eq!(header.topic_id, 42);
+
+        // No extra topics: the member is not written, so the bytes are what
+        // an older build wrote, and they read back as the home topic alone.
+        let plain = header.encode(&integrity).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&plain).contains("extra_topics"),
+            "an empty set must not appear in the header"
+        );
+        let decoded = HeaderDocument::decode(&plain, &integrity).unwrap();
+        assert!(decoded.extra_topics.is_empty());
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42]);
+
+        // With extras: they are in the authenticated bytes and come back in order.
+        header.extra_topics = vec![50, 61, 70];
+        let multi = header.encode(&integrity).unwrap();
+        assert_ne!(multi, plain);
+        assert_eq!(multi, header.encode(&integrity).unwrap(), "deterministic");
+        let decoded = HeaderDocument::decode(&multi, &integrity).unwrap();
+        assert_eq!(decoded.extra_topics, vec![50, 61, 70]);
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42, 50, 61, 70]);
+        // A set that is not canonical is an error, not the home topic alone.
+        let mut bad = decoded.clone();
+        bad.extra_topics = vec![61, 50];
+        assert!(bad.topic_set().is_err());
+        bad.extra_topics = vec![42];
+        assert!(bad.topic_set().is_err(), "home repeated");
+
+        // The set is authenticated: flipping a topic id breaks the MAC.
+        let at = multi
+            .windows(2)
+            .position(|w| w == b"61")
+            .expect("topic id in the header json");
+        let mut tampered = multi.clone();
+        tampered[at] = b'7';
+        assert!(HeaderDocument::decode(&tampered, &integrity).is_err());
+
+        // Only canonical sets are accepted: unsorted, repeated, General, home.
+        for bad in [vec![61, 50], vec![50, 50], vec![1], vec![42], vec![0]] {
+            header.extra_topics = bad.clone();
+            assert!(
+                header.encode(&integrity).is_err()
+                    || HeaderDocument::decode(&header.encode(&integrity).unwrap(), &integrity)
+                        .is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_successor_may_add_topics_but_never_drop_one() {
+        let mut previous = HeaderDocument::test_fixture();
+        previous.extra_topics = vec![50, 61];
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.require_policy_successor(&previous).unwrap();
+        next.extra_topics = vec![50, 61, 70];
+        next.require_policy_successor(&previous).unwrap();
+        next.extra_topics = vec![50];
+        assert!(next.require_policy_successor(&previous).is_err());
+        next.extra_topics = Vec::new();
+        assert!(next.require_policy_successor(&previous).is_err());
+        // An old single-topic header accepts a successor that adds topics.
+        let mut old = HeaderDocument::test_fixture();
+        old.revision = 1;
+        let mut grown = old.clone();
+        grown.revision = 2;
+        grown.extra_topics = vec![50];
+        grown.require_policy_successor(&old).unwrap();
     }
 }
 

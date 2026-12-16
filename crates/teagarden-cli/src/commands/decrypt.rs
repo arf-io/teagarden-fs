@@ -1433,6 +1433,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         fs::write(
             input.join("teagarden-header-v1.tgh"),
@@ -1668,6 +1669,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         assert_eq!(
             derive_header_hierarchy(&password_header, exported_root.as_bytes(), true)
@@ -1729,6 +1731,7 @@ mod tests {
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
             wire: None,
+            extra_topics: Vec::new(),
         };
         assert_eq!(
             derive_header_hierarchy(&protected_header, b"protected-password", false)

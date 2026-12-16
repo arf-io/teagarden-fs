@@ -89,6 +89,31 @@ impl BlockTransport for MultiTransport {
         Err(last_err.unwrap())
     }
 
+    async fn upload_home(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+        let n = self.transports.len();
+        let start = self.upload_counter.fetch_add(1, Ordering::Relaxed) as usize;
+        let mut last_err: Option<TelegramError> = None;
+        for i in 0..n {
+            let idx = (start + i) % n;
+            match self.transports[idx].upload_home(data, filename).await {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    tracing::warn!(session = idx, error = %e, "home upload failed on session, trying next");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        // Every session posts documents, so every session needs the set.
+        for transport in &self.transports {
+            transport.set_upload_topics(topics.clone())?;
+        }
+        Ok(())
+    }
+
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
         let n = self.transports.len();
         let start = self.download_counter.fetch_add(1, Ordering::Relaxed) as usize;
@@ -237,6 +262,14 @@ impl BlockTransport for MultiTransport {
     fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
         self.transports[0].wire_keys()
     }
+
+    /// A download may have been served by any session; the one that served it
+    /// remembers.
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.transports
+            .iter()
+            .find_map(|transport| transport.was_sealed(message_id))
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +313,37 @@ mod tests {
         assert_eq!(user.message_count(), 3);
         assert_eq!(bot.message_count(), 0);
         assert!(bot.wire_keys().is_some(), "every session must seal");
+    }
+
+    /// The topic set reaches every session, so a block that goes out through a
+    /// bot follows the same choice as one through the user's session, and a
+    /// header (`upload_home`) is in the home topic on whichever session sends it.
+    #[tokio::test]
+    async fn the_topic_set_reaches_every_session() {
+        let user = Arc::new(MockTransport::new());
+        // A second session of the same account: its own state, shared storage.
+        let bot = Arc::new(user.fork_session());
+        let multi = MultiTransport::new(vec![user.clone(), bot.clone()]);
+        let keys =
+            teagarden_core::wire::WireKeys::new(Some([1; 32]), Some([2; 32]), None, Some([3; 32]));
+        multi.install_wire_keys(keys).unwrap();
+        multi
+            .set_upload_topics(teagarden_core::topics::TopicSet::new(100, &[101, 102]).unwrap())
+            .unwrap();
+        let mut spread = std::collections::BTreeSet::new();
+        for _ in 0..90 {
+            let id = multi.upload_block(b"block", "b").await.unwrap().message_id;
+            spread.insert(user.upload_topic_of(id).unwrap());
+        }
+        assert_eq!(spread, [100, 101, 102].into_iter().collect());
+        assert!(
+            !user.uploaded_filenames().is_empty() && !bot.uploaded_filenames().is_empty(),
+            "uploads went out through both sessions"
+        );
+        for _ in 0..30 {
+            let id = multi.upload_home(b"header", "h").await.unwrap().message_id;
+            assert_eq!(user.upload_topic_of(id), Some(100));
+        }
     }
 
     #[tokio::test]

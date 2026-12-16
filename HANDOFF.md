@@ -49,7 +49,14 @@ both sides. `feat/multi-topic` contains all of them and goes last.
   - every rotation seal step (list in the rotation commit messages);
   - the missed-push short re-read;
   - the slow idle re-read (150 reads in 10 min with the old 4 s timer).
-- `feat/multi-topic`: see that branch's HANDOFF and its commits.
+- `feat/multi-topic` at b6de0ce, with every branch above merged in:
+  - default features: 1588 passed, 0 failed;
+  - `key-rotation`: 1623 passed, 1 failed. The failure was
+    `a_rotation_moves_the_seal_to_the_new_credentials_and_keeps_old_documents`,
+    which listed only the home topic while its marker went to a random topic.
+    It was fixed in b6de0ce and passed 3 of 3 runs alone. The full suite was
+    not rerun after that test-only change.
+  - clippy for both feature sets: clean.
 
 ## Next actions, in order
 
@@ -124,3 +131,65 @@ both sides. `feat/multi-topic` contains all of them and goes last.
 - The `tdd_needs_sdd.py` hook strips a leading `../` from `Solution-Design:`.
   Use a repo-root-relative path.
 - No Asana tools were connected in these sessions, so no Asana task exists.
+
+## feat/multi-topic in detail
+
+Branch `feat/multi-topic`, worktree `/Users/hedon/teagarden-fs-wt/wt-multi-topic`.
+Request: "we can have multiple topics, and the files can go into any one of
+the topics randomly, along with the rebuildable journal/sqldb that can be used
+to recover a drive from the remote." Design: docs/design/TDD-traffic-shape.md
+section 6, "Several topics per volume". Reviewed (`red_team_medium_high`);
+every review item applied or recorded in the TDD.
+
+### Done
+
+- Home topic stays `telegram_topic_id`; the set is `topics::TopicSet`, recorded
+  in header member `extra_topics` and config field `extra_topic_ids` (both
+  absent when empty, so old volumes keep their bytes and MACs).
+- Transports hold an optional set (`set_upload_topics`); uploads spread at
+  random, `upload_home` (standalone headers) goes home; a streamed upload is
+  pinned to `set.all()[publication_id.rem_euclid(len)]`; Bot API uses
+  `message_thread_id`; a topic read no longer rebinds the upload topic.
+- Reads: `topic_poller::SetPager` keeps each topic's unused messages and offset
+  (3000 messages over 4 topics: 36 requests, was 124); `list_set_page` is its
+  one-page form; the two-pass first page sends its bound as the offset too
+  (Telegram slices by offset and limit before min_id/max_id; the mock now pages
+  that way for good).
+- Review changes applied (2026-12-15): offset fix; pager; resumable
+  `volume delete` (config field `deleted_extra_topic_ids`, typed
+  `TelegramError::TopicNotFound`, mock deleted-topic model); a sealed header
+  with an unknown member stops the scan with an upgrade message
+  (`BlockTransport::was_sealed`); `--extra-topics N`; cleanup of topics a
+  failed create made; `HeaderDocument::topic_set()` is fallible; legacy
+  `key rotate` installs the topic set. TDD section 6 updated in the same
+  commits; changelog has the two messages an older build gives.
+- Each fix was removed once and its test failed (results in the report of this
+  change; the guards are listed in the TDD "Tests").
+- Tests on this branch after the review changes (before the final merges): telegram 131, core lib 322,
+  cli (all targets) 354, fuse 198 passed, none failed; clippy clean with and
+  without `teagarden-cli/key-rotation`; rustfmt clean. The final merged
+  branch's full-workspace results are in "Validation" above.
+
+### Next actions, in order
+
+1. Live Telegram test: create, check each topic receives documents, attach on a
+   second computer, mount, write, delete; delete a topic by hand and see the
+   read error; interrupt `volume delete` and rerun it. Telegram's error names
+   for a missing topic (`TOPIC_ID_INVALID`, and `MSG_ID_INVALID` on reads) come
+   from its method pages, not from a run.
+2. Retired-topics header member (owner-signed, move-in only), so a topic an
+   administrator deleted does not make the whole volume unreadable (TDD, "Known
+   gap").
+3. `volume add-topic`: needs the poller to adopt a header that adds topics
+   mid-mount first; the list of what it must cover is in the TDD.
+4. Real-client no-rebind rule and the real client's pinned topic in
+   `upload_stream` have no test without Telegram.
+
+### Gotchas
+
+- The cli unit suite takes ~6 minutes on a quiet machine, more when loaded.
+- A build before this change cannot attach a volume with extra topics (header
+  parse fails on the unknown member); `volume create --extra-topics 0` makes a
+  volume it can attach.
+- `volume create` removes the topics it made only while the volume has no
+  local state; after that a failure leaves them (TDD).

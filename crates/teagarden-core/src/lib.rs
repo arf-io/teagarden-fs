@@ -26,6 +26,8 @@ pub mod sdo;
 pub mod sentence;
 /// Snapshot entries and history.
 pub mod snapshot;
+/// A volume's forum topics: home plus extras.
+pub mod topics;
 /// Volume management: key/epoch lifecycle, lockout, and the volume manager.
 pub mod volume;
 /// Opaque wire seal applied to every document stored in Telegram.

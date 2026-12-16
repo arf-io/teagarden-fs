@@ -26,6 +26,8 @@ pub mod topic_poller;
 pub mod topic_watch;
 /// Configuration, channel reference, and operation result/stat types.
 pub mod types;
+/// Which topic of a volume's set an upload goes to.
+pub mod upload_topics;
 
 /// In-memory mock transport used for testing without hitting Telegram.
 ///

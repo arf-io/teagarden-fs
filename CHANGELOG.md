@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- A volume can have several forum topics. `volume create` makes one to three
+  extra topics (random titles and icon colours) besides the home topic you
+  name in `volume attach GROUP_ID:TOPIC_ID`. Each file object, metadata
+  snapshot and journal delta goes to one topic of the set chosen at random;
+  headers stay in the home topic. The header records the set, so another
+  computer learns it on attach; mount, attach, history, export and the watcher
+  read every topic. `volume delete` removes every topic. A volume created
+  before this has one topic and works unchanged. A build older than this one
+  cannot attach a volume that has extra topics: `volume attach` says "no TGHD
+  header found in Telegram topic", and opening the volume's local config says
+  "volume config integrity check failed — KDF parameters may have been
+  tampered". This build, given a header sealed under the volume's keys that it
+  cannot parse, stops with "header revision N uses a newer format; upgrade
+  teagarden" instead of using an older header. A volume's topics are read
+  through one pager that asks a topic again only when it has to (a scan over
+  four topics took 124 requests and now takes 36), a message arriving while
+  the first page is read no longer makes the scan skip history, and an
+  interrupted `volume delete` can be run again. A streamed upload that is
+  resumed after a crash goes to the topic it first chose. See
+  docs/design/TDD-traffic-shape.md, "Several topics per volume".
 - A mounted volume learns of new documents from Telegram's pushed updates
   instead of reading its topic every 4 s while active and every 30 s while
   idle. Without a push it re-reads the topic after a random 3 to 9 minutes,
