@@ -250,11 +250,18 @@ padding is cut to fit the document limit. Padding is described in
   sealed after the rotation and see their inner sizes, but not read their
   contents, which are under the rotated keys. Rotating WK as well would need
   every pre-rotation document re-sealed and is not done.
-- A password added later with a slot (not the creation or rotation password)
-  unlocks the volume but cannot discover sealed headers on a fresh attach: P
-  is derived from one password only, and no wrap exists for another. A new
-  computer attaches with the password P was derived from, the recovery
-  sentence, or an exported root.
+- P is derived from one password: the creation password, or the rotation's
+  new password. No command adds a password or replaces the recovery sentence
+  outside a rotation (`keyslot enroll` adds TPM2, Tang, PKCS#11 and FIDO2
+  slots, and `volume attach` takes only a password or a sentence, as in
+  1.0.0), so every credential attach accepts has a wrap. A password slot added
+  by editing the vault directly unlocks the volume but cannot discover sealed
+  headers on a fresh computer; `slot_command_preserves_rotated_header_state`
+  pins that. A future command that adds a password or replaces the sentence
+  must publish its header revision sealed with the new credential's wrap (a
+  one-off `WireKeys` with the new P or S). Attach then opens that revision
+  with the credential, takes WK from it, installs WK and rescans, so the
+  newest header opens even if later revisions carry only the older wraps.
 - Documents no installed key opens are read as they are, so a group member
   (or Telegram) can still post plaintext TGHD, TGFV or TGKU documents into a
   sealed topic. Attach authenticates headers against the pinned owner key, so
