@@ -113,9 +113,11 @@ splicing sealed parts onto plaintext ones.
   Documents the keys do not open pass through unchanged, so plaintext objects
   from before sealing still read. With no keys installed, a transport refuses
   any upload that starts with `TGHD`, `TGFV` or `TGKU` (fail closed).
-  `download_tail` is refused while keys are installed; only the block device,
-  which is never sealed, uses it. A range beyond the 256 GiB keystream is an
-  error, not a panic.
+  `download_tail` returns the end of the inner document, found through the
+  stored inner length; only the block device uses it. Block devices seal with
+  keys derived from their own hierarchy root (`wire::device_keys`); see
+  [TDD-traffic-shape.md](TDD-traffic-shape.md), section 7. A range beyond the
+  256 GiB keystream is an error, not a panic.
 - In the header: TGHD2 gains an optional `wire` member, the keys encrypted
   with XChaCha20-Poly1305 under HKDF(hierarchy root,
   `teagarden.header.wire.v1`), bound to the volume id. Every file object's

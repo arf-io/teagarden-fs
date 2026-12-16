@@ -990,8 +990,14 @@ impl BlockTransport for MockTransport {
     }
 
     async fn download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
-        self.wire.check_tail_read()?;
-        self.raw_download_tail(message_id, len)
+        self.wire
+            .read_tail(
+                message_id,
+                len,
+                |offset, len| async move { self.raw_download_range(message_id, offset, len) },
+                |len| async move { self.raw_download_tail(message_id, len) },
+            )
+            .await
     }
     async fn delete_message(&self, message_id: i64) -> Result<()> {
         if !self.connected.load(Ordering::Relaxed) {
