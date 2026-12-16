@@ -179,7 +179,8 @@ Built on `feat/device-seal`. Every `dev` command that connects (create,
 status, serve, gc, resize, recover) installs seal keys on its transport, so
 segments, heads and checkpoints go up sealed and padded like every other
 document. The device's segments had a fixed size (the segment target,
-8 MiB in the operator's observation); with padding no two share a size.
+8 MiB in the operator's observation); with padding each size is drawn from
+its size bucket (section 1).
 
 - Keys: `wire::device_keys(root)` derives the volume key, the password-slot
   key and the root-slot key from the device's hierarchy root. A device has no
@@ -194,13 +195,17 @@ document. The device's segments had a fixed size (the segment target,
   seal head does not open, so the tail is read raw) and seal what they write
   next.
 - Tests: a device over the test transport with keys installed uploads only
-  documents that open with the device keys, each padded by at least 16 KiB,
-  no two of the same size; ranged reads cost the seal head, the tail probe
+  documents that open with the device keys, each padded by at least 16 KiB
+  to a size within its bucket; ranged reads cost the seal head, the tail probe
   and one record; a fresh machine recovers from the head. A device with
   unsealed segments reads them after the keys are installed and seals its
   new writes.
-- Not changed: the `teagarden-transport-test` binaries, which drive the
-  device against live Telegram for measurements, install no keys.
+- The `p3_device_e2e` measurement binary installs the device's seal keys
+  too. The transport measurement binaries (`teagarden-transport-test`,
+  `p1_feasibility`) still upload random test blobs unsealed.
+- Tail reads check their arithmetic (`checked_add`, `range_fits`) and treat a
+  length field that does not verify as an error (security review, December
+  2026).
 
 ## Tests
 
