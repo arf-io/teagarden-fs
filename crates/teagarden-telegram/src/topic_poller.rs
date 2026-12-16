@@ -114,6 +114,19 @@ pub fn resync_delay() -> Duration {
     random_between(RESYNC_MIN, RESYNC_MAX)
 }
 
+/// Shortest wait before re-reading after a re-read found documents no push
+/// announced.
+pub const SHORT_RESYNC_MIN: Duration = Duration::from_secs(30);
+/// Longest wait before re-reading after a re-read found documents no push
+/// announced.
+pub const SHORT_RESYNC_MAX: Duration = Duration::from_secs(90);
+
+/// The wait after a re-read that found documents no push announced: pushes
+/// may not be arriving, so re-read sooner until a re-read finds nothing new.
+pub fn short_resync_delay() -> Duration {
+    random_between(SHORT_RESYNC_MIN, SHORT_RESYNC_MAX)
+}
+
 /// The pause after a push before reading the topic, so the several documents
 /// of one save are read together rather than one request per push.
 pub fn settle_delay() -> Duration {

@@ -4182,7 +4182,7 @@ fn start_sdo_topic_poller(
         .topic_wake()
         .map(|wake| wake.watch(group_id, topic_id));
     tokio::spawn(async move {
-        use teagarden_telegram::topic_poller::{resync_delay, settle_delay};
+        use teagarden_telegram::topic_poller::{resync_delay, settle_delay, short_resync_delay};
         let mut backoff_secs = 3u64;
         let mut active_generation = initial_generation;
         let mut generation_boundary = initial_boundary;
@@ -4192,7 +4192,12 @@ fn start_sdo_topic_poller(
         // The first read covers anything posted between the mount's catch-up
         // and the watch above.
         let mut first = true;
+        // Set when a timed re-read found documents no push announced; the next
+        // re-reads come sooner until one finds nothing new.
+        let mut pushes_missed = false;
+        let mut warned_missed = false;
         loop {
+            let mut timed = false;
             if !std::mem::take(&mut first) {
                 let push = async {
                     match &pushed {
@@ -4200,8 +4205,13 @@ fn start_sdo_topic_poller(
                         None => std::future::pending().await,
                     }
                 };
+                let wait = if pushes_missed {
+                    short_resync_delay()
+                } else {
+                    resync_delay()
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(resync_delay()) => {},
+                    _ = tokio::time::sleep(wait) => timed = true,
                     _ = activity_notify.notified() => {},
                     _ = push => tokio::time::sleep(settle_delay()).await,
                 }
@@ -4225,6 +4235,15 @@ fn start_sdo_topic_poller(
                     continue;
                 }
             };
+            if timed {
+                pushes_missed = !batch.raw_message_ids.is_empty();
+                if pushes_missed && !std::mem::replace(&mut warned_missed, true) {
+                    tracing::info!(
+                        "a timed re-read found documents no pushed update announced; \
+                         re-reading every 30 to 90 seconds until one finds nothing new"
+                    );
+                }
+            }
             if batch.raw_message_ids.is_empty() {
                 backoff_secs = 3;
                 continue;
@@ -10820,6 +10839,44 @@ mod tests {
             (1..=4).contains(&reads),
             "{reads} topic reads in ten idle minutes"
         );
+        handle.abort();
+    }
+
+    /// When a timed re-read finds a message no push announced, the next
+    /// re-read comes within the short resync, and the watcher returns to the
+    /// slow resync once a re-read finds nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_push_shortens_the_next_resync() {
+        use teagarden_telegram::topic_poller::{RESYNC_MAX, RESYNC_MIN, SHORT_RESYNC_MAX};
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        // Posted with no push: only the timed re-read finds it.
+        transport.put_text_message(1, group_id, topic_id);
+        let batch = tokio::time::timeout(RESYNC_MAX, receiver.recv())
+            .await
+            .expect("the timed re-read finds the message")
+            .expect("a batch");
+        assert_eq!(batch.high_water_id, 1);
+        batch.ack.send(Ok(())).unwrap();
+        let after_find = transport.topic_page_requests();
+        let found_at = tokio::time::Instant::now();
+
+        // The next re-read comes within the short resync.
+        while transport.topic_page_requests() == after_find {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert!(found_at.elapsed() <= SHORT_RESYNC_MAX + std::time::Duration::from_secs(2));
+
+        // It found nothing, so the following wait is the slow resync again: no
+        // read for almost the slow minimum, where short waits would read at
+        // least once.
+        let quiet = transport.topic_page_requests();
+        tokio::time::sleep(RESYNC_MIN - std::time::Duration::from_secs(2)).await;
+        assert_eq!(transport.topic_page_requests(), quiet);
         handle.abort();
     }
 

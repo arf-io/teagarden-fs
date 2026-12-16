@@ -554,6 +554,14 @@ impl TelegramClient {
         Ok((client, updates))
     }
 
+    /// A session that logs in after connecting starts reading the update
+    /// stream it was connected with.
+    async fn drain_updates_after_login(&self) {
+        if let Some(updates) = self._updates.lock().await.take() {
+            self.start_update_drain(updates);
+        }
+    }
+
     /// Read a logged-in session's pushed updates from now on, replacing any
     /// earlier session's reader.
     fn start_update_drain(&self, updates: UpdateStream) {
@@ -622,6 +630,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -659,6 +668,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -729,6 +739,7 @@ impl TelegramClient {
             if matches!(&result, tl::enums::auth::Authorization::Authorization(_)) {
                 self.cache_qr_authorization(&result).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 return Ok(());
             }
@@ -769,6 +780,7 @@ impl TelegramClient {
         match client.sign_in(&token.inner, code).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
@@ -795,6 +807,7 @@ impl TelegramClient {
         match client.check_password(token, password).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
