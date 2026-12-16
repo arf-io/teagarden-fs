@@ -1111,7 +1111,10 @@ fn encode_slot_header(
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
         wire: None,
-        extra_topics: Vec::new(),
+        extra_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.extra_topic_ids.iter().copied(),
+        ),
     };
     header
         .encode(&hierarchy.integrity)

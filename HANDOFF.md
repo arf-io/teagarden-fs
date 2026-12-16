@@ -25,8 +25,13 @@ a drive from the remote." Plan: docs/design/TDD-traffic-shape.md, section 6,
   persisted cursor (proof in the TDD). Watcher: `TopicWake::watch_set`.
 - CLI: create (1 to 3 extras), attach (set from the header), mount, history,
   export, delete (all topics).
-- Tests: core 315+3, telegram 94+1 lib + 9 integration, cli 238+6 (see the
-  final report for the run); guards removed once each.
+- Tests (final run on this branch): core lib 315 passed; telegram lib 95 +
+  integration 9 + 7; mfa 105 + 11 and the small suites; cli lib 244 (6 are the
+  new `multi_topic_tests`) + 80 + the small suites; fuse lib 135 passed, 1
+  failed. The fuse failure,
+  `interrupted_part_upload_resumes_from_the_sole_spool_and_acknowledged_offsets`,
+  fails the same way at the base commit 3395d3b (4 of 4 runs) and is not from
+  this branch. Every guard was removed once and its test failed (TDD, "Tests").
 
 ## Next actions, in order
 

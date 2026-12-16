@@ -55,12 +55,13 @@ async fn publish_file(
     mock: &MockTransport,
     opened: &manager::OpenVolumeResult,
     path: &str,
+    content: &[u8],
     clock: u64,
 ) -> i64 {
     let mut metadata =
         legacy_v2_logical_metadata(&teagarden_core::sdo::SdoObjectMetadata::test_fixture());
     metadata.path = Some(path.into());
-    metadata.size = 4;
+    metadata.size = content.len() as u64;
     metadata.version_id = uuid::Uuid::new_v4();
     metadata.file_id = uuid::Uuid::new_v4();
     metadata.clock_ms = clock;
@@ -69,7 +70,7 @@ async fn publish_file(
         0,
         &opened.hierarchy.meta,
         metadata,
-        b"data",
+        content,
     )
     .unwrap();
     mock.upload_file_object(&wire, "teagarden-file-v3.tgf")
@@ -181,7 +182,7 @@ async fn a_volume_with_no_extra_topics_works_as_before() {
         .unwrap();
     let mut ids = Vec::new();
     for i in 0..10 {
-        ids.push(publish_file(&mock, &opened, &format!("old-{i}.txt"), 1_000 + i).await);
+        ids.push(publish_file(&mock, &opened, &format!("old-{i}.txt"), b"data", 1_000 + i).await);
     }
     assert_eq!(count_by_topic(&mock, &ids), [(home, 10)].into());
     drop(fs);
@@ -236,8 +237,18 @@ async fn a_fresh_computer_rebuilds_a_volume_spread_over_three_topics() {
         .await
         .unwrap();
     let mut uploaded = Vec::new();
+    let mut crafted = Vec::new();
     for i in 0..60 {
-        uploaded.push(publish_file(&mock, &owner, &format!("file-{i:02}.txt"), 5_000 + i).await);
+        let id = publish_file(
+            &mock,
+            &owner,
+            &format!("file-{i:02}.txt"),
+            format!("content of file {i:02}").as_bytes(),
+            5_000 + i,
+        )
+        .await;
+        crafted.push((i, id));
+        uploaded.push(id);
     }
     for i in 0..30u64 {
         let name = format!("local-{i:02}.txt");
@@ -319,8 +330,35 @@ async fn a_fresh_computer_rebuilds_a_volume_spread_over_three_topics() {
             .lookup(1, &format!("file-{i:02}.txt"))
             .unwrap()
             .unwrap_or_else(|| panic!("file-{i:02}.txt was not rebuilt"));
-        assert_eq!(file.size, 4);
+        assert_eq!(file.size, format!("content of file {i:02}").len() as u64);
     }
+    // Read the bytes back, through the fresh computer's own session and keys:
+    // every crafted file, from whichever topic it was posted to.
+    let mut read_from = std::collections::BTreeSet::new();
+    for (i, id) in &crafted {
+        let sealed = computer.download_block(*id).await.unwrap().data;
+        let object = teagarden_core::sdo::SdoFileObjectV3::decode(
+            &sealed,
+            attached.config.volume_id,
+            0,
+            &attached.hierarchy.meta,
+        )
+        .unwrap();
+        assert_eq!(
+            object.metadata.path.as_deref(),
+            Some(format!("file-{i:02}.txt").as_str())
+        );
+        assert_eq!(
+            object.content,
+            format!("content of file {i:02}").into_bytes()
+        );
+        read_from.insert(mock.upload_topic_of(*id).unwrap());
+    }
+    assert_eq!(
+        read_from,
+        set.all().into_iter().collect(),
+        "files were read back from every topic"
+    );
     for i in 0..30 {
         assert!(
             fs.store()
@@ -333,7 +371,16 @@ async fn a_fresh_computer_rebuilds_a_volume_spread_over_three_topics() {
     // The attached computer writes into the same topics: its writes spread too.
     let mut later = Vec::new();
     for i in 0..60 {
-        later.push(publish_file(&computer, &attached, &format!("later-{i}.txt"), 9_000 + i).await);
+        later.push(
+            publish_file(
+                &computer,
+                &attached,
+                &format!("later-{i}.txt"),
+                b"data",
+                9_000 + i,
+            )
+            .await,
+        );
     }
     let later_counts = count_by_topic(&computer, &later);
     assert_eq!(later_counts.len(), 3, "{later_counts:?}");

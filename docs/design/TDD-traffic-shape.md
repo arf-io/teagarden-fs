@@ -278,6 +278,11 @@ other documents of a volume (file objects, snapshots, deltas, device handoffs)
 may be in any topic of the set; nothing in their seal names the topic they sit
 in, so they open wherever they are.
 
+Standalone headers are the policy documents: they carry the owner's
+signed policy (revocations, generation cutoffs, the topic set) and discovery
+reads the newest of them from the home topic. Device handoffs and device
+records are file objects and are found by reading every topic.
+
 **Topic set.**
 - Header member `extra_topics` (TGHD, both formats): the topic ids other than
   home, strictly ascending, each greater than 1 (General is never a volume
@@ -289,8 +294,11 @@ in, so they open wherever they are.
 - Config field `extra_topic_ids` in `volume.json`, same rule: absent when
   empty. `compute_config_integrity` hashes the serialized config, so an
   always-present field would change the MAC of every existing config and lock
-  old volumes out. A test opens a literal config JSON written before this
-  change.
+  old volumes out. A test creates a volume with no extras, checks that
+  `volume.json` has no such member, reopens it and checks its anchors; because
+  the serializer skips the field when empty, the bytes the MAC covers are the
+  bytes a build without the field wrote. (No config file written by an older
+  build is kept as a fixture.)
 - A header without the member means "home topic only". Headers decode with
   `deny_unknown_fields`, so a binary older than this change cannot attach a
   volume that has extra topics. It fails to parse the header; it does not read

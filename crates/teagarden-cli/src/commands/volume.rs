@@ -10036,15 +10036,19 @@ mod tests {
             for name in mock.uploaded_filenames() {
                 assert!(is_uuid_name(&name), "upload named {name:?}");
             }
-            let documents = mock
-                .list_topic_documents(
-                    opened.config.telegram_group_id,
-                    opened.config.telegram_topic_id,
-                    None,
-                    1000,
-                )
-                .await
-                .unwrap();
+            // Every topic of the volume: a file object lands in any of them.
+            let documents = teagarden_telegram::topic_poller::list_set_page(
+                mock,
+                opened.config.telegram_group_id,
+                &opened.config.topic_set().unwrap().all(),
+                None,
+                None,
+                None,
+                100,
+            )
+            .await
+            .unwrap()
+            .documents;
             assert!(!documents.is_empty());
             let forbidden = forbidden(opened);
             let mut nonces = std::collections::HashSet::new();
@@ -16364,7 +16368,7 @@ mod tests {
             assert!(f.mock.get_raw(*source).is_none());
         }
         assert!(header.device_authorities.contains_key(&joined.config.sdo_author_device_id.unwrap()));
-        let documents = f.mock.list_topic_documents(header.group_id, header.topic_id, None, 100).await.unwrap();
+        let documents = teagarden_telegram::topic_poller::list_set_page(f.mock.as_ref(), header.group_id, &header.topic_set().all(), None, None, None, 100).await.unwrap().documents;
         let join_update = documents.iter().filter(|doc| f.mock.get_document(doc.message_id).is_some_and(|bytes| bytes.starts_with(b"TGKU")))
             .filter_map(|doc| decode_device_handoff(&f.mock.get_document(doc.message_id).unwrap(), header.volume_id, header.owner_public_key.as_deref().unwrap()).ok())
             .find(|update| update.installation_id == joined.config.sdo_author_device_id.unwrap()).unwrap();
@@ -16704,10 +16708,18 @@ mod tests {
                 | ForumCall::ResetAuthorization { .. }
                 | ForumCall::ResetOtherAuthorizations
         )));
-        let documents = mock
-            .list_topic_documents(header.group_id, header.topic_id, None, 100)
-            .await
-            .unwrap();
+        let documents = teagarden_telegram::topic_poller::list_set_page(
+            mock.as_ref(),
+            header.group_id,
+            &header.topic_set().all(),
+            None,
+            None,
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .documents;
         let handoffs: Vec<_> = documents
             .iter()
             .filter(|document| {
