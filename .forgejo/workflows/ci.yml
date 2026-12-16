@@ -167,6 +167,48 @@ jobs:
           tar --extract --gzip --file "$archive" --directory "$tmp" --strip-components=1 cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny
           "$tmp/cargo-deny" --all-features --manifest-path ./Cargo.toml --log-level warn check
 
+  docs:
+    name: Docs build clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the pushed commit
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $TOKEN"
+          for attempt in 1 2 3 4; do
+            git fetch -q --depth=1 origin "$GITHUB_SHA" && break
+            sleep 10
+          done
+          git checkout -q FETCH_HEAD
+
+      - name: System packages
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential clang libclang-dev pkg-config curl ca-certificates git
+
+      - name: Rust toolchain
+        run: |
+          set -eux
+          curl --proto '=https' --tlsv1.2 -sSf --retry 3 https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # Carried over from hedon/tgcryptfs's Forgejo CI ("Docs build clean").
+      - name: cargo doc with warnings as errors
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
   coverage:
     name: Coverage (ratcheting floor, 70 % minimum)
     runs-on: ubuntu-latest
@@ -276,7 +318,7 @@ jobs:
 
   promote:
     name: Hand main to GitHub for a pull request
-    needs: [linux, dependencies, coverage]
+    needs: [linux, dependencies, docs, coverage]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
