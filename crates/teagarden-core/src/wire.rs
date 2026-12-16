@@ -633,6 +633,46 @@ mod tests {
         }
     }
 
+    /// A root rotation keeps the volume key and replaces the password,
+    /// recovery and root openers. Documents sealed before it must open with the
+    /// kept volume key under the rotated openers, yet not with a rotated
+    /// opener alone (their wraps are under the old openers).
+    #[test]
+    fn documents_sealed_before_a_rotation_open_with_the_kept_volume_key() {
+        let before = seal(&member(true), INNER, CAP).unwrap();
+        let rotated = WireKeys::new(
+            Some([1; 32]),
+            Some([12; 32]),
+            Some([13; 32]),
+            Some([14; 32]),
+        );
+        assert_eq!(open(&rotated, &before).as_deref(), Some(INNER));
+        for alone in [
+            WireKeys::new(None, Some([12; 32]), None, None),
+            WireKeys::new(None, None, Some([13; 32]), None),
+            WireKeys::new(None, None, None, Some([14; 32])),
+        ] {
+            assert!(open(&alone, &before).is_none(), "{alone:?}");
+        }
+        // And what the rotated writer seals opens with each new opener, but
+        // not with an old one.
+        let after = seal(&rotated, INNER, CAP).unwrap();
+        for opener in [
+            WireKeys::new(None, Some([12; 32]), None, None),
+            WireKeys::new(None, None, Some([13; 32]), None),
+            WireKeys::new(None, None, None, Some([14; 32])),
+        ] {
+            assert_eq!(open(&opener, &after).as_deref(), Some(INNER));
+        }
+        for old in [
+            WireKeys::new(None, Some([2; 32]), None, None),
+            WireKeys::new(None, None, Some([3; 32]), None),
+            WireKeys::new(None, None, None, Some([4; 32])),
+        ] {
+            assert!(open(&old, &after).is_none(), "{old:?}");
+        }
+    }
+
     #[test]
     fn wrong_keys_and_plaintext_do_not_open() {
         let wire = seal(&member(true), INNER, CAP).unwrap();
