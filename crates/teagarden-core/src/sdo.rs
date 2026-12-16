@@ -820,12 +820,16 @@ impl HeaderDocument {
                 .generation_cutoffs
                 .iter()
                 .any(|(generation, cutoff)| self.generation_cutoffs.get(generation) != Some(cutoff))
-            // Once sealed, a volume stays sealed under the same keys: the
-            // member is carried forward byte for byte.
-            || previous
-                .wire
-                .as_ref()
-                .is_some_and(|wire| self.wire.as_ref() != Some(wire))
+            // Once sealed, a volume stays sealed: the member is carried
+            // forward byte for byte, except across a root rotation. A rotation
+            // raises the key generation, re-encrypts the member under the new
+            // root and replaces the password and recovery openers; it is the
+            // only revision allowed to change the member, and it may not drop it.
+            || previous.wire.as_ref().is_some_and(|wire| {
+                self.wire.as_ref() != Some(wire)
+                    && (self.wire.is_none()
+                        || self.key_generation.unwrap_or(0) <= previous.key_generation.unwrap_or(0))
+            })
             // Topics may be added, never dropped: a dropped topic would stop
             // readers reading documents that are still there.
             || previous
@@ -2869,6 +2873,18 @@ mod header_wire_member_tests {
         };
         resealed.wire = Some(HeaderWireKeys::seal(&other, &root, volume_id).unwrap());
         assert!(resealed.require_policy_successor(&previous).is_err());
+        // A rotation (higher key generation) may replace the member under the
+        // new root, but still may not drop it.
+        let mut rotated = resealed.clone();
+        rotated.key_generation = Some(previous.key_generation.unwrap_or(0) + 1);
+        rotated.require_policy_successor(&previous).unwrap();
+        let mut rotated_without = rotated.clone();
+        rotated_without.wire = None;
+        assert!(rotated_without.require_policy_successor(&previous).is_err());
+        // Equal or lower generations never change it.
+        let mut same_generation = resealed.clone();
+        same_generation.key_generation = previous.key_generation;
+        assert!(same_generation.require_policy_successor(&previous).is_err());
         let mut unsealed = previous.clone();
         unsealed.wire = None;
         next.require_policy_successor(&unsealed).unwrap();

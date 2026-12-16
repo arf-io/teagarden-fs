@@ -65,7 +65,9 @@ hierarchy root with info `teagarden.header.wire.nonce.v1`, so the same keys
 always give the same member. The header, and every copy of it in TGFE
 envelopes and exports, therefore reveals the wire keys only to someone who can
 unlock the volume. TGHD1 must not carry `wire`. Once a revision carries
-`wire`, every later revision must carry the identical member.
+`wire`, every later revision must carry the identical member, except that a
+revision with a higher key generation (a root rotation, `key-rotation` builds)
+may replace it with a member sealed under the new root, and may not drop it.
 
 ## TGHD volume header
 
