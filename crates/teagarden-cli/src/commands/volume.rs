@@ -498,6 +498,16 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
                     )
                 })
     {
+        // Resuming: the rotated config is already saved, so `opened` is the new
+        // hierarchy. The keys of an interrupted rotation may still be staged
+        // beside `wire-seal.bin` (see `wire_seal::stage`); settle them, then
+        // install them before anything is read or uploaded.
+        super::wire_seal::settle(
+            &opened.paths.base_dir,
+            &opened.hierarchy.wrapping,
+            opened.config.volume_id,
+        )?;
+        super::wire_seal::require(transport.as_ref(), opened)?;
         let mut operation: serde_json::Value = if operation_path.exists()
             && !(rotation_only
                 && std::fs::read(&operation_path)
@@ -640,6 +650,15 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         return Ok(());
     }
     validate_replacement_password(opened, new_password)?;
+    // The keys that seal this volume's documents move to the new credentials
+    // below. Without them here there is nothing to carry over: refuse before
+    // anything is changed.
+    let old_seal = super::wire_seal::load(
+        &opened.paths.base_dir,
+        &opened.hierarchy.wrapping,
+        opened.config.volume_id,
+    )?
+    .context(super::wire_seal::NOT_SEALED)?;
     let (_header_info, mut header, _) = discover_latest_header(
         transport.as_ref(),
         opened.config.telegram_group_id,
@@ -850,6 +869,41 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
             &public,
         )?;
     }
+    // The wire-seal keys follow the credentials: the volume key is kept (so
+    // everything sealed before still opens), the password and recovery openers
+    // come from the NEW password and the NEW recovery sentence, and the header
+    // member below is encrypted under the NEW root.
+    //
+    // Order, so that a crash at any step leaves a state a retry or a resume
+    // can finish (the same shape as the device key wrap above, which is added
+    // beside the old one):
+    //   1. stage the keys under the new wrapping key, in a file of their own.
+    //      The old config is still the one on disk and `wire-seal.bin` still
+    //      opens under it, so a crash here changes nothing a retry looks at;
+    //   2. save the rotated config (it holds the exact pending header bytes).
+    //      From here the new wrapping key is the one in force and `load`
+    //      finds the staged keys, so a resume can install them;
+    //   3. promote the staged keys to `wire-seal.bin`. A crash before this
+    //      is repaired by `wire_seal::settle` when the rotation resumes.
+    // Storing straight into `wire-seal.bin` at step 1 would leave it
+    // unreadable under the old config on a crash before step 2, and every
+    // command that publishes would then refuse before a retry could run.
+    let recovery_secret = super::wire_seal::sentence_secret(recovery_sentence.as_str())
+        .context("decode the replacement recovery sentence for the wire seal")?;
+    let new_seal = old_seal
+        .rotated(
+            new_password,
+            Some(&recovery_secret),
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+        )
+        .context("recompute the wire-seal keys for the replacement credentials")?;
+    super::wire_seal::stage(
+        &opened.paths.base_dir,
+        &new_hierarchy.wrapping,
+        opened.config.volume_id,
+        &new_seal,
+    )?;
     slot_vault
         .save(&vault_path)
         .context("persist replacement credential vault before its config anchor")?;
@@ -870,6 +924,14 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         key_protection,
         slot_vault_json,
     )?;
+    // `make_rotated_header` carries the old member, which only the old root
+    // opens. Computers that attach or adopt the rotation learn the keys from
+    // this one.
+    rotated_header.wire = Some(
+        new_seal
+            .to_header(&new_hierarchy, opened.config.volume_id)
+            .context("seal the wire-seal keys in the rotation header")?,
+    );
     rotated_header
         .device_authorities
         .extend(scan.device_authorities.clone());
@@ -894,6 +956,18 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         &admin,
     )
     .context("persist exact replacement-key header bytes before upload")?;
+    // The rotated config is saved: the new wrapping key is in force. Keep the
+    // keys under it, and publish everything that follows (handoffs, headers,
+    // migrated history) sealed with the new openers.
+    super::wire_seal::promote(
+        &opened.paths.base_dir,
+        &new_hierarchy.wrapping,
+        opened.config.volume_id,
+        &new_seal,
+    )?;
+    transport
+        .install_wire_keys(new_seal.wire_keys(&new_hierarchy))
+        .map_err(|e| anyhow::anyhow!("install the rotated wire-seal keys: {e}"))?;
     let new_key_generation = rotated_header.key_generation.unwrap_or_default();
     publish_missing_device_key_updates(
         transport.as_ref(),
@@ -2929,6 +3003,30 @@ pub(super) fn apply_local_device_transition(opened: &mut manager::OpenVolumeResu
         &private,
         &public,
     )?;
+    // The rotation moved the seal's password and recovery openers and the root
+    // opener. This computer keeps its old config (see below), so the new keys
+    // are staged beside `wire-seal.bin`, which keeps opening under the old
+    // wrapping key; `wire_seal::load` with the new hierarchy finds them. They
+    // come from the authenticated header, which carries them under the new root.
+    if let Some(keys) = super::wire_seal::from_authenticated_header(&header, &hierarchy)
+        .context("read the rotated wire-seal keys from the authenticated header")?
+    {
+        let held = super::wire_seal::load(
+            &opened.paths.base_dir,
+            &hierarchy.wrapping,
+            opened.config.volume_id,
+        )
+        .ok()
+        .flatten();
+        if !held.as_ref().is_some_and(|held| held.same_keys(&keys)) {
+            super::wire_seal::stage(
+                &opened.paths.base_dir,
+                &hierarchy.wrapping,
+                opened.config.volume_id,
+                &keys,
+            )?;
+        }
+    }
     opened.config.salt = update.salt;
     opened.config.kdf_params = header
         .kdf_params
@@ -4311,6 +4409,27 @@ fn start_sdo_topic_poller(
                         .await;
                         match handoff {
                             Ok(Some((hierarchy, header, wire, keys))) => {
+                                // Adopting the rotation: seal what this mount
+                                // uploads from now on with the rotated openers,
+                                // which the authenticated header carries. The
+                                // next open stages them on disk (see
+                                // `apply_local_device_transition`).
+                                match super::wire_seal::from_authenticated_header(
+                                    &header,
+                                    &hierarchy,
+                                ) {
+                                    Ok(Some(seal)) => {
+                                        if let Err(error) = transport
+                                            .install_wire_keys(seal.wire_keys(&hierarchy))
+                                        {
+                                            tracing::error!(%error, "could not install the rotated wire-seal keys");
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::error!(%error, "rotated header carries wire-seal keys this computer cannot open");
+                                    }
+                                }
                                 handoff_integrity_key = Some(hierarchy.integrity.clone());
                                 generation_update = Some(teagarden_fuse::fs::SdoGenerationUpdate {
                                     active_generation: header.key_generation.unwrap(),
@@ -5456,9 +5575,16 @@ pub(crate) async fn mount_in(
             #[cfg(feature = "key-rotation")]
             super::wire_seal::install(&client, &result)?;
             #[cfg(feature = "key-rotation")]
-            refresh_device_transition(&client, &mut result)
-                .await
-                .context("recover this installation's durable owner key handoff before mount")?;
+            {
+                refresh_device_transition(&client, &mut result)
+                    .await
+                    .context(
+                        "recover this installation's durable owner key handoff before mount",
+                    )?;
+                // The transition may have moved this computer to a rotated
+                // hierarchy: upload with the rotated keys, not the old ones.
+                super::wire_seal::install(&client, &result)?;
+            }
 
             telegram_authorization_hash = match client.current_authorization_hash().await {
                 Ok(hash) => hash,
@@ -15006,12 +15132,32 @@ mod tests {
             updated.slot_vault,
             Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
         );
+        // The added password unlocks the published header's slot vault ...
+        let unlocked =
+            super::super::decrypt::derive_header_hierarchy(&updated, b"another-password", false).unwrap();
+        assert_eq!(unlocked.root.as_bytes(), opened.hierarchy.root.as_bytes());
+        // ... but a fresh attach has to FIND the sealed header first, and the
+        // seal's password opener is the one of the password the volume was
+        // created (or last rotated) with. So the attach goes through that one;
+        // a password added later cannot discover headers on its own (recorded
+        // in docs/design/TDD-wire-seal.md, known limitations).
+        assert!(attach_command(
+            &mock,
+            header.group_id,
+            header.topic_id,
+            b"another-password",
+            false,
+            tempfile::tempdir().unwrap().path(),
+            opened.config.sdo_owner_public_key.as_deref(),
+        )
+        .await
+        .is_err());
         let destination = tempfile::tempdir().unwrap();
         let attached = attach_command(
             &mock,
             header.group_id,
             header.topic_id,
-            b"another-password",
+            b"a-long-enough-pass",
             false,
             destination.path(),
             opened.config.sdo_owner_public_key.as_deref(),
@@ -16074,7 +16220,7 @@ mod tests {
         for (id, source, _) in &saves {
             let record = scan.records.iter().find(|v| v.record.version_id == *id).expect("both racing saves must remain in history");
             assert_eq!(record.key_generation, 1);
-            let object = SdoFileObjectV3::decode(&f.mock.get_raw(record.message_id).unwrap(), header.volume_id, 1, &current.hierarchy.meta).unwrap();
+            let object = SdoFileObjectV3::decode(&f.mock.get_document(record.message_id).unwrap(), header.volume_id, 1, &current.hierarchy.meta).unwrap();
             assert_eq!(object.metadata.migration_receipt.as_ref().unwrap().source_message_id, *source);
             assert!(*source > header.generation_boundary_message_id.unwrap());
             assert!(object.metadata.has_valid_migration_receipt(header.volume_id, header.owner_public_key.as_deref().unwrap(), i64::MAX));
@@ -17286,6 +17432,18 @@ mod tests {
         let new_root = SymmetricKey::from_bytes([0x94; 32]);
         let new = teagarden_core::crypto::kdf::derive_hierarchy_v1(new_root, &new_salt, -100, 42)
             .unwrap();
+        // Migration uploads documents, and a transport refuses to upload
+        // unsealed framing. Install the keys the way a rotation does before it
+        // starts migrating: those of the new hierarchy.
+        mock.install_wire_keys(
+            super::super::wire_seal::SealKeys {
+                volume: [0x96; 32],
+                password: [0x97; 32],
+                recovery: Some([0x98; 32]),
+            }
+            .wire_keys(&new),
+        )
+        .unwrap();
         let bridge =
             teagarden_core::sdo::KeyGenerationBridge::wrap(0, &old_salt, &old.root, &new.wrapping)
                 .unwrap();
