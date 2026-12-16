@@ -125,7 +125,8 @@ splicing sealed parts onto plaintext ones.
   to local disk unsealed, so the keys are encrypted rather than stored in
   clear: a copied export reveals them only to someone who can unlock the
   volume. Once a revision carries `wire`, every successor must carry the
-  identical member (`require_policy_successor`). The member's nonce is a keyed
+  identical member, except that a root rotation (a higher key generation) may
+  replace it (`require_policy_successor`; see "Root rotation and revocation"). The member's nonce is a keyed
   hash of its plaintext, so rebuilding a header from the same state gives the
   same bytes; a pending header revision that is retried must be
   byte-identical.
@@ -143,6 +144,8 @@ splicing sealed parts onto plaintext ones.
   newest, take `wire`, install the full keys and store them.
 - **Mount:** install the local keys; refuse without them and name
   `teagarden volume seal`.
+- **Root rotation and revocation** (`key-rotation` build): see the next
+  section.
 - **Commands that publish** (republish, revert, restore-version, slot
   changes, device revocation, root rotation): require the local keys and
   refuse before any local change without them, naming `teagarden volume
@@ -163,6 +166,64 @@ splicing sealed parts onto plaintext ones.
   `--volume GROUP_ID:TOPIC_ID`, or the topics of volumes attached on this
   computer are tried. A recovery or exported-root sentence needs nothing more.
   Exports (`volume export`) are written unsealed and decrypt as before.
+
+## Root rotation and revocation
+
+Status: implemented on `fix/seal-key-rotation` (December 2026), `key-rotation`
+feature only. The rotation replaces the hierarchy root, the wrapping key, the
+password and a new recovery sentence (`create_rotation_credentials`). The seal
+follows them:
+
+| Key | After a rotation |
+| --- | --- |
+| WK | kept, so every document sealed before still opens for every member |
+| P | recomputed from the NEW password, group and topic |
+| S | recomputed from the NEW recovery sentence (a rotation always creates one, so a volume that had none now has S) |
+| T | derived from the new root, as always |
+
+On the owner's computer, in `revoke_device_with_transport`:
+
+1. Before any change, the current local keys are required.
+2. The new keys are computed and the header's `wire` member is sealed under
+   the NEW root, before the pending header bytes are encoded, so retries send
+   the same bytes.
+3. The new keys are staged under the new wrapping key
+   (`wire_seal::stage`, file `wire-seal.<id>.bin`, next to the device key
+   wrap), the rotated config is saved, and only then promoted to
+   `wire-seal.bin` (`wire_seal::promote`). Writing `wire-seal.bin` first would
+   leave it unreadable under the old config, which stays on disk until the
+   config is saved, so a crash in between would make every publishing command
+   refuse before a retry could run. With staging, a crash before the config
+   is saved changes nothing a retry reads; a crash after it leaves the keys
+   staged under the wrapping key now in force, `wire_seal::load` finds them
+   there, and a resume promotes them (`wire_seal::settle`).
+4. The new keys are installed on the transport right after the config is
+   saved, before the device key handoffs, the rotated header and the history
+   migration upload anything. A resumed rotation installs from the saved
+   config.
+
+A survivor that adopts the rotation (`apply_local_device_transition`, run on
+every open and by `refresh_device_transition` at mount) takes the keys from
+the new authenticated header (`from_authenticated_header` with the new
+hierarchy) and stages them under its new wrapping key. Its own config is never
+resealed, so `wire-seal.bin` keeps opening under the old one. A mounted
+survivor's poller installs the new keys on its transport when it adopts the
+handoff, and mount installs again after the transition is applied.
+
+`HeaderDocument::require_policy_successor` still requires every successor to
+carry the `wire` member byte for byte, with one exception: a revision whose
+key generation is higher may replace it, but not drop it. The check cannot
+tell whether WK was kept (it holds one root at a time); the owner signs the
+header, so this is the owner's act.
+
+A new computer attaches after a rotation with the new password (P) or the new
+recovery sentence (S): the rotated headers are sealed under the new openers
+and carry the keys under the new root. The old password finds no
+header (the test sees `no TGHD header found in Telegram topic`) because
+`finish_history_migration` deletes the superseded TGHD revisions. If that
+deletion fails or a revision is left behind, that document keeps its old
+password wrap, and someone holding the old password can open its framing;
+they already hold WK, which is kept.
 
 ## Size limits
 
@@ -186,11 +247,23 @@ padding is cut to fit the document limit. Padding is described in
 
 ## Known limitations
 
-- With the off-by-default `key-rotation` feature, portable rotation does not
-  re-key the seal, and the header's `wire` member stays encrypted under the
-  old root, which the new root cannot open. Computers that attach after a
-  rotation cannot learn the keys from the header until the rotation header
-  re-encrypts the member; that is not implemented.
+- A revoked device keeps the volume key WK across a rotation (see "Root
+  rotation and revocation"). It can still unwrap the framing of documents
+  sealed after the rotation and see their inner sizes, but not read their
+  contents, which are under the rotated keys. Rotating WK as well would need
+  every pre-rotation document re-sealed and is not done.
+- P is derived from one password: the creation password, or the rotation's
+  new password. No command adds a password or replaces the recovery sentence
+  outside a rotation (`keyslot enroll` adds TPM2, Tang, PKCS#11 and FIDO2
+  slots, and `volume attach` takes only a password or a sentence, as in
+  1.0.0), so every credential attach accepts has a wrap. A password slot added
+  by editing the vault directly unlocks the volume but cannot discover sealed
+  headers on a fresh computer; `slot_command_preserves_rotated_header_state`
+  pins that. A future command that adds a password or replaces the sentence
+  must publish its header revision sealed with the new credential's wrap (a
+  one-off `WireKeys` with the new P or S). Attach then opens that revision
+  with the credential, takes WK from it, installs WK and rescans, so the
+  newest header opens even if later revisions carry only the older wraps.
 - Documents no installed key opens are read as they are, so a group member
   (or Telegram) can still post plaintext TGHD, TGFV or TGKU documents into a
   sealed topic. Attach authenticates headers against the pinned owner key, so
@@ -254,7 +327,18 @@ The traffic-shape signals (1 to 6) are addressed in
   decryption and out-of-range errors; no plaintext structure; password key
   depends on password and topic; the plaintext guard; known answers.
 - `teagarden-core` `header_wire_member_tests`: the member opens only with the
-  volume's root and id, is deterministic, and must be carried forward.
+  volume's root and id, is deterministic, and must be carried forward; only a
+  higher key generation may replace it, and never drop it.
+- `teagarden-core` `wire::tests`: documents sealed before a rotation open with
+  the kept volume key under rotated openers, and not with a rotated opener
+  alone.
+- `teagarden-cli` (`key-rotation`): `a_rotation_moves_the_seal_to_the_new_credentials_and_keeps_old_documents`
+  (local keys, header member, attach with the new password and the new
+  sentence, the old password finds nothing, an untouched pre-rotation
+  document still opens), `a_resumed_rotation_finds_keys_that_were_staged_but_not_promoted`,
+  the survivor assertions in `revoke_command_scenario` (keys stored under the
+  new hierarchy; an upload after adopting is sealed for the new password),
+  and `wire_seal::tests` for staging, promotion and `rotated`.
 - `teagarden-fuse`: an upload acknowledged without the seal restarts under it
   (`an_upload_acknowledged_without_the_seal_restarts_under_it`; fails with
   the restart removed).
