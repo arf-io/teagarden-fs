@@ -717,8 +717,8 @@ async fn a_read_of_a_volume_with_a_missing_topic_names_the_topic_and_the_volume(
         owner.config.sdo_owner_public_key.as_deref(),
     )
     .await
-    .err()
-    .expect("a volume with a deleted topic does not attach");
+    .map(|_| ())
+    .expect_err("a volume with a deleted topic does not attach");
     let message = format!("{error:#}");
     assert!(
         message.contains(&format!("topic {}", set.extra()[1]))
@@ -781,8 +781,8 @@ async fn a_sealed_header_with_an_unknown_member_stops_attach_with_an_upgrade_mes
         owner.config.sdo_owner_public_key.as_deref(),
     )
     .await
-    .err()
-    .expect("attach must not pick an older revision");
+    .map(|_| ())
+    .expect_err("attach must not pick an older revision");
     assert_eq!(
         format!("{error:#}"),
         format!(
