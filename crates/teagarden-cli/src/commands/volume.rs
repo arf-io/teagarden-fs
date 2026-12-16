@@ -17040,15 +17040,22 @@ mod tests {
 
     /// Everything on Telegram, as the raw bytes it holds.
     #[cfg(feature = "key-rotation")]
-    async fn raw_documents(mock: &MockTransport, group: i64, topic: i64) -> Vec<(i64, Vec<u8>)> {
+    /// Every stored document in the volume's topics (home and extras).
+    async fn raw_documents(
+        mock: &MockTransport,
+        group: i64,
+        topics: &[i64],
+    ) -> Vec<(i64, Vec<u8>)> {
         let mut found = Vec::new();
-        for document in mock
-            .list_topic_documents(group, topic, None, 1000)
-            .await
-            .unwrap()
-        {
-            if let Some(raw) = mock.get_raw(document.message_id) {
-                found.push((document.message_id, raw));
+        for &topic in topics {
+            for document in mock
+                .list_topic_documents(group, topic, None, 1000)
+                .await
+                .unwrap()
+            {
+                if let Some(raw) = mock.get_raw(document.message_id) {
+                    found.push((document.message_id, raw));
+                }
             }
         }
         found
@@ -17099,7 +17106,11 @@ mod tests {
             .await
             .unwrap()
             .message_id;
-        let sealed_before = raw_documents(f.mock.as_ref(), group, topic).await;
+        // Uploads spread over the topic set, so read every topic of it.
+        let topics: Vec<i64> = std::iter::once(topic)
+            .chain(before.config.extra_topic_ids.iter().copied())
+            .collect();
+        let sealed_before = raw_documents(f.mock.as_ref(), group, &topics).await;
         assert!(sealed_before.iter().any(|(id, _)| *id == untouched));
         let before_keys = old_keys.wire_keys(&before.hierarchy);
         for (id, raw) in &sealed_before {
