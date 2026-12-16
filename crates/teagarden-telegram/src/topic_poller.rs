@@ -125,7 +125,14 @@ impl<'a> SetPager<'a> {
             for lane in &self.lanes {
                 let page = self
                     .transport
-                    .list_topic_page(self.group_id, lane.topic, self.min_message_id, None, None, 1)
+                    .list_topic_page(
+                        self.group_id,
+                        lane.topic,
+                        self.min_message_id,
+                        None,
+                        None,
+                        1,
+                    )
                     .await?;
                 if let Some(&id) = page.raw_message_ids.first() {
                     newest = newest.max(Some(id));

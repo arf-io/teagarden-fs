@@ -87,7 +87,15 @@ mod tests {
         let topics = UploadTopics::new();
         topics.install(TopicSet::new(10, &[11, 12]).unwrap());
         // Exactly the id's place in the set, negative ids included.
-        for (id, topic) in [(0, 10), (1, 11), (2, 12), (3, 10), (-1, 12), (-2, 11), (-3, 10)] {
+        for (id, topic) in [
+            (0, 10),
+            (1, 11),
+            (2, 12),
+            (3, 10),
+            (-1, 12),
+            (-2, 11),
+            (-3, 10),
+        ] {
             for _ in 0..20 {
                 assert_eq!(topics.choose(Placement::Publication(id), 99), topic, "{id}");
             }
@@ -97,7 +105,10 @@ mod tests {
         assert_eq!(Placement::Home.pinned_to(5), Placement::Home);
         assert_eq!(topics.choose(Placement::Home.pinned_to(5), 99), 10);
         // Without a set the selected topic is used, as before.
-        assert_eq!(UploadTopics::new().choose(Placement::Publication(5), 99), 99);
+        assert_eq!(
+            UploadTopics::new().choose(Placement::Publication(5), 99),
+            99
+        );
     }
 
     #[test]

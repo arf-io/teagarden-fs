@@ -1294,14 +1294,9 @@ pub(crate) async fn create_with_extra_topics(
             .context("select the new Telegram topic for portable-object uploads")?;
         // More topics for the volume's documents: each is made like the first,
         // with a random title (and a random icon colour on Telegram).
-        let extra_topics = allocate_extra_topics(
-            forum,
-            group_path,
-            topic_id,
-            extra_topic_count,
-            &mut created,
-        )
-        .await?;
+        let extra_topics =
+            allocate_extra_topics(forum, group_path, topic_id, extra_topic_count, &mut created)
+                .await?;
         forum
             .set_upload_topics(
                 teagarden_core::topics::TopicSet::new(topic_id, &extra_topics)

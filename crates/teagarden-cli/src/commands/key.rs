@@ -1997,11 +1997,20 @@ mod tests {
         let before = v.mock.message_ids();
         rotate_with(&rt, &v, &|_| {}).unwrap();
         let after = v.mock.message_ids();
-        let uploaded: Vec<i64> = after.into_iter().filter(|id| !before.contains(id)).collect();
-        assert!(uploaded.len() > v.pre_rotation_msgs.len(), "blocks and a snapshot");
+        let uploaded: Vec<i64> = after
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        assert!(
+            uploaded.len() > v.pre_rotation_msgs.len(),
+            "blocks and a snapshot"
+        );
         for id in uploaded {
             let topic = v.mock.upload_topic_of(id).expect("upload recorded");
-            assert!(set.contains(&topic), "message {id} went to topic {topic}, not {set:?}");
+            assert!(
+                set.contains(&topic),
+                "message {id} went to topic {topic}, not {set:?}"
+            );
         }
         assert_files_exact(&rt, &v, "after rotation");
     }

@@ -82,7 +82,20 @@ async fn a_streamed_upload_goes_to_the_topic_its_publication_id_selects() {
     let set = TopicSet::new(10, &[11, 12, 13]).unwrap();
     mock.set_upload_topics(set.clone()).unwrap();
     let mut seen = BTreeSet::new();
-    for publication in [-7i64, -4, -1, 0, 1, 2, 3, 4, 5, 1_000_003, i64::MIN, i64::MAX] {
+    for publication in [
+        -7i64,
+        -4,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        1_000_003,
+        i64::MIN,
+        i64::MAX,
+    ] {
         let body = [publication as u8; 40];
         let mut source = SliceSource::with_ids(&body, 5_000 + publication % 100, publication);
         let result = mock
@@ -90,7 +103,11 @@ async fn a_streamed_upload_goes_to_the_topic_its_publication_id_selects() {
             .await
             .unwrap();
         let topic = mock.upload_topic_of(result.message_id).unwrap();
-        assert_eq!(topic, set.all()[publication.rem_euclid(4) as usize], "{publication}");
+        assert_eq!(
+            topic,
+            set.all()[publication.rem_euclid(4) as usize],
+            "{publication}"
+        );
         seen.insert(topic);
     }
     assert_eq!(seen.len(), 4, "different ids still reach every topic");
@@ -397,7 +414,10 @@ async fn a_scan_of_four_topics_costs_about_a_request_per_hundred_messages() {
     let requests = mock.topic_page_requests() - before;
     eprintln!("3000 messages over 4 topics: {requests} getReplies requests");
     assert_eq!(seen, (1..=3000).rev().collect::<Vec<_>>());
-    assert!(requests <= 40, "{requests} getReplies requests for 3000 messages");
+    assert!(
+        requests <= 40,
+        "{requests} getReplies requests for 3000 messages"
+    );
 }
 
 /// Messages spread unevenly: one topic holds most, one a few, one none. Every
@@ -408,7 +428,9 @@ async fn a_pager_reads_skewed_topics_once_in_order_at_every_page_size() {
     let topics = [10i64, 11, 12, 13];
     let mut state = 12345u64;
     for id in 1..=517i64 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let topic = match (state >> 33) % 20 {
             0..=13 => topics[0],
             14..=17 => topics[1],
@@ -421,7 +443,10 @@ async fn a_pager_reads_skewed_topics_once_in_order_at_every_page_size() {
         let (seen, sizes) = drain(&mut pager, limit).await;
         assert_eq!(seen, (1..=517).rev().collect::<Vec<_>>(), "limit {limit}");
         let (last, full) = sizes.split_last().unwrap();
-        assert!(full.iter().all(|size| *size == limit), "limit {limit}: {sizes:?}");
+        assert!(
+            full.iter().all(|size| *size == limit),
+            "limit {limit}: {sizes:?}"
+        );
         assert!(*last <= limit);
     }
 }

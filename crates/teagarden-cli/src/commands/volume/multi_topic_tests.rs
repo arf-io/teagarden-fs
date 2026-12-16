@@ -141,7 +141,10 @@ async fn create_makes_one_to_three_extra_topics_and_records_them_everywhere() {
         .unwrap()
         .unwrap();
         assert_eq!(&header.extra_topics, extra);
-        assert_eq!(header.topic_set().unwrap(), opened.config.topic_set().unwrap());
+        assert_eq!(
+            header.topic_set().unwrap(),
+            opened.config.topic_set().unwrap()
+        );
         // The header is in the home topic, whatever the volume's other topics.
         assert_eq!(
             mock.upload_topic_of(mock.message_ids()[0]),
@@ -218,7 +221,12 @@ async fn a_volume_with_no_extra_topics_works_as_before() {
 fn create_calls(mock: &MockTransport) -> usize {
     mock.forum_calls()
         .into_iter()
-        .filter(|call| matches!(call, teagarden_telegram::mock::ForumCall::CreateTopic { .. }))
+        .filter(|call| {
+            matches!(
+                call,
+                teagarden_telegram::mock::ForumCall::CreateTopic { .. }
+            )
+        })
         .count()
 }
 
@@ -247,7 +255,10 @@ async fn zero_extra_topics_makes_one_topic_and_more_than_three_is_refused_up_fro
     .await
     .unwrap_err();
     assert!(format!("{error:#}").contains("--extra-topics"), "{error:#}");
-    assert!(refused.forum_calls().is_empty(), "nothing was asked of Telegram");
+    assert!(
+        refused.forum_calls().is_empty(),
+        "nothing was asked of Telegram"
+    );
 }
 
 /// A create that fails after some topics exist deletes them again, so a failed
@@ -272,13 +283,20 @@ async fn a_create_that_fails_part_way_deletes_the_topics_it_made() {
     .await
     .unwrap_err();
     let message = format!("{error:#}");
-    assert!(message.contains("3 topic(s) this command had created were deleted"), "{message}");
+    assert!(
+        message.contains("3 topic(s) this command had created were deleted"),
+        "{message}"
+    );
     let made: Vec<i64> = (100..103).collect();
     for topic in &made {
         assert!(mock.topic_deleted(*topic), "topic {topic}: {message}");
     }
     assert!(!mock.topic_deleted(103));
-    assert_eq!(std::fs::read_dir(volumes.path()).unwrap().count(), 0, "no local volume");
+    assert_eq!(
+        std::fs::read_dir(volumes.path()).unwrap().count(),
+        0,
+        "no local volume"
+    );
 }
 
 /// A topic the cleanup cannot delete is named in the error, not hidden.
@@ -307,7 +325,10 @@ async fn a_failed_cleanup_names_the_topics_left_in_the_group() {
         message.contains("could not be deleted and are still in the group: 101"),
         "{message}"
     );
-    assert!(!mock.topic_deleted(101) && mock.topic_deleted(100), "{message}");
+    assert!(
+        !mock.topic_deleted(101) && mock.topic_deleted(100),
+        "{message}"
+    );
 }
 
 /// The operator's case: three topics, documents spread over all of them, then a
@@ -629,7 +650,10 @@ async fn delete_resumes_after_a_partial_failure_without_deleting_a_topic_twice()
         vec![extra[0]],
         "the topic that was deleted is recorded, the one that failed is not"
     );
-    assert_eq!(reopened.config.extra_topic_ids, extra, "the set is unchanged");
+    assert_eq!(
+        reopened.config.extra_topic_ids, extra,
+        "the set is unchanged"
+    );
     assert!(mock.topic_deleted(extra[0]) && !mock.topic_deleted(extra[1]));
 
     // The retry skips the recorded topic and finishes the rest.
@@ -741,7 +765,9 @@ async fn a_sealed_header_with_an_unknown_member_stops_attach_with_an_upgrade_mes
     .unwrap()
     .unwrap();
     // The creating session has the keys installed, so this goes up sealed.
-    mock.upload_home(&with_unknown_member(&wire), "h").await.unwrap();
+    mock.upload_home(&with_unknown_member(&wire), "h")
+        .await
+        .unwrap();
 
     let fresh = tempfile::tempdir().unwrap();
     let computer = mock.fork_session();
@@ -858,5 +884,8 @@ async fn every_header_revision_goes_to_the_home_topic() {
     .unwrap()
     .unwrap();
     assert_eq!(newest.revision, 13);
-    assert_eq!(newest.topic_set().unwrap(), opened.config.topic_set().unwrap());
+    assert_eq!(
+        newest.topic_set().unwrap(),
+        opened.config.topic_set().unwrap()
+    );
 }

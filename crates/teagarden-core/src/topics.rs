@@ -150,7 +150,21 @@ mod tests {
     fn a_number_selects_the_same_topic_every_time() {
         let set = TopicSet::new(10, &[11, 12, 14]).unwrap();
         let all = set.all();
-        for n in [0i64, 1, 2, 3, 4, 7, 1000, i64::MAX, -1, -2, -4, -5, i64::MIN] {
+        for n in [
+            0i64,
+            1,
+            2,
+            3,
+            4,
+            7,
+            1000,
+            i64::MAX,
+            -1,
+            -2,
+            -4,
+            -5,
+            i64::MIN,
+        ] {
             assert_eq!(set.pinned(n), all[n.rem_euclid(4) as usize], "{n}");
             assert_eq!(set.pinned(n), set.pinned(n));
         }
