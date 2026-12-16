@@ -52,7 +52,7 @@ async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<
     super::volume::observe_header_revision(&v.base_dir.join("volume.json"), &header)?;
     // A restore publishes a new version: spread it like any other write.
     transport
-        .set_upload_topics(header.topic_set())
+        .set_upload_topics(header.topic_set()?)
         .map_err(|e| anyhow::anyhow!("install the volume's topics: {e}"))?;
     scan_tgfvs_with_source(v, transport, header, restore_id).await
 }

@@ -1132,10 +1132,12 @@ impl HeaderDocument {
         }
     }
 
-    /// The volume's topics: the home topic and the recorded extras.
-    pub fn topic_set(&self) -> crate::topics::TopicSet {
+    /// The volume's topics: the home topic and the recorded extras. Fails when
+    /// the extras are not in canonical form. Decoding a header refuses such a
+    /// set, so this fails only for a header built in memory; it does not fall
+    /// back to the home topic alone, which would read the volume partially.
+    pub fn topic_set(&self) -> Result<crate::topics::TopicSet> {
         crate::topics::TopicSet::new(self.topic_id, &self.extra_topics)
-            .unwrap_or_else(|_| crate::topics::TopicSet::home_only(self.topic_id))
     }
 }
 
@@ -2894,7 +2896,7 @@ mod header_wire_member_tests {
         );
         let decoded = HeaderDocument::decode(&plain, &integrity).unwrap();
         assert!(decoded.extra_topics.is_empty());
-        assert_eq!(decoded.topic_set().all(), vec![42]);
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42]);
 
         // With extras: they are in the authenticated bytes and come back in order.
         header.extra_topics = vec![50, 61, 70];
@@ -2903,7 +2905,13 @@ mod header_wire_member_tests {
         assert_eq!(multi, header.encode(&integrity).unwrap(), "deterministic");
         let decoded = HeaderDocument::decode(&multi, &integrity).unwrap();
         assert_eq!(decoded.extra_topics, vec![50, 61, 70]);
-        assert_eq!(decoded.topic_set().all(), vec![42, 50, 61, 70]);
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42, 50, 61, 70]);
+        // A set that is not canonical is an error, not the home topic alone.
+        let mut bad = decoded.clone();
+        bad.extra_topics = vec![61, 50];
+        assert!(bad.topic_set().is_err());
+        bad.extra_topics = vec![42];
+        assert!(bad.topic_set().is_err(), "home repeated");
 
         // The set is authenticated: flipping a topic id breaks the MAC.
         let at = multi

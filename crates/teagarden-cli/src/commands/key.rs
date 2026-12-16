@@ -701,6 +701,11 @@ async fn rotate_core(
              The epoch has NOT been advanced. No data has been modified."
         );
     };
+    // The re-encrypted blocks and the snapshot spread over the volume's topics
+    // like every other upload. Only the topic set goes on: this path does not
+    // seal what it uploads, and the opening keys `wire_seal::install` falls
+    // back to would make the transport refuse every upload.
+    super::wire_seal::install_topics(transport.as_ref(), &result)?;
 
     let fresh_entry = |b: &teagarden_store::block_store::BlockRecord| RotationBlock {
         block_id_hex: hex::encode(b.block_id),
@@ -1972,6 +1977,33 @@ mod tests {
 
         session_crashes_before_snapshot(&rt, &mut v, 1);
         recover_and_check(&rt, &v, "recovery after the post-rotation session");
+    }
+
+    /// The re-encrypted blocks and the snapshot go to the volume's topics, not
+    /// only to the one topic the connection happens to have selected.
+    #[test]
+    fn rotation_spreads_what_it_uploads_over_the_volumes_topics() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let v = rot_volume(&rt);
+        let mut opened = v.open();
+        opened.config.extra_topic_ids = vec![100, 101, 102];
+        manager::save_config_resealed(
+            &mut opened.config,
+            &opened.hierarchy,
+            &opened.paths.config_path,
+        )
+        .unwrap();
+        let set = opened.config.topic_set().unwrap().all();
+        let before = v.mock.message_ids();
+        rotate_with(&rt, &v, &|_| {}).unwrap();
+        let after = v.mock.message_ids();
+        let uploaded: Vec<i64> = after.into_iter().filter(|id| !before.contains(id)).collect();
+        assert!(uploaded.len() > v.pre_rotation_msgs.len(), "blocks and a snapshot");
+        for id in uploaded {
+            let topic = v.mock.upload_topic_of(id).expect("upload recorded");
+            assert!(set.contains(&topic), "message {id} went to topic {topic}, not {set:?}");
+        }
+        assert_files_exact(&rt, &v, "after rotation");
     }
 
     /// The step boundaries the crash matrix stops a rotation at.

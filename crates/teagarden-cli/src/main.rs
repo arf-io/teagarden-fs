@@ -318,6 +318,14 @@ enum VolumeAction {
         /// description --set`. If omitted, the description is random text.
         #[arg(long, value_name = "TEXT")]
         group_description: Option<String>,
+        /// How many extra forum topics to create besides the volume's own
+        /// topic (0 to 3). The volume's documents are spread over all of its
+        /// topics. If omitted, one to three are made at random. With 0 the
+        /// volume has one topic, as volumes did before several topics were
+        /// supported, and an older teagarden can attach it; a volume with
+        /// extra topics cannot be attached by an older teagarden.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=3))]
+        extra_topics: Option<u8>,
     },
     /// Attach this computer to an existing Telegram forum topic.
     Attach {
@@ -1438,6 +1446,7 @@ async fn main() -> anyhow::Result<()> {
                 key_protection,
                 group_name,
                 group_description,
+                extra_topics,
             } => {
                 commands::volume::create(
                     name,
@@ -1445,6 +1454,7 @@ async fn main() -> anyhow::Result<()> {
                     key_protection,
                     group_name,
                     group_description,
+                    extra_topics.map(usize::from),
                 )
                 .await?;
             }
@@ -2302,6 +2312,29 @@ mod offline_dispatch_tests {
             "replacement"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn volume_create_takes_zero_to_three_extra_topics() {
+        use crate::{Commands, VolumeAction};
+        use clap::Parser;
+        let extra = |args: &[&str]| -> Option<Option<u8>> {
+            let mut argv = vec!["teagarden", "volume", "create"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).ok()?.command? {
+                Commands::Volume {
+                    action: VolumeAction::Create { extra_topics, .. },
+                } => Some(extra_topics),
+                _ => None,
+            }
+        };
+        assert_eq!(extra(&[]), Some(None), "omitted: a random one to three");
+        for n in 0..=3u8 {
+            assert_eq!(extra(&["--extra-topics", &n.to_string()]), Some(Some(n)));
+        }
+        assert_eq!(extra(&["--extra-topics", "4"]), None);
+        assert_eq!(extra(&["--extra-topics", "-1"]), None);
+        assert_eq!(extra(&["--extra-topics", "many"]), None);
     }
 
     #[test]

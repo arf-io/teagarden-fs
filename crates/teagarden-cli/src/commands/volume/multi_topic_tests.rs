@@ -141,7 +141,7 @@ async fn create_makes_one_to_three_extra_topics_and_records_them_everywhere() {
         .unwrap()
         .unwrap();
         assert_eq!(&header.extra_topics, extra);
-        assert_eq!(header.topic_set(), opened.config.topic_set().unwrap());
+        assert_eq!(header.topic_set().unwrap(), opened.config.topic_set().unwrap());
         // The header is in the home topic, whatever the volume's other topics.
         assert_eq!(
             mock.upload_topic_of(mock.message_ids()[0]),
@@ -213,6 +213,101 @@ async fn a_volume_with_no_extra_topics_works_as_before() {
             .unwrap()
             .is_some());
     }
+}
+
+fn create_calls(mock: &MockTransport) -> usize {
+    mock.forum_calls()
+        .into_iter()
+        .filter(|call| matches!(call, teagarden_telegram::mock::ForumCall::CreateTopic { .. }))
+        .count()
+}
+
+/// `--extra-topics 0` makes one topic and nothing a build before several
+/// topics could not read; more than three is refused before Telegram is asked.
+#[tokio::test]
+async fn zero_extra_topics_makes_one_topic_and_more_than_three_is_refused_up_front() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    let opened = create(&mock, cfg.path(), volumes.path(), 0).await;
+    assert_eq!(create_calls(&mock), 1, "the home topic only");
+    assert_eq!(opened.config.topic_set().unwrap().len(), 1);
+
+    let refused = MockTransport::new_unbound();
+    let error = create_with_extra_topics(
+        &refused,
+        &cfg.path().join("group2.json"),
+        volumes.path(),
+        "too-many",
+        PASSWORD,
+        None,
+        false,
+        super::super::group::GroupOptions::named(None),
+        EXTRA_TOPICS_MAX + 1,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("--extra-topics"), "{error:#}");
+    assert!(refused.forum_calls().is_empty(), "nothing was asked of Telegram");
+}
+
+/// A create that fails after some topics exist deletes them again, so a failed
+/// create leaves no empty topics in the group, and nothing local.
+#[tokio::test]
+async fn a_create_that_fails_part_way_deletes_the_topics_it_made() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    // Calls: 1 the home topic, 2 and 3 the first two extras, 4 fails.
+    mock.fail_create_topic_call(4);
+    let error = create_with_extra_topics(
+        &mock,
+        &cfg.path().join("group.json"),
+        volumes.path(),
+        "fails",
+        PASSWORD,
+        None,
+        false,
+        super::super::group::GroupOptions::named(None),
+        3,
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("3 topic(s) this command had created were deleted"), "{message}");
+    let made: Vec<i64> = (100..103).collect();
+    for topic in &made {
+        assert!(mock.topic_deleted(*topic), "topic {topic}: {message}");
+    }
+    assert!(!mock.topic_deleted(103));
+    assert_eq!(std::fs::read_dir(volumes.path()).unwrap().count(), 0, "no local volume");
+}
+
+/// A topic the cleanup cannot delete is named in the error, not hidden.
+#[tokio::test]
+async fn a_failed_cleanup_names_the_topics_left_in_the_group() {
+    let (volumes, cfg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mock = MockTransport::new_unbound();
+    mock.fail_create_topic_call(3);
+    // The cleanup deletes newest first: topic 101 (call 1), then 100 (call 2).
+    mock.fail_delete_topic_call(1);
+    let error = create_with_extra_topics(
+        &mock,
+        &cfg.path().join("group.json"),
+        volumes.path(),
+        "fails",
+        PASSWORD,
+        None,
+        false,
+        super::super::group::GroupOptions::named(None),
+        3,
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("could not be deleted and are still in the group: 101"),
+        "{message}"
+    );
+    assert!(!mock.topic_deleted(101) && mock.topic_deleted(100), "{message}");
 }
 
 /// The operator's case: three topics, documents spread over all of them, then a
@@ -763,5 +858,5 @@ async fn every_header_revision_goes_to_the_home_topic() {
     .unwrap()
     .unwrap();
     assert_eq!(newest.revision, 13);
-    assert_eq!(newest.topic_set(), opened.config.topic_set().unwrap());
+    assert_eq!(newest.topic_set().unwrap(), opened.config.topic_set().unwrap());
 }
