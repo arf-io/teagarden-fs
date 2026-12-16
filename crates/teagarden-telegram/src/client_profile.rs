@@ -105,7 +105,8 @@ pub struct HostFacts {
     pub mac_model_name: Option<String>,
     /// macOS: `sw_vers -productVersion`.
     pub mac_version: Option<String>,
-    /// Linux: `/sys/class/dmi/id/product_name`.
+    /// Linux: `/sys/class/dmi/id/product_name`. Only a product family is ever
+    /// sent (see `linux_family_from_product`).
     pub dmi_product_name: Option<String>,
     /// Linux: `/etc/os-release`.
     pub os_release: Option<String>,
@@ -122,8 +123,12 @@ impl HostFacts {
             ..Self::default()
         };
         if cfg!(target_os = "macos") {
-            facts.mac_hw_model = run_stdout("sysctl", &["-n", "hw.model"]);
-            facts.mac_version = run_stdout("sw_vers", &["-productVersion"]);
+            facts.mac_hw_model = run_stdout("/usr/sbin/sysctl", &["-n", "hw.model"])
+                .map(|text| sanitize(&text))
+                .filter(|text| !text.is_empty());
+            facts.mac_version = run_stdout("/usr/bin/sw_vers", &["-productVersion"])
+                .map(|text| sanitize(&text))
+                .filter(|text| !text.is_empty());
             // Slow (about a second), so only when the identifier is not one we
             // can map ourselves. The profile is stored, so it runs once.
             let known = facts
@@ -132,24 +137,51 @@ impl HostFacts {
                 .and_then(mac_family_from_identifier)
                 .is_some();
             if !known {
-                facts.mac_model_name = run_stdout("system_profiler", &["SPHardwareDataType"])
-                    .as_deref()
-                    .and_then(model_name_from_system_profiler)
-                    .map(str::to_string);
+                facts.mac_model_name =
+                    run_stdout("/usr/sbin/system_profiler", &["SPHardwareDataType"])
+                        .as_deref()
+                        .and_then(model_name_from_system_profiler)
+                        .map(sanitize)
+                        .filter(|text| !text.is_empty());
             }
         }
         if cfg!(target_os = "linux") {
             facts.dmi_product_name = read_trimmed("/sys/class/dmi/id/product_name");
-            facts.os_release = std::fs::read_to_string("/etc/os-release").ok();
+            facts.os_release = read_bounded("/etc/os-release", MAX_FILE_BYTES);
             facts.kernel_release = read_trimmed("/proc/sys/kernel/osrelease");
         }
         facts
     }
 }
 
+/// Longest value kept from anything the host reports. The profile is sent to
+/// Telegram and stored, so a hostile or odd value cannot grow it.
+const MAX_FIELD_CHARS: usize = 64;
+
+/// Most bytes read from a system file or a command's output.
+const MAX_FILE_BYTES: usize = 16 * 1024;
+
+/// Drop control characters (including newlines and escapes), trim, and cap at
+/// [`MAX_FIELD_CHARS`] characters.
+fn sanitize(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    cleaned
+        .trim()
+        .chars()
+        .take(MAX_FIELD_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Run a system tool by absolute path with an empty environment and the C
+/// locale, so neither a planted `PATH` entry nor the user's locale changes what
+/// it runs or says. Output is capped at [`MAX_FILE_BYTES`].
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new(program)
         .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -157,13 +189,26 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    let bytes = &out.stdout[..out.stdout.len().min(MAX_FILE_BYTES)];
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
 }
 
+/// Read at most `limit` bytes of a file, lossily decoded.
+fn read_bounded(path: &str, limit: usize) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A one-line system file, bounded, without control characters.
 fn read_trimmed(path: &str) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let text = text.trim().to_string();
+    let text = sanitize(&read_bounded(path, MAX_FILE_BYTES)?);
     (!text.is_empty()).then_some(text)
 }
 
@@ -223,27 +268,64 @@ fn model_name_from_system_profiler(output: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// DMI product names that firmware vendors leave in place of a real one.
-fn is_placeholder_product(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || [
-            "to be filled by o.e.m.",
-            "to be filled by oem",
-            "system product name",
-            "default string",
-            "not specified",
-            "not applicable",
-            "none",
-            "unknown",
-            "n/a",
-            "o.e.m.",
-            "oem",
-            "type1productconfigid",
-            "system name",
-            "123456789",
-        ]
-        .contains(&lower.as_str())
+/// Product lines that are a family, not a machine. A DMI product name is sent
+/// only when it starts with one of these; everything else (virtual machine
+/// strings such as "QEMU Standard PC" or "KVM", board names, SKUs such as
+/// "20XW0055GE", firmware placeholders) would identify the host or the
+/// hypervisor and becomes "Desktop".
+const LINUX_PRODUCT_FAMILIES: &[&str] = &[
+    "ThinkPad",
+    "ThinkCentre",
+    "ThinkStation",
+    "IdeaPad",
+    "Legion",
+    "Yoga",
+    "XPS",
+    "Latitude",
+    "Precision",
+    "OptiPlex",
+    "Inspiron",
+    "Vostro",
+    "EliteBook",
+    "ProBook",
+    "ZBook",
+    "EliteDesk",
+    "ProDesk",
+    "Spectre",
+    "Pavilion",
+    "Envy",
+    "Omen",
+    "Surface",
+    "ZenBook",
+    "VivoBook",
+    "Aspire",
+    "Swift",
+    "Nitro",
+    "Predator",
+    "Framework Laptop",
+];
+
+/// Vendor prefixes DMI product names carry before the product line.
+const VENDOR_PREFIXES: &[&str] = &["hp ", "dell ", "lenovo ", "asus ", "acer ", "microsoft "];
+
+/// Map a Linux DMI product name to a product family, or `None`.
+fn linux_family_from_product(product: &str) -> Option<&'static str> {
+    if let Some(family) = mac_family_from_identifier(product) {
+        return Some(family); // Linux on Apple hardware reports "MacBookPro11,1".
+    }
+    let lower = product.trim().to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    for prefix in VENDOR_PREFIXES {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped.trim_start();
+            break;
+        }
+    }
+    LINUX_PRODUCT_FAMILIES.iter().copied().find(|family| {
+        let family_lower = family.to_ascii_lowercase();
+        rest.strip_prefix(family_lower.as_str())
+            .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    })
 }
 
 fn device_model(facts: &HostFacts) -> String {
@@ -260,11 +342,12 @@ fn device_model(facts: &HostFacts) -> String {
     {
         return family.to_string();
     }
-    if let Some(name) = facts.dmi_product_name.as_deref() {
-        let name = name.trim();
-        if !is_placeholder_product(name) {
-            return name.to_string();
-        }
+    if let Some(family) = facts
+        .dmi_product_name
+        .as_deref()
+        .and_then(linux_family_from_product)
+    {
+        return family.to_string();
     }
     "Desktop".to_string()
 }
@@ -282,8 +365,8 @@ fn major_minor(version: &str) -> String {
 fn pretty_name_from_os_release(os_release: &str) -> Option<String> {
     os_release.lines().find_map(|line| {
         let value = line.trim().strip_prefix("PRETTY_NAME=")?;
-        let value = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-        (!value.is_empty()).then(|| value.to_string())
+        let value = sanitize(value.trim().trim_matches(|c| c == '"' || c == '\''));
+        (!value.is_empty()).then_some(value)
     })
 }
 
@@ -343,7 +426,7 @@ impl ClientProfile {
         let lang = lang_code(facts);
         Self {
             device_model: device_model(facts),
-            system_version: system_version(facts),
+            system_version: sanitize(&system_version(facts)),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             system_lang_code: lang.clone(),
             lang_code: lang,
@@ -438,11 +521,28 @@ fn read_profile(path: &Path) -> Result<Option<ClientProfile>> {
     Ok(Some(profile))
 }
 
+/// How long a second process waits for the first to finish storing a profile
+/// before it gives up, and after which a lock file is treated as left behind.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Store `profile` at `path` unless another process stored one first, and
 /// return the profile that is on disk. The content is written to a private
 /// temporary file and hard-linked into place, so the file appears complete, with
-/// mode 0600, or not at all, and two first logins cannot both win.
+/// mode 0600, or not at all, and two first logins cannot both win. Where the
+/// filesystem has no hard links (FAT, some SMB and NFS mounts),
+/// [`rename_unless_present`] does the same job.
 fn create_profile(path: &Path, profile: ClientProfile) -> Result<ClientProfile> {
+    create_profile_with(path, profile, |tmp, path| std::fs::hard_link(tmp, path))
+}
+
+/// As [`create_profile`], with the linking step supplied (tests make it fail
+/// the way a filesystem without hard links does).
+fn create_profile_with(
+    path: &Path,
+    profile: ClientProfile,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<ClientProfile> {
     use std::io::Write;
 
     let dir = match path.parent() {
@@ -469,20 +569,77 @@ fn create_profile(path: &Path, profile: ClientProfile) -> Result<ClientProfile> 
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all());
     drop(file);
-    let linked = written
+    let stored = written
         .map_err(|e| session_err(&tmp, "write", e))
-        .and_then(|()| match std::fs::hard_link(&tmp, path) {
+        .and_then(|()| match link(&tmp, path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(session_err(path, "store client profile", e)),
+            // No hard links on this filesystem (or not permitted): rename
+            // instead, which must not replace a profile that is already there.
+            Err(_) => rename_unless_present(&tmp, path),
         });
     let _ = std::fs::remove_file(&tmp);
-    if linked? {
+    if stored? {
         Ok(profile)
     } else {
         // Another process stored a profile first; use theirs.
         read_profile(path)?
             .ok_or_else(|| session_err(path, "client profile vanished while reading", "no file"))
+    }
+}
+
+/// Move `tmp` to `path` unless `path` already exists; `Ok(true)` when this call
+/// stored it, `Ok(false)` when a profile was already there (the caller reads
+/// it). A plain rename replaces an existing file, so the check and the rename
+/// run under an exclusive lock file (`create_new`, which every filesystem
+/// honours), and two processes cannot both rename: the second finds the first's
+/// file and uses it.
+fn rename_unless_present(tmp: &Path, path: &Path) -> Result<bool> {
+    let lock = path.with_extension("json.lock");
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(file) => {
+                drop(file);
+                let result = if path.exists() {
+                    Ok(false)
+                } else {
+                    std::fs::rename(tmp, path)
+                        .map(|()| true)
+                        .map_err(|e| session_err(path, "store client profile", e))
+                };
+                let _ = std::fs::remove_file(&lock);
+                return result;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if path.exists() {
+                    // Give the winner a moment to finish its rename, then use it.
+                    return Ok(false);
+                }
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(session_err(
+                        &lock,
+                        "another process is storing the client profile; remove the lock file if none is running:",
+                        "timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(session_err(&lock, "create lock", e)),
+        }
     }
 }
 
@@ -551,29 +708,103 @@ mod tests {
     }
 
     #[test]
-    fn linux_uses_the_dmi_product_name_and_skips_placeholders() {
-        let facts = |name: &str| HostFacts {
-            dmi_product_name: Some(name.into()),
-            ..HostFacts::default()
+    fn linux_sends_a_product_family_never_a_machine_or_hypervisor_string() {
+        let model = |name: &str| {
+            device_model(&HostFacts {
+                dmi_product_name: Some(name.into()),
+                ..HostFacts::default()
+            })
         };
-        assert_eq!(
-            device_model(&facts("ThinkPad X1 Carbon Gen 11\n")),
-            "ThinkPad X1 Carbon Gen 11"
-        );
-        for placeholder in [
+        for (product, family) in [
+            ("ThinkPad X1 Carbon Gen 11\n", "ThinkPad"),
+            ("HP EliteBook 840 G8 Notebook PC", "EliteBook"),
+            ("OptiPlex 7090", "OptiPlex"),
+            ("Dell XPS 13 9310", "XPS"),
+            ("Lenovo Legion 5 15ACH6H", "Legion"),
+            ("Surface Laptop 4", "Surface"),
+            (
+                "Framework Laptop 13 (AMD Ryzen 7040Series)",
+                "Framework Laptop",
+            ),
+            ("MacBookPro11,1", "MacBook Pro"),
+        ] {
+            assert_eq!(model(product), family, "{product:?}");
+        }
+        // Hypervisors, boards, SKUs, placeholders and empty values all become
+        // "Desktop": each would identify the host or the virtualisation.
+        for other in [
+            "QEMU Standard PC (Q35 + ICH9, 2009)",
+            "Standard PC (i440FX + PIIX, 1996)",
+            "KVM",
+            "KVM Virtual Machine",
+            "VirtualBox",
+            "VMware Virtual Platform",
+            "VMware7,1",
+            "HVM domU",
+            "Google Compute Engine",
+            "Amazon EC2",
+            "20XW0055GE",
+            "MS-7C94",
+            "ROG STRIX B550-F GAMING",
+            "B450M DS3H",
+            "ThinkPadX",
+            "XPSX",
             "To Be Filled By O.E.M.",
             "System Product Name",
             "Default string",
             "",
             "  ",
         ] {
-            assert_eq!(
-                device_model(&facts(placeholder)),
-                "Desktop",
-                "{placeholder:?}"
-            );
+            assert_eq!(model(other), "Desktop", "{other:?}");
         }
         assert_eq!(device_model(&HostFacts::default()), "Desktop");
+    }
+
+    #[test]
+    fn host_strings_lose_control_characters_and_are_capped() {
+        assert_eq!(sanitize("  macOS\u{1b}[31m 15.2\n\r\t "), "macOS[31m 15.2");
+        let long = "x".repeat(500);
+        assert_eq!(sanitize(&long).chars().count(), MAX_FIELD_CHARS);
+        assert_eq!(sanitize(&"é".repeat(100)).chars().count(), MAX_FIELD_CHARS);
+        assert_eq!(sanitize("\u{0}\u{7}"), "");
+
+        // The os-release name and the final profile both pass through it.
+        let os_release = format!("PRETTY_NAME=\"Evil\u{1b}]0;x\u{7} OS {long}\"\n");
+        let name = pretty_name_from_os_release(&os_release).unwrap();
+        assert!(name.chars().count() <= MAX_FIELD_CHARS && !name.chars().any(char::is_control));
+        let profile = ClientProfile::from_facts(&HostFacts {
+            os_release: Some(os_release),
+            mac_version: Some("15.2\u{1b}[2J".into()),
+            ..HostFacts::default()
+        });
+        for field in [
+            &profile.device_model,
+            &profile.system_version,
+            &profile.app_version,
+        ] {
+            assert!(field.chars().count() <= MAX_FIELD_CHARS);
+            assert!(!field.chars().any(char::is_control), "{field:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_tools_run_by_absolute_path_with_a_clean_environment() {
+        // The probe's tools exist where they are called from.
+        for tool in [
+            "/usr/sbin/sysctl",
+            "/usr/bin/sw_vers",
+            "/usr/sbin/system_profiler",
+        ] {
+            assert!(Path::new(tool).is_file(), "{tool}");
+        }
+        // A name that is not a path is not looked up on PATH.
+        assert_eq!(run_stdout("sysctl", &["-n", "hw.model"]), None);
+        // The environment is empty, apart from LC_ALL=C.
+        let env = run_stdout("/usr/bin/env", &[]).unwrap();
+        assert_eq!(env.trim(), "LC_ALL=C");
+        let model = run_stdout("/usr/sbin/sysctl", &["-n", "hw.model"]).unwrap();
+        assert!(!model.trim().is_empty());
     }
 
     #[test]
@@ -838,5 +1069,94 @@ mod tests {
             results.windows(2).all(|pair| pair[0] == pair[1]),
             "{results:?}"
         );
+    }
+
+    fn no_hard_links(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    #[test]
+    fn a_filesystem_without_hard_links_still_stores_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_FILE);
+        let profile = ClientProfile::from_facts(&mac_facts());
+        let stored = create_profile_with(&path, profile.clone(), no_hard_links).unwrap();
+        assert_eq!(stored, profile);
+        let on_disk: ClientProfile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, profile);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode is {mode:o}");
+        }
+        // Neither the temporary file nor the lock is left behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![PROFILE_FILE.to_string()]);
+    }
+
+    #[test]
+    fn the_rename_fallback_never_replaces_an_existing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_FILE);
+        let first = ClientProfile::from_facts(&mac_facts());
+        create_profile_with(&path, first.clone(), no_hard_links).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let mut second = first.clone();
+        second.device_model = "Somebody Else".into();
+        let used = create_profile_with(&path, second, no_hard_links).unwrap();
+        assert_eq!(used, first, "the stored profile wins");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn racing_first_logins_agree_without_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_FILE);
+        let results: Vec<ClientProfile> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|n| {
+                    let path = path.clone();
+                    scope.spawn(move || {
+                        let mut profile = ClientProfile::from_facts(&mac_facts());
+                        profile.device_model = format!("Candidate {n}");
+                        create_profile_with(&path, profile, no_hard_links).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.windows(2).all(|pair| pair[0] == pair[1]),
+            "{results:?}"
+        );
+        let on_disk: ClientProfile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk, results[0]);
+        assert!(!path.with_extension("json.lock").exists());
+    }
+
+    #[test]
+    fn a_lock_left_behind_by_a_crash_does_not_stop_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILE_FILE);
+        let lock = path.with_extension("json.lock");
+        std::fs::write(&lock, b"").unwrap();
+        let old = std::time::SystemTime::now() - LOCK_STALE - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let profile = ClientProfile::from_facts(&mac_facts());
+        let stored = create_profile_with(&path, profile.clone(), no_hard_links).unwrap();
+        assert_eq!(stored, profile);
+        assert!(!lock.exists());
     }
 }
