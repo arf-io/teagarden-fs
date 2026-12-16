@@ -42,3 +42,7 @@ next-claude
 # but not source; never sweep these into a commit via `git add -A`.
 work/
 handoffs/
+
+# Session handover notes name internal hosts and paths. They are kept on the
+# maintainers' forge (branch archive/internal-docs), not in this public tree.
+HANDOFF.md
