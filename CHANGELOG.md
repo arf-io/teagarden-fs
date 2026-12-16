@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Licence: Tea Garden FS is licensed under the Apache License, Version 2.0
+  from this release on (`LICENSE`, `NOTICE`, `license = "Apache-2.0"` in
+  `Cargo.toml`). 1.0.0 and earlier stay under the MIT License they were
+  released with.
 - A volume can have several forum topics. `volume create` makes one to three
   extra topics (random titles and icon colours) besides the home topic you
   name in `volume attach GROUP_ID:TOPIC_ID`. Each file object, metadata

@@ -89,4 +89,5 @@ Be respectful and constructive, and follow the [Code of Conduct](CODE_OF_CONDUCT
 ## License
 
 By contributing, you agree that your contributions are licensed under the
-[MIT License](LICENSE).
+[Apache License, Version 2.0](LICENSE). Releases up to and including 1.0.0 were
+MIT-licensed; see [NOTICE](NOTICE).
