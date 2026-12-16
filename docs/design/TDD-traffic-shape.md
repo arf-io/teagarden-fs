@@ -556,6 +556,40 @@ Making the poller adopt a changed header set is its own change, so adding
 topics waits for it. The header rule (a successor may add, never drop) and the
 transport call (`set_upload_topics` replaces the set) are ready for it.
 
+What the change has to cover, found while reading the code for it:
+- `start_prepared_sdo_mount_poller` reads the header a second time
+  (`discover_latest_header`) and takes the watcher's topic set from that
+  second read, while the mount scan took its set from the first. A header
+  published between the two reads gives the scan one set and the watcher
+  another. Both must use the same header.
+- `refresh_device_transition` and `encode_slot_header` build their topic set
+  from the local config (`config.topic_set()`, `config.telegram_topic_id`),
+  not from the newest header. After an add they would read, or write, the old
+  set until the config is updated.
+- A watcher that adopts a new topic must first read that topic from its
+  creation id (the topic id is its first message id, so ids above it are the
+  topic's whole history), and only then resume the shared cursor. The cursor
+  is one message id for the whole set; it is already past the messages that
+  landed in the new topic before the watcher knew of it.
+- Precondition: every computer of the volume runs a build with the header scan
+  that stops on a header it cannot parse (above). An older build skips the new
+  header, as junk, and keeps the old set silently; with the scan above it stops
+  and says to upgrade. Adding a topic is safe only after every computer has
+  that build.
+
+**Topic ids show the grouping.** `volume create` makes the extra topics straight
+after the home topic, with the same account, so their ids (a topic id is the id
+of its creation message) are close to consecutive, with only the volume's own
+messages and other accounts' between them. Anyone who can list the group's
+topics can see that these topics were made together, and which ones. Options,
+none built: create the extras later, at random times (costs: a first header
+that names topics that do not exist yet, or an add-topic that is not built, and
+a window with one topic); create a pool of topics ahead, some unused, so ids do
+not follow volume creation (costs: empty topics in the group that look odd, and
+a pool to manage and delete); share topics between volumes (costs: a volume's
+readers then page through another volume's messages, and `volume delete` could
+no longer delete a topic outright).
+
 **Tests** (against `MockTransport`; none touches Telegram):
 - core: header round trip and absence, a header and a config written before
   this change decode and open unchanged, the canonical-form rules, the
