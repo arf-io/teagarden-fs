@@ -33,7 +33,10 @@
 name: ci
 
 on:
+  # Feature branches are tested through their pull requests; a push to every
+  # branch would queue a full run per commit on the one shared runner.
   push:
+    branches: [main, integration]
   pull_request:
   workflow_dispatch:
 
