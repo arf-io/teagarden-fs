@@ -7644,7 +7644,8 @@ mod tests {
         let path = spool.intent_path.clone();
         let version = spool.intent.metadata.version_id;
         let acknowledged = spool.intent.acknowledged.clone();
-        let parts = spool
+        // The inner document's parts; the sealed upload adds its padding.
+        let inner_parts = spool
             .intent
             .plan
             .as_ref()
@@ -7652,7 +7653,7 @@ mod tests {
             .wire_len()
             .div_ceil(512 * 1024) as usize;
         assert!(acknowledged.len() > 4);
-        assert!(acknowledged.len() < parts);
+        assert!(acknowledged.len() < inner_parts);
         let before = transport.file_upload_metrics().2;
         assert_eq!(spool.written, bytes.len() as u64);
         drop(spool);
@@ -7660,12 +7661,16 @@ mod tests {
         // Reopen the durable files, rather than retaining the in-memory progress.
         fs.handles.remove_spool(true, fh);
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert_eq!(transport.message_count(), 1);
+        // Every part of the stored (sealed, padded) document was sent exactly
+        // once across the two attempts.
+        let stored = transport.message_ids()[0];
+        let parts = (transport.get_raw(stored).unwrap().len() as u64).div_ceil(512 * 1024) as usize;
         assert_eq!(
             transport.file_upload_metrics().2 - before,
             parts - acknowledged.len(),
             "acknowledged offsets must never be sent again"
         );
-        assert_eq!(transport.message_count(), 1);
         assert!(!path.exists());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
             &transport.get_document(1).unwrap(),

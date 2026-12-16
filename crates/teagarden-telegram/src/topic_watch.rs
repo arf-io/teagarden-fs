@@ -23,6 +23,17 @@ use tokio::sync::Notify;
 /// Topic id of a forum's General topic, whose messages carry no topic header.
 pub const GENERAL_TOPIC_ID: i64 = 1;
 
+/// The bare channel id of `id`, which may be in the Bot API's `-100…` form.
+/// Pushed updates carry the bare id.
+pub fn bare_channel_id(id: i64) -> i64 {
+    const BOT_API_OFFSET: i64 = 1_000_000_000_000;
+    if id < -BOT_API_OFFSET {
+        -id - BOT_API_OFFSET
+    } else {
+        id
+    }
+}
+
 /// One wake per watched `(channel id, topic id)`.
 type Watchers = HashMap<(i64, i64), Arc<Notify>>;
 
@@ -46,7 +57,7 @@ impl TopicWake {
         self.watchers
             .lock()
             .expect("topic watchers")
-            .entry((channel_id, topic_id))
+            .entry((bare_channel_id(channel_id), topic_id))
             .or_default()
             .clone()
     }
@@ -69,7 +80,7 @@ impl TopicWake {
             .watchers
             .lock()
             .expect("topic watchers")
-            .get(&(channel_id, topic_id))
+            .get(&(bare_channel_id(channel_id), topic_id))
             .cloned();
         if let Some(watcher) = watcher {
             watcher.notify_one();
@@ -228,6 +239,36 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A volume stores the bare channel id, but a watch or delivery in the Bot
+    /// API's `-100…` form names the same channel.
+    #[test]
+    fn bot_api_and_bare_channel_ids_name_one_channel() {
+        assert_eq!(bare_channel_id(-1_002_345_678_901), 2_345_678_901);
+        assert_eq!(bare_channel_id(2_345_678_901), 2_345_678_901);
+        let wake = TopicWake::new();
+        let watched = wake.watch(-1_002_345_678_901, 42);
+        wake.deliver_update(&tl::enums::Update::NewChannelMessage(
+            tl::types::UpdateNewChannelMessage {
+                message: tl::enums::Message::Empty(tl::types::MessageEmpty {
+                    id: 1,
+                    peer_id: None,
+                }),
+                pts: 1,
+                pts_count: 1,
+            },
+        ));
+        wake.deliver(2_345_678_901, 42);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), watched.notified())
+                .await
+                .expect("the bare id wakes a watch made with the Bot API id");
+        });
     }
 
     #[test]

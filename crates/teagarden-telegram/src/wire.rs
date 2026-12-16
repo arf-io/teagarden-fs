@@ -46,11 +46,52 @@ struct Opened {
     inner_len: u64,
 }
 
-/// Open the prefix and inner-length field at the start of `head`.
-fn open_head(keys: &WireKeys, head: &[u8]) -> Option<Opened> {
-    let stream = keys.open_prefix(head)?;
-    let inner_len = stream.inner_len(head.get(SEAL_PREFIX_LEN..)?).ok()?;
-    Some(Opened { stream, inner_len })
+/// What the start of a stored document says about it.
+enum Head {
+    /// Sealed for these keys, with a verified inner length.
+    Sealed(Opened),
+    /// Not sealed for these keys. `known` is false when the head was shorter
+    /// than a seal head, so a later, complete read may still find a seal.
+    Plain { known: bool },
+    /// The prefix opens but the length field is cut short or does not verify.
+    Damaged,
+}
+
+impl Head {
+    /// The classification to cache, if the head settles it.
+    fn cacheable(&self) -> Option<Option<Opened>> {
+        match self {
+            Head::Sealed(opened) => Some(Some(opened.clone())),
+            Head::Plain { known: true } => Some(None),
+            Head::Plain { known: false } | Head::Damaged => None,
+        }
+    }
+}
+
+/// Classify a document by the bytes at its start.
+fn open_head(keys: &WireKeys, head: &[u8]) -> Head {
+    let Some(stream) = keys.open_prefix(head) else {
+        return Head::Plain {
+            known: head.len() >= SEAL_PREFIX_LEN + LENGTH_FIELD_LEN as usize,
+        };
+    };
+    match head
+        .get(SEAL_PREFIX_LEN..)
+        .map(|field| stream.inner_len(field))
+    {
+        Some(Ok(inner_len)) => Head::Sealed(Opened { stream, inner_len }),
+        _ => Head::Damaged,
+    }
+}
+
+fn damaged() -> TelegramError {
+    TelegramError::Download(
+        "a sealed document is truncated or its length field does not verify".into(),
+    )
+}
+
+fn short_read() -> TelegramError {
+    TelegramError::Download("a sealed document returned fewer bytes than it holds".into())
 }
 
 /// Bytes at the start of a sealed document that hold the prefix, the length
@@ -145,8 +186,12 @@ impl WireState {
         let Some(keys) = self.keys() else {
             return raw;
         };
-        match open_head(&keys, &raw) {
-            Some(opened) => {
+        let head = open_head(&keys, &raw);
+        if let Some(known) = head.cacheable() {
+            self.remember(message_id, known);
+        }
+        match head {
+            Head::Sealed(opened) => {
                 let start = opened.stream.inner_start();
                 let inner = start.checked_add(opened.inner_len).and_then(|end| {
                     raw.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
@@ -158,13 +203,11 @@ impl WireState {
                 if opened.stream.apply(0, &mut inner).is_err() {
                     return raw;
                 }
-                self.remember(message_id, Some(opened));
                 inner
             }
-            None => {
-                self.remember(message_id, None);
-                raw
-            }
+            // A damaged sealed document is returned as it is; its inner
+            // format's own authentication rejects it.
+            Head::Plain { .. } | Head::Damaged => raw,
         }
     }
 
@@ -196,31 +239,42 @@ impl WireState {
                         TelegramError::Download("range too large for a sealed document".into())
                     })?;
                 let mut bytes = raw(0, want).await?;
-                let opened = open_head(&keys, &bytes);
-                self.remember(message_id, opened.clone());
-                return match opened {
-                    Some(opened) => {
-                        let start = (opened.stream.inner_start() as usize).min(bytes.len());
+                let head = open_head(&keys, &bytes);
+                if let Some(known) = head.cacheable() {
+                    self.remember(message_id, known);
+                }
+                return match head {
+                    Head::Sealed(opened) => {
+                        let start = opened.stream.inner_start() as usize;
                         let take = (len as u64).min(opened.inner_len) as usize;
-                        let end = (start + take).min(bytes.len());
-                        let mut inner = bytes[start..end].to_vec();
+                        let mut inner = bytes
+                            .get(start..start + take)
+                            .ok_or_else(short_read)?
+                            .to_vec();
                         opened
                             .stream
                             .apply(0, &mut inner)
                             .map_err(|e| TelegramError::Download(e.to_string()))?;
                         Ok(inner)
                     }
-                    None => {
+                    Head::Plain { .. } => {
                         bytes.truncate(len as usize);
                         Ok(bytes)
                     }
+                    Head::Damaged => Err(damaged()),
                 };
             }
             None => {
-                let head = raw(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
-                let opened = open_head(&keys, &head);
-                self.remember(message_id, opened.clone());
-                opened
+                let bytes = raw(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
+                let head = open_head(&keys, &bytes);
+                if let Some(known) = head.cacheable() {
+                    self.remember(message_id, known);
+                }
+                match head {
+                    Head::Sealed(opened) => Some(opened),
+                    Head::Plain { .. } => None,
+                    Head::Damaged => return Err(damaged()),
+                }
             }
         };
         match opened {
@@ -237,8 +291,15 @@ impl WireState {
                     return Ok(Vec::new());
                 }
                 let len = u64::from(len).min(opened.inner_len - offset) as u32;
-                let start = opened.stream.inner_start() + offset;
+                let start = opened
+                    .stream
+                    .inner_start()
+                    .checked_add(offset)
+                    .ok_or_else(damaged)?;
                 let mut bytes = raw(start, len).await?;
+                if bytes.len() < len as usize {
+                    return Err(short_read());
+                }
                 opened
                     .stream
                     .apply(offset, &mut bytes)
@@ -273,10 +334,16 @@ impl WireState {
         let opened = match self.cached(message_id) {
             Some(known) => known,
             None => {
-                let head = range(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
-                let opened = open_head(&keys, &head);
-                self.remember(message_id, opened.clone());
-                opened
+                let bytes = range(0, (SEAL_PREFIX_LEN as u64 + LENGTH_FIELD_LEN) as u32).await?;
+                let head = open_head(&keys, &bytes);
+                if let Some(known) = head.cacheable() {
+                    self.remember(message_id, known);
+                }
+                match head {
+                    Head::Sealed(opened) => Some(opened),
+                    Head::Plain { .. } => None,
+                    Head::Damaged => return Err(damaged()),
+                }
             }
         };
         let Some(opened) = opened else {
@@ -284,11 +351,17 @@ impl WireState {
         };
         let take = u64::from(len).min(opened.inner_len);
         let offset = opened.inner_len - take;
-        let mut bytes = range(opened.stream.inner_start() + offset, take as u32).await?;
+        if !WireStream::range_fits(offset, take) {
+            return Err(damaged());
+        }
+        let start = opened
+            .stream
+            .inner_start()
+            .checked_add(offset)
+            .ok_or_else(damaged)?;
+        let mut bytes = range(start, take as u32).await?;
         if bytes.len() as u64 != take {
-            return Err(TelegramError::Download(
-                "sealed document is shorter than its inner length".into(),
-            ));
+            return Err(short_read());
         }
         opened
             .stream
@@ -705,6 +778,15 @@ mod tests {
             .read_tail(10, 64, range(cut.clone()), tail(cut))
             .await
             .is_err());
+        // A forged length is an error, never a panic or a read of the padding.
+        for bit in [0u8, 7] {
+            let mut forged = sealed.clone();
+            forged[SEAL_PREFIX_LEN + 7] ^= 1 << bit;
+            assert!(state
+                .read_tail(20 + i64::from(bit), 64, range(forged.clone()), tail(forged))
+                .await
+                .is_err());
+        }
         // Without keys, tails pass through.
         let plain = WireState::default();
         let got = plain
@@ -712,5 +794,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, sealed[sealed.len() - 8..]);
+    }
+
+    /// A read cut short is never remembered as "not sealed", a forged length
+    /// is an error rather than padding or plaintext, and a sealed range that
+    /// comes back short is an error.
+    #[tokio::test]
+    async fn short_and_forged_reads_are_errors_not_plaintext() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let inner: Vec<u8> = (0..20_000u32).map(|i| (i * 11) as u8).collect();
+        let sealed = wire::seal(&keys(), &inner, wire::MAX_DOCUMENT_LEN).unwrap();
+        let state = WireState::default();
+        state.install(keys()).unwrap();
+
+        // The first request returns 50 bytes; later ones are complete.
+        let cut_once = Arc::new(AtomicBool::new(true));
+        let flaky = |doc: Vec<u8>, cut: Arc<AtomicBool>| {
+            move |offset: u64, len: u32| {
+                let doc = doc.clone();
+                let cut = cut.clone();
+                async move {
+                    let start = (offset as usize).min(doc.len());
+                    let mut end = (start + len as usize).min(doc.len());
+                    if cut.swap(false, Ordering::SeqCst) {
+                        end = end.min(start + 50);
+                    }
+                    Ok(doc[start..end].to_vec())
+                }
+            }
+        };
+        let first = state
+            .read_range(1, 100, 10, flaky(sealed.clone(), cut_once.clone()))
+            .await
+            .unwrap();
+        // Too short to classify: returned as stored, and not remembered.
+        assert_eq!(first, sealed[100..110]);
+        let second = state
+            .read_range(1, 100, 10, flaky(sealed.clone(), cut_once.clone()))
+            .await
+            .unwrap();
+        assert_eq!(second, inner[100..110]);
+
+        // A sealed range that comes back short is an error.
+        let cut = Arc::new(AtomicBool::new(false));
+        state
+            .read_range(2, 0, 4, flaky(sealed.clone(), cut.clone()))
+            .await
+            .unwrap();
+        cut.store(true, Ordering::SeqCst);
+        assert!(state
+            .read_range(2, 1000, 5000, flaky(sealed.clone(), cut.clone()))
+            .await
+            .is_err());
+
+        // A forged length field: an error for ranges, the raw bytes (which the
+        // inner format rejects) for whole downloads, and never remembered.
+        let mut forged = sealed.clone();
+        forged[SEAL_PREFIX_LEN] ^= 1;
+        let never = Arc::new(AtomicBool::new(false));
+        for offset in [0u64, 500] {
+            assert!(state
+                .read_range(3, offset, 10, flaky(forged.clone(), never.clone()))
+                .await
+                .is_err());
+        }
+        assert_eq!(state.open_download(3, forged.clone()), forged);
+        assert!(state.cached(3).is_none());
     }
 }
