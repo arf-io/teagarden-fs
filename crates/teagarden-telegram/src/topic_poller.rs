@@ -98,8 +98,43 @@ pub async fn collect_topic_batch(
     })
 }
 
-/// Poll cadence: four seconds after recent filesystem activity and thirty
-/// seconds while idle.
-pub fn poll_interval(active: bool) -> Duration {
-    Duration::from_secs(if active { 4 } else { 30 })
+/// Shortest wait before a watcher re-reads its topic with no push.
+pub const RESYNC_MIN: Duration = Duration::from_secs(3 * 60);
+/// Longest wait before a watcher re-reads its topic with no push.
+pub const RESYNC_MAX: Duration = Duration::from_secs(9 * 60);
+/// Shortest pause between a push and the read it causes.
+pub const SETTLE_MIN: Duration = Duration::from_millis(500);
+/// Longest pause between a push and the read it causes.
+pub const SETTLE_MAX: Duration = Duration::from_millis(3000);
+
+/// How long a watcher waits for a push before re-reading its topic anyway:
+/// drawn afresh each time between [`RESYNC_MIN`] and [`RESYNC_MAX`]. The
+/// re-read covers pushes a session missed; it is not the way changes arrive.
+pub fn resync_delay() -> Duration {
+    random_between(RESYNC_MIN, RESYNC_MAX)
+}
+
+/// Shortest wait before re-reading after a re-read found documents no push
+/// announced.
+pub const SHORT_RESYNC_MIN: Duration = Duration::from_secs(30);
+/// Longest wait before re-reading after a re-read found documents no push
+/// announced.
+pub const SHORT_RESYNC_MAX: Duration = Duration::from_secs(90);
+
+/// The wait after a re-read that found documents no push announced: pushes
+/// may not be arriving, so re-read sooner until a re-read finds nothing new.
+pub fn short_resync_delay() -> Duration {
+    random_between(SHORT_RESYNC_MIN, SHORT_RESYNC_MAX)
+}
+
+/// The pause after a push before reading the topic, so the several documents
+/// of one save are read together rather than one request per push.
+pub fn settle_delay() -> Duration {
+    random_between(SETTLE_MIN, SETTLE_MAX)
+}
+
+fn random_between(low: Duration, high: Duration) -> Duration {
+    use rand::Rng;
+    let span = high.saturating_sub(low).as_millis() as u64;
+    low + Duration::from_millis(rand::thread_rng().gen_range(0..=span))
 }

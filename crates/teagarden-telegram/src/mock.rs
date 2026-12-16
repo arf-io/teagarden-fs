@@ -124,6 +124,11 @@ pub struct MockTransport {
     hang_uploads: AtomicBool,
     /// Every [`ForumAdmin`] call, in order.
     forum_calls: Mutex<Vec<ForumCall>>,
+    /// Watchers a test wakes with [`MockTransport::push_topic_message`], as
+    /// Telegram's pushes wake a real session's watchers.
+    topic_wake: crate::topic_watch::TopicWake,
+    /// Topic page requests served, for cadence tests.
+    topic_page_requests: AtomicUsize,
     /// Next topic id `create_topic` hands out.
     next_topic_id: AtomicI64,
     /// If true, every [`ForumAdmin`] call fails (after being recorded).
@@ -230,6 +235,8 @@ impl MockTransport {
             fail_deletes: AtomicBool::new(false),
             hang_uploads: AtomicBool::new(false),
             forum_calls: Mutex::new(Vec::new()),
+            topic_wake: crate::topic_watch::TopicWake::new(),
+            topic_page_requests: AtomicUsize::new(0),
             next_topic_id: AtomicI64::new(100),
             fail_forum: AtomicBool::new(false),
             withhold_metadata_acks: Mutex::new(0),
@@ -300,6 +307,16 @@ impl MockTransport {
             .lock()
             .unwrap()
             .insert(message_id, (group_id, topic_id));
+    }
+
+    /// Wake the watchers of a topic, as a pushed new message would.
+    pub fn push_topic_message(&self, group_id: i64, topic_id: i64) {
+        self.topic_wake.deliver(group_id, topic_id);
+    }
+
+    /// Topic page requests served so far.
+    pub fn topic_page_requests(&self) -> usize {
+        self.topic_page_requests.load(Ordering::Relaxed)
     }
 
     /// Ids of every stored message, ascending.
@@ -819,6 +836,10 @@ impl Default for MockTransport {
 
 #[async_trait::async_trait]
 impl BlockTransport for MockTransport {
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        Some(self.topic_wake.clone())
+    }
+
     async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
         let mut source = crate::transfer::SliceSource::new(data);
         self.upload_file_source(&mut source, filename, crate::transfer::DEFAULT_PART_TIMEOUT)
@@ -912,6 +933,7 @@ impl BlockTransport for MockTransport {
         offset_id: Option<i64>,
         limit: usize,
     ) -> Result<TopicDocumentPage> {
+        self.topic_page_requests.fetch_add(1, Ordering::Relaxed);
         if !self.connected.load(Ordering::Relaxed) {
             return Err(TelegramError::NotConnected);
         }

@@ -305,9 +305,11 @@ These are recorded for the operator to decide on; each needs its own change.
    the group and promote it to administrator with an empty rank; the bots
    are visible members, and Bot API uploads go to api.telegram.org under
    the bot's token.
-6. **Structure and timing.** One forum topic per volume, a header document at
-   creation and at each policy change, and topic polling every 4 s while
-   active and every 30 s while idle (`topic_poller::poll_interval`).
+6. **Structure and timing.** One forum topic per volume, and a header
+   document at creation and at each policy change. Topic polling every 4 s
+   while active and every 30 s while idle was replaced by pushed updates and a
+   random 3–9 minute resync ([TDD-traffic-shape.md](TDD-traffic-shape.md),
+   section 6).
 7. **History.** Plaintext documents uploaded by 1.0.0 remain until deleted.
    The operator deleted theirs on 15 December 2026. A 1.0.0 volume whose
    header and file documents were deleted cannot be attached, sealed or

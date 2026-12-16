@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A mounted volume learns of new documents from Telegram's pushed updates
+  instead of reading its topic every 4 s while active and every 30 s while
+  idle. Without a push it re-reads the topic after a random 3 to 9 minutes,
+  or every 30 to 90 seconds after a re-read finds documents no push
+  announced.
+  Every logged-in session now reads its update stream, which was opened and
+  never read, so its queue no longer grows while a mount runs.
 - Every document a volume sends to Telegram is sealed and named with a random
   UUID. Telegram no longer sees `teagarden-*.tgh`/`.tgf`/`.tgk` names, format
   magics, the volume UUID, group and topic ids, salt, KDF cost, slot labels,

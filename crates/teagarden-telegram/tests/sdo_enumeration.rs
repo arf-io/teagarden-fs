@@ -1,7 +1,9 @@
 use std::time::Duration;
 use teagarden_telegram::client::BlockTransport;
 use teagarden_telegram::mock::MockTransport;
-use teagarden_telegram::topic_poller::{collect_topic_batch, poll_interval};
+use teagarden_telegram::topic_poller::{
+    collect_topic_batch, resync_delay, settle_delay, RESYNC_MAX, RESYNC_MIN, SETTLE_MAX, SETTLE_MIN,
+};
 
 #[tokio::test]
 async fn topic_poller_captures_fixed_high_water_and_applies_raw_pages_ascending() {
@@ -24,10 +26,27 @@ async fn topic_poller_captures_fixed_high_water_and_applies_raw_pages_ascending(
     assert_eq!(batch.documents.last().unwrap().message_id, 245);
 }
 
+/// The resync is minutes, never the old seconds, and varies between draws;
+/// the pause after a push is a few seconds.
 #[test]
-fn topic_polling_uses_short_active_and_long_idle_intervals() {
-    assert_eq!(poll_interval(true), Duration::from_secs(4));
-    assert_eq!(poll_interval(false), Duration::from_secs(30));
+fn resync_and_settle_delays_are_random_within_their_bounds() {
+    assert!(RESYNC_MIN >= Duration::from_secs(3 * 60));
+    let resyncs: Vec<Duration> = (0..200).map(|_| resync_delay()).collect();
+    assert!(resyncs
+        .iter()
+        .all(|d| (RESYNC_MIN..=RESYNC_MAX).contains(d)));
+    assert!(
+        resyncs.iter().any(|d| *d != resyncs[0]),
+        "resync never varies"
+    );
+    let settles: Vec<Duration> = (0..200).map(|_| settle_delay()).collect();
+    assert!(settles
+        .iter()
+        .all(|d| (SETTLE_MIN..=SETTLE_MAX).contains(d)));
+    assert!(
+        settles.iter().any(|d| *d != settles[0]),
+        "settle never varies"
+    );
 }
 
 #[tokio::test]

@@ -41,6 +41,12 @@ impl MultiTransport {
 
 #[async_trait::async_trait]
 impl BlockTransport for MultiTransport {
+    /// Any session's pushes cover the group: the first session that
+    /// receives them wakes the watchers.
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        self.transports.iter().find_map(|t| t.topic_wake())
+    }
+
     async fn telegram_user_id(&self) -> Result<Option<i64>> {
         self.transports[0].telegram_user_id().await
     }

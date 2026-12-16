@@ -45,7 +45,8 @@ To use the volume on another computer, transfer or establish a Telegram login an
 run `volume attach GROUP_ID:TOPIC_ID --owner-public-key OWNER_HEX`. Copy the owner
 public key from the creating computer over a trusted channel. Attach prints the
 owner fingerprint and reconstructs the volume from Telegram. Computers can mount
-read-write at the same time; each polls the topic. The last write wins, every
+read-write at the same time; each is told of new documents by Telegram's pushed
+updates. The last write wins, every
 version is kept, and no conflict copies are made. See the [user guide](docs/USER_GUIDE.md).
 
 `volume history` shows versions from all computers, with full UUIDs, including

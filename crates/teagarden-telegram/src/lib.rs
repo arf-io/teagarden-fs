@@ -16,8 +16,10 @@ pub mod client;
 /// Error type and `Result` alias for the transport layer.
 pub mod error;
 mod session;
-/// Fixed-high-water raw-topic polling and activity-aware cadence.
+/// Fixed-high-water raw-topic reads and the watcher's resync cadence.
 pub mod topic_poller;
+/// Pushed updates as the wake signal for topic watchers.
+pub mod topic_watch;
 /// Configuration, channel reference, and operation result/stat types.
 pub mod types;
 

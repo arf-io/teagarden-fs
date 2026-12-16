@@ -67,6 +67,12 @@ pub trait BlockTransport: Send + Sync {
     /// Upload encrypted block data, returns the message ID.
     async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult>;
 
+    /// Watchers this transport wakes when Telegram pushes a new topic message,
+    /// or `None` for a transport that receives no pushes.
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        None
+    }
+
     /// Upload one complete TGFV file object through the primary user MTProto session.
     /// Multi-session implementations must not route large file objects through Bot API.
     async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
@@ -324,10 +330,14 @@ pub struct TelegramClient {
     part_client: Mutex<Option<Client>>,
     /// Session storage retained so a QR login can set the account's home DC.
     session: Mutex<Option<Arc<SqliteSession>>>,
-    /// The single ordered update stream attached to this client's sender pool.
-    /// Nothing reads it any more (only the removed BotFather dialog did); it is
-    /// held so the connection keeps the stream it was created with.
+    /// The update stream of a session that is not logged in yet, held so the
+    /// connection keeps the stream it was created with.
     _updates: Mutex<Option<UpdateStream>>,
+    /// The task reading a logged-in session's update stream. Replacing or
+    /// dropping it stops the task.
+    update_drain: std::sync::Mutex<Option<crate::topic_watch::UpdateDrain>>,
+    /// Watchers woken by pushed topic messages; survives reconnects.
+    topic_wake: crate::topic_watch::TopicWake,
     /// Cached password token from sign_in() for 2FA flow.
     password_token: Mutex<Option<PasswordToken>>,
     /// Cached authenticated user (avoids repeated get_me() calls).
@@ -474,6 +484,8 @@ impl TelegramClient {
             part_client: Mutex::new(None),
             session: Mutex::new(None),
             _updates: Mutex::new(None),
+            update_drain: std::sync::Mutex::new(None),
+            topic_wake: crate::topic_watch::TopicWake::new(),
             password_token: Mutex::new(None),
             me_cache: Mutex::new(None),
             channel_cache: Mutex::new(initial_channel),
@@ -542,6 +554,21 @@ impl TelegramClient {
         Ok((client, updates))
     }
 
+    /// A session that logs in after connecting starts reading the update
+    /// stream it was connected with.
+    async fn drain_updates_after_login(&self) {
+        if let Some(updates) = self._updates.lock().await.take() {
+            self.start_update_drain(updates);
+        }
+    }
+
+    /// Read a logged-in session's pushed updates from now on, replacing any
+    /// earlier session's reader.
+    fn start_update_drain(&self, updates: UpdateStream) {
+        let drain = crate::topic_watch::spawn_drain(updates, self.topic_wake.clone());
+        *self.update_drain.lock().expect("update drain") = Some(drain);
+    }
+
     /// Connect to Telegram and restore session if available.
     pub async fn connect(&self) -> Result<AuthState> {
         tracing::info!("Connecting to Telegram...");
@@ -554,7 +581,7 @@ impl TelegramClient {
 
         if authorized {
             self.connected.store(true, Ordering::SeqCst);
-            *self._updates.lock().await = Some(updates);
+            self.start_update_drain(updates);
             *self.inner.lock().await = Some(client);
             tracing::info!("Telegram: already authenticated");
             Ok(AuthState::Authenticated)
@@ -603,6 +630,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -640,6 +668,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -710,6 +739,7 @@ impl TelegramClient {
             if matches!(&result, tl::enums::auth::Authorization::Authorization(_)) {
                 self.cache_qr_authorization(&result).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 return Ok(());
             }
@@ -750,6 +780,7 @@ impl TelegramClient {
         match client.sign_in(&token.inner, code).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
@@ -776,6 +807,7 @@ impl TelegramClient {
         match client.check_password(token, password).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
@@ -804,7 +836,7 @@ impl TelegramClient {
         }
 
         self.connected.store(true, Ordering::SeqCst);
-        *self._updates.lock().await = Some(updates);
+        self.start_update_drain(updates);
         *self.inner.lock().await = Some(client);
         tracing::info!("bot session authenticated");
 
@@ -1230,6 +1262,10 @@ pub struct LoginToken {
 
 #[async_trait::async_trait]
 impl BlockTransport for TelegramClient {
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        Some(self.topic_wake.clone())
+    }
+
     async fn telegram_user_id(&self) -> Result<Option<i64>> {
         self.ensure_connected()?;
         if let Some(user) = self.me_cache.lock().await.as_ref() {

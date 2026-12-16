@@ -151,7 +151,8 @@ teagarden volume mount personal ~/private
 By default the mount runs in the foreground. Leave the terminal open and use `~/private`
 like any other directory. A read-write mount needs a working Telegram login and is
 refused when Telegram credentials are not configured. Multiple computers may mount
-read-write; each polls the topic, and the last write wins.
+read-write; each is told of new documents by Telegram's pushed updates, and the
+last write wins.
 
 `teagarden personal ~/private` is a shorthand for the same mount.
 

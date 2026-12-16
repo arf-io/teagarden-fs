@@ -4276,26 +4276,51 @@ fn start_sdo_topic_poller(
     transition_base_dir: Option<PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     #[cfg(not(feature = "key-rotation"))]
     let _ = (volume_id, installation_id, decapsulation_key);
+    // Local activity still wakes the watcher; how recent it was no longer sets
+    // a cadence, because changes arrive by push.
+    let _ = last_activity;
+    // Watch before the first read, so a push that lands during it is kept.
+    let pushed = transport
+        .topic_wake()
+        .map(|wake| wake.watch(group_id, topic_id));
     tokio::spawn(async move {
+        use teagarden_telegram::topic_poller::{resync_delay, settle_delay, short_resync_delay};
         let mut backoff_secs = 3u64;
         let mut active_generation = initial_generation;
         let mut generation_boundary = initial_boundary;
         let mut integrity_key = initial_integrity_key;
         let mut current_generation_meta_keys = generation_meta_keys;
         let mut current_object_envelope = initial_object_envelope;
+        // The first read covers anything posted between the mount's catch-up
+        // and the watch above.
+        let mut first = true;
+        // Set when a timed re-read found documents no push announced; the next
+        // re-reads come sooner until one finds nothing new.
+        let mut pushes_missed = false;
+        let mut warned_missed = false;
         loop {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let active = now.saturating_sub(last_activity.load(Ordering::Relaxed)) < 60;
-            tokio::select! {
-                _ = tokio::time::sleep(teagarden_telegram::topic_poller::poll_interval(active)) => {},
-                _ = activity_notify.notified() => {},
+            let mut timed = false;
+            if !std::mem::take(&mut first) {
+                let push = async {
+                    match &pushed {
+                        Some(pushed) => pushed.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let wait = if pushes_missed {
+                    short_resync_delay()
+                } else {
+                    resync_delay()
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => timed = true,
+                    _ = activity_notify.notified() => {},
+                    _ = push => tokio::time::sleep(settle_delay()).await,
+                }
             }
 
             let after = cursor.load(Ordering::Relaxed);
@@ -4316,6 +4341,15 @@ fn start_sdo_topic_poller(
                     continue;
                 }
             };
+            if timed {
+                pushes_missed = !batch.raw_message_ids.is_empty();
+                if pushes_missed && !std::mem::replace(&mut warned_missed, true) {
+                    tracing::info!(
+                        "a timed re-read found documents no pushed update announced; \
+                         re-reading every 30 to 90 seconds until one finds nothing new"
+                    );
+                }
+            }
             if batch.raw_message_ids.is_empty() {
                 backoff_secs = 3;
                 continue;
@@ -10896,6 +10930,131 @@ mod tests {
             .expect("poller should send the discovered high-water batch");
         assert_eq!(batch.high_water_id, 1);
         batch.ack.send(Ok(())).unwrap();
+    }
+
+    /// A watcher started on an idle test transport, and its batch inbox.
+    fn idle_watcher(
+        transport: Arc<MockTransport>,
+        group_id: i64,
+        topic_id: i64,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<teagarden_fuse::fs::SdoPollBatch>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let handle = start_sdo_topic_poller(
+            transport,
+            group_id,
+            topic_id,
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            None,
+            0,
+            None,
+            teagarden_core::crypto::keys::SymmetricKey::from_bytes([0x45; 32]),
+            std::collections::BTreeMap::from([(
+                0,
+                teagarden_core::crypto::keys::SymmetricKey::from_bytes([0x46; 32]),
+            )]),
+            Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(Mutex::new(None)),
+            sender,
+            None,
+            None,
+            None,
+        );
+        (handle, receiver)
+    }
+
+    /// An idle mount reads its topic once at start, then only on its slow,
+    /// random resync: at most four reads in ten minutes, where the old timer
+    /// made twenty.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_watcher_reads_its_topic_only_on_the_slow_resync() {
+        let transport = Arc::new(MockTransport::new());
+        let (handle, _receiver) = idle_watcher(transport.clone(), -100, 42);
+        tokio::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+        let reads = transport.topic_page_requests();
+        assert!(
+            (1..=4).contains(&reads),
+            "{reads} topic reads in ten idle minutes"
+        );
+        handle.abort();
+    }
+
+    /// When a timed re-read finds a message no push announced, the next
+    /// re-read comes within the short resync, and the watcher returns to the
+    /// slow resync once a re-read finds nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_push_shortens_the_next_resync() {
+        use teagarden_telegram::topic_poller::{RESYNC_MAX, RESYNC_MIN, SHORT_RESYNC_MAX};
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        // Posted with no push: only the timed re-read finds it.
+        transport.put_text_message(1, group_id, topic_id);
+        let batch = tokio::time::timeout(RESYNC_MAX, receiver.recv())
+            .await
+            .expect("the timed re-read finds the message")
+            .expect("a batch");
+        assert_eq!(batch.high_water_id, 1);
+        batch.ack.send(Ok(())).unwrap();
+        let after_find = transport.topic_page_requests();
+        let found_at = tokio::time::Instant::now();
+
+        // The next re-read comes within the short resync.
+        while transport.topic_page_requests() == after_find {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert!(found_at.elapsed() <= SHORT_RESYNC_MAX + std::time::Duration::from_secs(2));
+
+        // It found nothing, so the following wait is the slow resync again: no
+        // read for almost the slow minimum, where short waits would read at
+        // least once.
+        let quiet = transport.topic_page_requests();
+        tokio::time::sleep(RESYNC_MIN - std::time::Duration::from_secs(2)).await;
+        assert_eq!(transport.topic_page_requests(), quiet);
+        handle.abort();
+    }
+
+    /// A pushed message wakes the watcher, which reads the topic within the
+    /// settle pause, long before any resync.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_message_wakes_the_watcher_before_any_resync() {
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        // Let the first read find the topic empty.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        transport.put_text_message(1, group_id, topic_id);
+        // A push for another topic does not wake it.
+        transport.push_topic_message(group_id, topic_id + 1);
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        let pushed_at = tokio::time::Instant::now();
+        transport.push_topic_message(group_id, topic_id);
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(60), receiver.recv())
+            .await
+            .expect("a pushed message is read before any resync")
+            .expect("the watcher sends the discovered batch");
+        assert_eq!(batch.high_water_id, 1);
+        let waited = pushed_at.elapsed();
+        assert!(
+            (teagarden_telegram::topic_poller::SETTLE_MIN
+                ..=teagarden_telegram::topic_poller::SETTLE_MAX)
+                .contains(&waited),
+            "read {waited:?} after the push"
+        );
+        batch.ack.send(Ok(())).unwrap();
+        handle.abort();
     }
 
     use teagarden_core::block::pointer::{BlockPointer, FileManifest};

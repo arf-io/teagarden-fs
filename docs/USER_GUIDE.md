@@ -202,7 +202,8 @@ teagarden volume unmount ~/private
 
 By default the mount runs in the foreground; `--daemonize` backgrounds it after
 startup. A writable mount requires Telegram access. Multiple computers may mount
-read-write simultaneously; each polls the topic. The last write wins, all
+read-write simultaneously; each is told of new documents by Telegram's pushed
+updates. The last write wins, all
 versions remain in history, and no conflict copies are created. Changes may take
 time to appear on other computers.
 
