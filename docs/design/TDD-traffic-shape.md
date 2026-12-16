@@ -413,13 +413,23 @@ old volumes are unchanged. With a set:
   upload route. A read now binds only when nothing is selected or the group
   differs.
 
-**Reads.** `topic_poller::list_set_page` pages the union of the set newest
-first: each topic is asked for the same page, the pages are merged by message
-id (ids are channel-wide and increasing, so the merge is the true order) and
-cut to `limit`; the page is exhausted only when every topic is and nothing is
-left over. With a one-topic set it is the existing single call. The watcher,
-mount-time scan, attach, history, restore, export and device-transition reads
-all page through it. Journal replay and snapshot restore fetch by message id
+**Reads.** `topic_poller::SetPager` pages the union of the set newest first.
+Per topic it keeps the messages fetched and not yet returned, the topic's own
+offset and an exhausted flag. A page is the newest `limit` ids of the merged
+buffers (ids are channel-wide and increasing, so the merge is the true order);
+a topic is asked again only when it is not exhausted and its buffer does not
+reach down to the page's cutoff, the `limit`-th newest id buffered, because
+everything the topic holds below its buffer is older than its oldest buffered
+id. Refills ask for 100. The page is exhausted only when every topic is and
+every buffer is empty. A scan of 3000 messages over four topics cost 124
+requests when each page asked every topic for a full page and kept a quarter
+of each; with the pager it costs 36 (the test allows 40): about one request per
+hundred messages, plus the probe of each topic that the first page makes. With
+a one-topic set the pager is that topic's own pages. The watcher's batch, the
+mount-time scan, the export and the device-transition scan hold one pager for
+the whole read. `list_set_page` is the one-page form for a caller that
+continues from a cursor. The watcher, mount-time scan, attach, history,
+restore, export and device-transition reads all page through these. Journal replay and snapshot restore fetch by message id
 (`parent_msg_id`, `metadata_snapshot_id`), which is channel-wide, so they need
 no change.
 
