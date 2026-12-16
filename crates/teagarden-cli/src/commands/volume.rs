@@ -10342,6 +10342,34 @@ fn harden_process() {
 
 #[cfg(test)]
 mod tests {
+    /// Whether a test that mounts through FUSE can run here: on Linux,
+    /// `/dev/fuse` and `fusermount`; on macOS, macFUSE. Without them the test
+    /// is skipped and says so, unless `TEAGARDEN_REQUIRE_FUSE` is set, which
+    /// makes a missing FUSE a failure (the same rule as the other FUSE tests
+    /// in this crate).
+    #[allow(dead_code)]
+    fn fuse_mount_possible(test: &str) -> bool {
+        let on_path = |bin: &str| {
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).exists()))
+                .unwrap_or(false)
+        };
+        let available = if cfg!(target_os = "macos") {
+            std::path::Path::new("/Library/Filesystems/macfuse.fs").exists()
+        } else {
+            std::path::Path::new("/dev/fuse").exists()
+                && (on_path("fusermount3") || on_path("fusermount"))
+        };
+        if available {
+            return true;
+        }
+        assert!(
+            std::env::var_os("TEAGARDEN_REQUIRE_FUSE").is_none(),
+            "TEAGARDEN_REQUIRE_FUSE set but FUSE is not available ({test})"
+        );
+        eprintln!("SKIP {test}: FUSE not available");
+        false
+    }
     use super::*;
     use crate::commands::group::GroupOptions;
 
@@ -13075,6 +13103,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn round3_411_public_revoke_runs_beside_owner_mount_and_serializes_admin() {
+        if !fuse_mount_possible(
+            "round3_411_public_revoke_runs_beside_owner_mount_and_serializes_admin",
+        ) {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R3_OWNER_MOUNT_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -13463,6 +13496,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn round3_int_n3_revoked_root_cannot_impersonate_a_frozen_installation() {
+        if !fuse_mount_possible(
+            "round3_int_n3_revoked_root_cannot_impersonate_a_frozen_installation",
+        ) {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R3_WRITER_BINDING_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -13899,6 +13937,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn round4_final_n3_plaintext_boundary_fits_real_transport_cap() {
+        if !fuse_mount_possible("round4_final_n3_plaintext_boundary_fits_real_transport_cap") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let mut errors = Vec::new();
         for (premium, limit) in [
@@ -13987,6 +14028,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn round4_slot_command_lifecycle(remove: bool) {
+        if !fuse_mount_possible("round4_slot_command_lifecycle") {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R4_SLOT_LIFECYCLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = if remove {
@@ -14953,6 +14997,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn release_1_0_mounted_survivor_applies_same_generation_revocation() {
+        if !fuse_mount_possible("release_1_0_mounted_survivor_applies_same_generation_revocation") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let target = cut_only_target(&f, Some("88")).await;
         let owner = f.open(b"original-password");
@@ -16627,6 +16674,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn round2_n3_mounted_survivor_catches_two_missed_rotations() {
+        if !fuse_mount_possible("round2_n3_mounted_survivor_catches_two_missed_rotations") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let original = f.open(b"original-password");
         let c_transport = Arc::new(f.mock.fork_session());
