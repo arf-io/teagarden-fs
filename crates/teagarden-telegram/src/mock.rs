@@ -1039,6 +1039,11 @@ impl BlockTransport for MockTransport {
                 exhausted: true,
             });
         }
+        // Telegram's documented pagination (core.telegram.org/api/offsets,
+        // "Additional filtering"): the page is sliced by `offset_id` and
+        // `limit` first, and `min_id`/`max_id` only filter that slice. A bound
+        // that is not also an offset can therefore leave a short page while
+        // older messages remain.
         let mut raw_message_ids: Vec<_> = self
             .topic_messages
             .lock()
@@ -1047,14 +1052,15 @@ impl BlockTransport for MockTransport {
             .filter_map(|(&id, &(group, topic))| {
                 (group == group_id
                     && topic == topic_id
-                    && min_message_id.is_none_or(|min| id > min)
-                    && max_message_id.is_none_or(|max| id < max)
                     && offset_id.is_none_or(|offset| id < offset))
                 .then_some(id)
             })
             .collect();
         raw_message_ids.sort_by_key(|id| std::cmp::Reverse(*id));
         raw_message_ids.truncate(page_limit);
+        raw_message_ids.retain(|&id| {
+            min_message_id.is_none_or(|min| id > min) && max_message_id.is_none_or(|max| id < max)
+        });
         let mut documents: Vec<_> = self
             .documents
             .lock()

@@ -434,8 +434,18 @@ cursor and fixes the race:
 
 Rule: the first page of a read of a set is taken in two passes. Pass 1 asks
 each topic for its newest id above the cursor; M is the largest. Pass 2 reads
-every topic with exclusive upper bound M + 1. The batch's high-water id, and
-the next cursor, is M.
+every topic with exclusive upper bound M + 1, sent as `offset_id` as well as
+`max_id`. The batch's high-water id, and the next cursor, is M.
+
+Why the bound is also the offset. Telegram slices a page by `offset_id` and
+`limit` and only then filters by `min_id` and `max_id`. With `max_id = M + 1`
+and no offset, the slice is the newest `limit` messages of the topic, and the
+filter drops those above M. If k messages landed in a topic between the passes
+the page holds `limit - k` messages, the topic reads as exhausted (a short
+page), and the cursor passes the messages below. With `offset_id = M + 1` the
+slice starts at M and the filter has nothing to remove. A watcher with a
+backlog of more than one page in one topic, or a member who floods a topic,
+loses messages this way; tests cover both.
 
 Proof that nothing at or below M is missed. Message ids are assigned in
 increasing order channel-wide (one counter for the supergroup), and a message
@@ -511,11 +521,16 @@ only fails the watcher test; skipping `record_extra_topics` fails three tests;
 deleting only the home topic fails the delete test; forwarding the set to the
 first session only fails the `MultiTransport` test.
 
-Not verified without live Telegram: that `messages.getReplies` honours
-`max_id` the way the mock does (the same field the single-topic read already
-sends), that a user session is pushed every message of every topic it
-belongs to, and the real client's no-rebind rule (the same rule is tested on
-the mock).
+Not verified without live Telegram: that `messages.getReplies` pages the way
+the mock does, which follows Telegram's documentation of offsets
+(<https://core.telegram.org/api/offsets>, "Additional filtering"): the page is
+sliced by `offset_id` and `limit` first, and `min_id`/`max_id` only filter that
+slice. A single-topic read sends `max_id` only together with an `offset_id`
+that is already below it, so it never relied on `max_id` to slice; the first
+page of a set read does, which is why pass 2 sends the bound as the offset as
+well (see "Cursor"). Also not verified: that a user session is pushed every
+message of every topic it belongs to, and the real client's no-rebind rule
+(the same rule is tested on the mock).
 
 ## 7. Block-device segments
 

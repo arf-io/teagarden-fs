@@ -221,6 +221,112 @@ async fn the_newest_first_scan_does_not_skip_a_message_landing_during_its_first_
     assert!(page.exhausted);
 }
 
+fn missing(read: &[i64], expected: std::ops::RangeInclusive<i64>) -> Vec<i64> {
+    expected.filter(|id| !read.contains(id)).collect()
+}
+
+/// Telegram slices a page by `offset_id` and `limit` and only then applies
+/// `min_id`/`max_id` (core.telegram.org/api/offsets, "Additional filtering";
+/// the mock pages that way). 150 messages wait in the home topic and none in
+/// the extra, and one more lands in home between pass 1 and pass 2. Pass 2's
+/// bound alone would slice off the newest 100 of home, which is now 151..=52,
+/// and then filter 151 away, leaving 99 and a topic marked exhausted. The
+/// bound must also be the offset.
+#[tokio::test]
+async fn a_batch_with_a_backlog_and_one_arrival_between_the_passes_loses_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    for id in 1..=150 {
+        put(&mock, id, 10);
+    }
+    let injected = mock.clone();
+    // Requests 1 and 2 are pass 1 (one probe per topic); 151 lands after them.
+    mock.after_topic_page_request(2, move || put(&injected, 151, 10));
+    let batch = collect_set_batch(mock.as_ref(), GROUP, &[10, 11], 0, 100)
+        .await
+        .unwrap();
+    let next = collect_set_batch(mock.as_ref(), GROUP, &[10, 11], batch.high_water_id, 100)
+        .await
+        .unwrap();
+    let mut read = batch.raw_message_ids.clone();
+    read.extend(&next.raw_message_ids);
+    assert_eq!(missing(&read, 1..=151), Vec::<i64>::new());
+    assert_eq!(batch.raw_message_ids, (1..=150).collect::<Vec<_>>());
+    assert_eq!(next.raw_message_ids, vec![151]);
+}
+
+/// A member without keys can post into the topic. A flood of their messages
+/// must not hide a legitimate document that sits just below it, nor make the
+/// cursor skip it.
+#[tokio::test]
+async fn a_flood_of_foreign_messages_does_not_hide_a_document_below_it() {
+    let mock = Arc::new(MockTransport::new());
+    put(&mock, 1001, 10); // legitimate, home
+    put(&mock, 1002, 11); // legitimate, extra
+    for id in 1003..=1102 {
+        put(&mock, id, 10); // junk from a member
+    }
+    let injected = mock.clone();
+    mock.after_topic_page_request(2, move || put(&injected, 1103, 10));
+    let batch = collect_set_batch(mock.as_ref(), GROUP, &[10, 11], 1000, 100)
+        .await
+        .unwrap();
+    let next = collect_set_batch(mock.as_ref(), GROUP, &[10, 11], batch.high_water_id, 100)
+        .await
+        .unwrap();
+    let mut read = batch.raw_message_ids.clone();
+    read.extend(&next.raw_message_ids);
+    assert_eq!(missing(&read, 1001..=1103), Vec::<i64>::new());
+}
+
+/// The mount-time scan pages newest first with a cursor and takes its high
+/// water from the first page. The same arrival must not make it skip history.
+#[tokio::test]
+async fn the_scan_of_a_deep_history_with_one_arrival_between_the_passes_skips_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    for id in 1..=250 {
+        put(&mock, id, 10);
+    }
+    let injected = mock.clone();
+    // Three topics: requests 1 to 3 are pass 1.
+    mock.after_topic_page_request(3, move || put(&injected, 251, 10));
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = list_set_page(&*mock, GROUP, &[10, 11, 12], None, None, cursor, 100)
+            .await
+            .unwrap();
+        if page.raw_message_ids.is_empty() {
+            break;
+        }
+        cursor = page.raw_message_ids.last().copied();
+        seen.extend(page.raw_message_ids);
+        if page.exhausted {
+            break;
+        }
+    }
+    assert_eq!(seen, (1..=250).rev().collect::<Vec<_>>());
+}
+
+/// The same arrival with one topic takes no second pass and loses nothing.
+#[tokio::test]
+async fn a_single_topic_batch_with_the_same_arrival_loses_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    for id in 1..=150 {
+        put(&mock, id, 10);
+    }
+    let injected = mock.clone();
+    mock.after_topic_page_request(1, move || put(&injected, 151, 10));
+    let batch = collect_set_batch(mock.as_ref(), GROUP, &[10], 0, 100)
+        .await
+        .unwrap();
+    let next = collect_set_batch(mock.as_ref(), GROUP, &[10], batch.high_water_id, 100)
+        .await
+        .unwrap();
+    let mut read = batch.raw_message_ids.clone();
+    read.extend(&next.raw_message_ids);
+    assert_eq!(missing(&read, 1..=151), Vec::<i64>::new());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_push_in_any_topic_of_the_set_wakes_the_watcher() {
     let mock = MockTransport::new();

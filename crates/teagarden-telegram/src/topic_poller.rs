@@ -66,6 +66,9 @@ pub async fn list_set_page(
         });
     }
     let mut bound = max_message_id;
+    // Telegram slices a page by offset_id and limit first; min_id and max_id
+    // only filter that slice. Pass 2's bound is therefore also its offset.
+    let mut offset_id = offset_id;
     if offset_id.is_none() && max_message_id.is_none() {
         let mut newest: Option<i64> = None;
         for &topic in topics {
@@ -88,6 +91,7 @@ pub async fn list_set_page(
                 .checked_add(1)
                 .ok_or_else(|| TelegramError::Api("topic message ID overflow".into()))?,
         );
+        offset_id = bound;
     }
     let mut raw = Vec::new();
     let mut documents = Vec::new();
