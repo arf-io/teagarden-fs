@@ -82,6 +82,9 @@ pub enum ForumCall {
 }
 
 type ServerParts = Vec<Arc<Vec<u8>>>;
+/// What a test runs between two topic reads.
+type TopicPageHook = Box<dyn FnOnce() + Send>;
+
 type IncompleteParts = Vec<Option<Arc<Vec<u8>>>>;
 
 /// In-memory mock Telegram transport for testing.
@@ -98,7 +101,7 @@ pub struct MockTransport {
     /// Runs once, after the topic page request with this sequence number has
     /// computed its answer and before it returns: a message that lands between
     /// two reads.
-    topic_page_hook: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
+    topic_page_hook: Mutex<Option<(usize, TopicPageHook)>>,
     telegram_user_id: Mutex<Option<i64>>,
     /// Additional safe account authorization metadata for correlation tests.
     pub extra_authorizations: Mutex<Vec<TelegramAuthorizationInfo>>,
