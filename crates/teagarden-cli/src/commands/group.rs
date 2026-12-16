@@ -91,26 +91,39 @@ pub fn group_config_path() -> Result<PathBuf> {
     Ok(super::utils::config_dir()?.join("group.json"))
 }
 
-/// Load the shared group config at `path` (normally [`group_config_path`]), or
-/// `None` if it has not been created yet.
-pub fn load_group_config_at(path: &Path) -> Option<GroupConfig> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+/// Load the shared group config at `path` (normally [`group_config_path`]).
+///
+/// `Ok(None)` means the file does not exist yet. A file that exists but cannot
+/// be read or does not parse is an error that names it: treating it as absent
+/// would make the next volume create a second supergroup and overwrite the
+/// first group's id and description key.
+pub fn load_group_config_at(path: &Path) -> Result<Option<GroupConfig>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let cfg = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "{} exists but is not a valid storage-group record (damaged or truncated?); \
+             restore it from a copy (`auth export` writes one) or move it aside to start \
+             a new storage group",
+            path.display()
+        )
+    })?;
+    Ok(Some(cfg))
 }
 
 /// Persist the shared group config to `path` (0600), creating the parent dir
-/// if needed.
+/// if needed. The file is replaced atomically: a reader or a crash sees the
+/// old file or the new one, never half of it.
 pub fn save_group_config_at(path: &Path, cfg: &GroupConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         teagarden_core::fsutil::ensure_private_dir(parent).context("create config dir")?;
     }
     let json = serde_json::to_string_pretty(cfg).context("serialize group.json")?;
-    std::fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    teagarden_core::fsutil::write_file_atomic(path, json.as_bytes(), "group.json")
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -145,7 +158,7 @@ pub async fn allocate_topic(
     group: GroupOptions<'_>,
 ) -> Result<Allocated> {
     group.check()?;
-    let (group_id, group_access_hash) = match load_group_config_at(group_path) {
+    let (group_id, group_access_hash) = match load_group_config_at(group_path)? {
         Some(g) => {
             if group.description_text().is_some() {
                 eprintln!(
@@ -208,7 +221,7 @@ fn ensure_description_key(
 
 /// The group config at `path`, or the error that says to create a volume first.
 fn require_group_config(path: &Path) -> Result<GroupConfig> {
-    load_group_config_at(path).context(
+    load_group_config_at(path)?.context(
         "there is no storage group yet: it is created with your first volume \
          (`teagarden volume create`)",
     )
@@ -327,7 +340,10 @@ mod tests {
             assert_eq!(*group_id, a.group_id);
             assert_eq!(title.split_whitespace().count(), 3, "{title}");
         }
-        assert_eq!(load_group_config_at(&path).unwrap().group_id, a.group_id);
+        assert_eq!(
+            load_group_config_at(&path).unwrap().unwrap().group_id,
+            a.group_id
+        );
     }
 
     #[tokio::test]
@@ -352,7 +368,7 @@ mod tests {
             !about.contains("meet"),
             "the note is not sent in clear: {about}"
         );
-        let cfg = load_group_config_at(&path).unwrap();
+        let cfg = load_group_config_at(&path).unwrap().unwrap();
         let key = cfg.description_key_bytes().expect("a key was saved");
         assert_eq!(
             description::decode_description(&key, about)
@@ -413,7 +429,7 @@ mod tests {
         .await
         .unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("limit is 18 bytes"), "{msg}");
+        assert!(msg.contains("limit is 17 bytes"), "{msg}");
         assert!(mock.forum_calls().is_empty(), "{:?}", mock.forum_calls());
         assert!(!path.exists(), "no group.json is written");
         let long = description_command(&mock, &path, Some(&too_long)).await;
@@ -456,12 +472,14 @@ mod tests {
             r#"{"group_id": 5, "group_access_hash": 6, "title": "Old"}"#,
         )
         .unwrap();
-        let cfg = load_group_config_at(&path).expect("an old group.json loads");
+        let cfg = load_group_config_at(&path)
+            .unwrap()
+            .expect("an old group.json loads");
         assert_eq!((cfg.group_id, cfg.group_access_hash), (5, 6));
         assert!(cfg.description_key.is_none());
         // Even the oldest shape, with no title.
         std::fs::write(&path, r#"{"group_id": 5, "group_access_hash": 6}"#).unwrap();
-        assert!(load_group_config_at(&path).is_some());
+        assert!(load_group_config_at(&path).unwrap().is_some());
     }
 
     #[test]
@@ -493,6 +511,7 @@ mod tests {
         assert!(line.starts_with("No description is set"), "{line}");
         assert!(load_group_config_at(&path)
             .unwrap()
+            .unwrap()
             .description_key
             .is_none());
 
@@ -500,7 +519,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(line, "The group description is set.");
-        let cfg = load_group_config_at(&path).unwrap();
+        let cfg = load_group_config_at(&path).unwrap().unwrap();
         assert!(cfg.description_key_bytes().is_some(), "a key was made");
         #[cfg(unix)]
         {
@@ -546,7 +565,7 @@ mod tests {
         .await
         .unwrap();
         // A computer whose group.json has no key (or a different one).
-        let mut cfg = load_group_config_at(&path).unwrap();
+        let mut cfg = load_group_config_at(&path).unwrap().unwrap();
         cfg.description_key = None;
         save_group_config_at(&path, &cfg).unwrap();
         let line = description_command(&mock, &path, None).await.unwrap();
@@ -566,5 +585,81 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no storage group yet"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_damaged_group_json_is_an_error_and_creates_no_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.json");
+        let mock = MockTransport::new();
+        allocate_topic(&mock, &path, GroupOptions::default())
+            .await
+            .unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let calls_before = mock.forum_calls().len();
+
+        // Truncated in the middle, as a crashed non-atomic write would leave it.
+        std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+        let err = allocate_topic(&mock, &path, GroupOptions::default())
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("group.json"), "{msg}");
+        assert!(msg.contains("not a valid storage-group record"), "{msg}");
+        assert_eq!(
+            mock.forum_calls().len(),
+            calls_before,
+            "no group or topic was created: {:?}",
+            mock.forum_calls()
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            &good[..good.len() / 2],
+            "the damaged file is left as it was"
+        );
+
+        // The other readers refuse it too, rather than reporting "no group".
+        let err = description_command(&mock, &path, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not a valid storage-group record"));
+        std::fs::write(&path, "").unwrap();
+        assert!(load_group_config_at(&path).is_err());
+        std::fs::write(&path, "{}\n").unwrap();
+        assert!(load_group_config_at(&path).is_err());
+        // A missing file is still just "no group yet".
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_group_config_at(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn saving_replaces_the_file_atomically_at_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.json");
+        let cfg = GroupConfig {
+            group_id: 1,
+            group_access_hash: 2,
+            title: "t".into(),
+            description_key: Some(hex::encode(description::generate_key())),
+        };
+        save_group_config_at(&path, &cfg).unwrap();
+        save_group_config_at(&path, &GroupConfig { group_id: 3, ..cfg }).unwrap();
+        assert_eq!(load_group_config_at(&path).unwrap().unwrap().group_id, 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "no temp file is left behind: {names:?}");
+    }
+
+    #[test]
+    fn the_help_text_states_the_real_limit() {
+        let main = include_str!("../main.rs");
+        let phrase = format!("at most {} bytes", description::plaintext_capacity());
+        assert_eq!(main.matches(&phrase).count(), 2, "{phrase}");
     }
 }

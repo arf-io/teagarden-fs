@@ -30,7 +30,7 @@
 - Each new forum topic gets a random one of Telegram's six topic icon colours
   instead of always the default.
 - The storage group's description is no longer empty: it is a few
-  English-looking sentences that carry an encrypted note of at most 18 bytes
+  English-looking sentences that carry an encrypted note of at most 17 bytes
   (random bytes when you give none). `volume create --group-description TEXT`
   (and `dev create`) sets it when the group is created; the new `teagarden
   group description` prints it and `group description --set TEXT` changes it.

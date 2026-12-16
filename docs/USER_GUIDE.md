@@ -62,7 +62,7 @@ teagarden group description --set "snowed in"  # replaces it
 teagarden group description --set ""           # clears it (random text)
 ```
 
-- The note is at most 18 bytes. A longer one is refused with that limit,
+- The note is at most 17 bytes. A longer one is refused with that limit,
   before anything is sent to Telegram.
 - `--group-description` applies only when the command creates the group. For a
   group that exists, use `group description --set`.
