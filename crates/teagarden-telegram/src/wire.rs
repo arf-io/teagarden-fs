@@ -162,13 +162,19 @@ impl WireState {
     }
 
     /// Install (or replace) the keys for this transport's volume.
+    /// The same keys again change nothing, and what was read with them stays known.
     pub fn install(&self, keys: WireKeys) -> Result<()> {
         if !keys.can_open() {
             return Err(TelegramError::Upload(
                 "wire seal keys are empty; refusing to install".into(),
             ));
         }
-        *self.keys.write().expect("wire keys lock") = Some(Arc::new(keys));
+        let mut installed = self.keys.write().expect("wire keys lock");
+        if installed.as_ref().is_some_and(|old| old.same_as(&keys)) {
+            return Ok(());
+        }
+        *installed = Some(Arc::new(keys));
+        drop(installed);
         self.streams.lock().expect("wire stream cache").clear();
         if let Some(kept) = &self.kept {
             *kept.lock().expect("kept heads") = KeptHeads::default();
@@ -791,6 +797,31 @@ mod tests {
             keeping.read_range(1, 0, 4, raw).await.unwrap();
             assert_eq!(asked.borrow().len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn only_other_keys_make_a_start_be_read_again() {
+        let stored = wire::seal(&keys(), b"inner", wire::default_document_cap(5)).unwrap();
+        let state = WireState::keeping_heads();
+        let asked = std::cell::Cell::new(0);
+        let raw = |offset: u64, len: u32| {
+            asked.set(asked.get() + 1);
+            let start = (offset as usize).min(stored.len());
+            let end = (start + len as usize).min(stored.len());
+            let bytes = stored[start..end].to_vec();
+            async move { Ok(bytes) }
+        };
+        for _ in 0..3 {
+            state.install(keys()).unwrap();
+            assert_eq!(state.read_range(1, 0, 5, raw).await.unwrap(), b"inner");
+        }
+        assert_eq!(asked.get(), 1);
+        // These keys do not open the document, so it is read again and stays shut.
+        let others = WireKeys::new(Some([7; 32]), Some([8; 32]), None, Some([9; 32]));
+        state.install(others).unwrap();
+        assert_ne!(state.read_range(1, 0, 5, raw).await.unwrap(), b"inner");
+        assert_eq!(asked.get(), 2);
+        assert_eq!(state.was_sealed(1), Some(false));
     }
 
     #[test]

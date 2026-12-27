@@ -212,6 +212,20 @@ impl WireKeys {
             || self.root.is_some()
     }
 
+    /// Whether `other` holds exactly these keys. Which key differs does not show
+    /// in the time this takes.
+    pub fn same_as(&self, other: &Self) -> bool {
+        let same = |a: &Option<[u8; 32]>, b: &Option<[u8; 32]>| match (a, b) {
+            (Some(a), Some(b)) => ct_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same(&self.volume, &other.volume)
+            & same(&self.password, &other.password)
+            & same(&self.recovery, &other.recovery)
+            & same(&self.root, &other.root)
+    }
+
     /// Build a seal prefix whose nonce is derived from `seed`. The same keys
     /// and seed always give the same prefix, so a retried upload of the same
     /// inner bytes produces byte-identical parts.
@@ -723,6 +737,22 @@ mod tests {
             WireKeys::new(Some([1; 32]), Some([2; 32]), None, None),
         ] {
             assert!(seal(&keys, INNER, CAP).is_err(), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn the_same_keys_are_told_from_all_others() {
+        let all = [Some([1; 32]), Some([2; 32]), Some([3; 32]), Some([4; 32])];
+        let keys = |k: [Option<[u8; 32]>; 4]| WireKeys::new(k[0], k[1], k[2], k[3]);
+        assert!(keys(all).same_as(&keys(all)));
+        assert!(WireKeys::default().same_as(&WireKeys::default()));
+        for place in 0..all.len() {
+            let mut other = all;
+            other[place].as_mut().unwrap()[31] ^= 1;
+            assert!(!keys(all).same_as(&keys(other)), "changed key {place}");
+            other[place] = None;
+            assert!(!keys(all).same_as(&keys(other)), "missing key {place}");
+            assert!(!keys(other).same_as(&keys(all)), "added key {place}");
         }
     }
 

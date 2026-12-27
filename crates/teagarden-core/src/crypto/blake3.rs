@@ -38,11 +38,8 @@ pub fn verify_mac(key: &SymmetricKey, data: &[u8], expected: &[u8; 32]) -> bool 
 
 /// Constant-time comparison to prevent timing attacks.
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq as _;
+    a.ct_eq(b).into()
 }
 
 #[cfg(test)]
@@ -132,6 +129,17 @@ mod tests {
         let key = SymmetricKey::from_bytes([0x42; 32]);
         let mac = keyed_hash(&key, b"message");
         assert!(!verify_mac(&key, b"tampered", &mac));
+    }
+
+    #[test]
+    fn a_mac_with_any_bit_changed_is_refused() {
+        let key = SymmetricKey::from_bytes([7; 32]);
+        let mac = keyed_hash(&key, b"message");
+        for bit in 0..256 {
+            let mut changed = mac;
+            changed[bit / 8] ^= 1 << (bit % 8);
+            assert!(!verify_mac(&key, b"message", &changed), "bit {bit}");
+        }
     }
 
     #[test]

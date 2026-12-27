@@ -4851,6 +4851,7 @@ dependencies = [
  "md5 0.8.1",
  "rand 0.8.8",
  "serde",
+ "subtle",
  "teagarden-blockdev",
  "tempfile",
  "thiserror 1.0.69",

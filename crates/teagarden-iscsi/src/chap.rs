@@ -82,12 +82,9 @@ pub fn verify_chap_response(
     response: &[u8; 16],
 ) -> bool {
     let expected = compute_chap_response(id, secret, challenge);
-    // Constant-time comparison prevents timing oracle attacks on the CHAP secret
-    expected
-        .iter()
-        .zip(response.iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    // In constant time, so that the time tells nothing about the CHAP secret.
+    use subtle::ConstantTimeEq as _;
+    expected.ct_eq(response).into()
 }
 
 #[cfg(test)]
@@ -135,5 +132,20 @@ mod tests {
         let rendered = format!("{cred:?}");
         assert!(rendered.contains("None"));
         assert!(!rendered.contains("17"), "leaked 0x11: {rendered}");
+    }
+
+    #[test]
+    fn a_response_with_any_bit_changed_is_refused() {
+        let secret = [9u8; 16];
+        let response = compute_chap_response(3, &secret, b"challenge");
+        assert!(verify_chap_response(3, &secret, b"challenge", &response));
+        for bit in 0..128 {
+            let mut changed = response;
+            changed[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                !verify_chap_response(3, &secret, b"challenge", &changed),
+                "bit {bit}"
+            );
+        }
     }
 }

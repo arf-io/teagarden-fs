@@ -380,16 +380,9 @@ fn build_aad(volume_id: &str) -> Vec<u8> {
 }
 
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq as _;
+    // Texts of different lengths are not equal; the lengths are no secret.
+    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 trait ZeroizeArray {
@@ -596,5 +589,22 @@ mod tests {
         let vault = MfaVault::load(&path);
         vault.remove().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_commitment_is_equal_only_to_itself() {
+        let text = "0123456789abcdef";
+        assert!(constant_time_eq_str(text, text));
+        assert!(constant_time_eq_str("", ""));
+        for other in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "1123456789abcdef",
+            "0123456789abcdee",
+        ] {
+            assert!(!constant_time_eq_str(text, other), "{other}");
+            assert!(!constant_time_eq_str(other, text), "{other}");
+        }
     }
 }
