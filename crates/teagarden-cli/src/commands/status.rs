@@ -86,7 +86,7 @@ fn walkdir_size(dir: &std::path::Path) -> u64 {
         .sum()
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(super) fn human_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = bytes as f64;
     let mut i = 0;
@@ -99,6 +99,46 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[i])
     }
+}
+
+/// The dead man's switch line of `status`, read from the same persisted state
+/// `teagarden deadman` and the daemon use. Reading creates nothing.
+#[cfg(feature = "deadman")]
+fn deadman_status() -> String {
+    use teagarden_deadman::state::PersistentState;
+    use teagarden_deadman::watch::Watch;
+    let dir = teagarden_deadman::data_dir();
+    match PersistentState::peek(&PersistentState::state_path(), &dir) {
+        Ok(Some(state)) if state.armed => {
+            let watch = super::deadman::load_config().map_or(Watch::Unknown, |config| {
+                Watch::of(
+                    &PersistentState::state_path(),
+                    &state,
+                    config.check_interval_secs,
+                    config.grace_period_secs,
+                )
+            });
+            let armed = format!("ARMED since {} (unix seconds)", state.armed_at);
+            match (watch, state.grace_period_started_at) {
+                (Watch::Running, Some(_)) => {
+                    "ARMED, grace period running (see `teagarden deadman status`)".to_string()
+                }
+                (Watch::Running, None) => armed,
+                _ => format!("{armed}, {}", watch.describe()),
+            }
+        }
+        Ok(_) => "not armed".to_string(),
+        Err(e) => format!("unknown: state unreadable or failed verification ({e})"),
+    }
+}
+
+/// The line for a volume that a computer with 1.0.0 still writes to.
+fn held_back_line(volume: &str, count: usize) -> String {
+    format!(
+        "Held back:  {count} change{} in volume '{volume}' from a computer that still runs \
+         1.0.0 (`teagarden volume held-back '{volume}'`)",
+        if count == 1 { "" } else { "s" }
+    )
 }
 
 pub async fn show() -> Result<()> {
@@ -142,7 +182,23 @@ pub async fn show() -> Result<()> {
 
     println!("Telegram:   {telegram_status}");
     println!("Cache:      {cache_status}");
+    #[cfg(feature = "deadman")]
+    println!("Deadman:    {}", deadman_status());
     println!("Data dir:   {}", volumes_dir.display());
+    for volume in &volumes {
+        let base_dir = volumes_dir.join(volume.volume_id.to_string());
+        let count = super::volume::waiting_count(&base_dir);
+        if count > 0 {
+            println!("{}", held_back_line(&volume.display_name, count));
+        }
+        let now = std::time::SystemTime::now();
+        if let Some(line) = super::volume::quarantine_line(&volume.display_name, &base_dir, now) {
+            println!("{line}");
+        }
+        if let Some(line) = super::volume::hidden_saves_line(&volume.display_name, &base_dir, now) {
+            println!("{line}");
+        }
+    }
     println!();
 
     if total_volumes == 0 {

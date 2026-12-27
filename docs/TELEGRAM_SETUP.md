@@ -205,6 +205,15 @@ session file. To end the session on Telegram's side as well, terminate it from
 
 ## 5. What TeaGarden creates in your account
 
+- **A device entry** in **Settings → Devices**. It names the computer's model
+  family and operating system ("MacBook Pro", "macOS 15.2"), TeaGarden's
+  version and your language, not the grammers library. TeaGarden stores these in
+  `client-profile.json` next to the session file at the first login and sends
+  the same values at every later one, so the account shows one device, not a new
+  one per run. `TEAGARDEN_CLIENT_*` variables replace single fields (see
+  [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md#client-identity)).
+  The entry also shows the application name registered for your `api_id` at
+  my.telegram.org; only you can change that there.
 - **One private group**, created on your first `volume create` or `dev create`
   and reused afterwards. It is a forum-style supergroup; when creating it,
   TeaGarden also asks Telegram to turn automatic message deletion off. Its title is random unless you set `--group-name`.

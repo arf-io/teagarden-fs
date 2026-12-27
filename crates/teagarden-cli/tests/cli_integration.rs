@@ -11,11 +11,35 @@ fn default_config_dir() -> &'static std::path::Path {
     DIR.get_or_init(|| TempDir::new().unwrap()).path()
 }
 
-/// Get a command for the TeaGarden binary, with an isolated config directory.
+/// Gives a command that starts the program folders of its own, for everything it looks
+/// for in a person's home: volumes, settings, sign-in, block devices, cache and the dead
+/// man's switch. Without it a test reads, and could change, the developer's real ones.
+/// Every test that starts the program uses this first and then sets what it needs.
+/// A macro, because `assert_cmd` and `std` each have a `Command`.
+macro_rules! with_own_folders {
+    ($command:expr) => {{
+        let own = default_config_dir();
+        $command
+            .env("HOME", own.join("home"))
+            .env("TEAGARDEN_CONFIG_DIR", own)
+            .env("TEAGARDEN_VOLUMES_DIR", own.join("volumes"))
+            .env("TEAGARDEN_DEV_REGISTRY_DIR", own.join("devices"))
+            .env("TEAGARDEN_DEADMAN_DIR", own.join("deadman"))
+            .env_remove("TEAGARDEN_SESSION_PATH")
+            .env_remove("TG_API_ID")
+            .env_remove("TG_API_HASH")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
+    }};
+}
+
+/// Get a command for the TeaGarden binary, with folders of its own.
 #[allow(deprecated)]
 fn teagarden() -> Command {
     let mut cmd = Command::cargo_bin("teagarden").unwrap();
-    cmd.env("TEAGARDEN_CONFIG_DIR", default_config_dir());
+    with_own_folders!(cmd);
     cmd
 }
 
@@ -24,6 +48,70 @@ fn teagarden_with_dir(dir: &TempDir) -> Command {
     let mut cmd = teagarden();
     cmd.env("TEAGARDEN_VOLUMES_DIR", dir.path().to_str().unwrap());
     cmd
+}
+
+/// Runs itself again as a person who has a volume and a block device in their home. The
+/// program has to find them when it is started plainly (else this proves nothing), and
+/// must not find them when it is started the way the tests here start it.
+#[test]
+fn the_tests_never_look_into_the_home_of_the_person_who_runs_them() {
+    const INSIDE: &str = "TEAGARDEN_TEST_INSIDE_A_PERSONS_HOME";
+    const NAME: &str = "the_tests_never_look_into_the_home_of_the_person_who_runs_them";
+    if std::env::var_os(INSIDE).is_some() {
+        let mut plain = std::process::Command::new(env!("CARGO_BIN_EXE_teagarden"));
+        for (how, output) in [
+            ("plain", plain.arg("status").output().unwrap()),
+            ("own", teagarden().arg("status").output().unwrap()),
+        ] {
+            assert!(output.status.success(), "{how}: {output:?}");
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                println!("{how}| {line}");
+            }
+        }
+        return;
+    }
+
+    let home = TempDir::new().unwrap();
+    let data = if cfg!(target_os = "macos") {
+        home.path().join("Library/Application Support")
+    } else {
+        home.path().join(".local/share")
+    };
+    let volumes = data.join("teagarden").join("volumes");
+    std::fs::create_dir_all(&volumes).unwrap();
+    teagarden_core::volume::manager::create_volume(
+        Some("a person's own"),
+        b"a password for this test",
+        &volumes,
+        0,
+        0,
+        0,
+        None,
+    )
+    .expect("create volume offline");
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(INSIDE, "1")
+        .env("HOME", home.path())
+        .env_remove("TEAGARDEN_VOLUMES_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let volumes_line = |how: &str| -> String {
+        text.lines()
+            .filter_map(|line| line.split_once(&format!("{how}| ")).map(|(_, rest)| rest))
+            .find(|line| line.contains("Volumes:"))
+            .unwrap_or_else(|| panic!("no volumes line for {how}: {text}"))
+            .to_string()
+    };
+    assert!(volumes_line("plain").contains("1 configured"), "{text}");
+    assert!(volumes_line("own").contains("0 configured"), "{text}");
 }
 
 #[test]
@@ -48,13 +136,14 @@ fn top_level_commands() -> Vec<String> {
         .collect()
 }
 
-/// The 1.0 top-level command list, exactly and in order. Anything added to or
+/// The top-level command list (the 1.0 set plus `group`), exactly and in order. Anything added to or
 /// removed from the CLI surface must change this list deliberately.
 #[test]
 fn top_level_commands_are_exactly_the_1_0_set() {
     let mut expected = vec![
         "auth",
         "volume",
+        "group",
         "device",
         "configure",
         "status",
@@ -62,9 +151,42 @@ fn top_level_commands_are_exactly_the_1_0_set() {
         "fstab",
         "keyslot",
     ];
+    // `share` exists exactly when its feature is enabled; it sits after `key`.
+    if cfg!(feature = "share") {
+        expected.insert(7, "share");
+    }
+    // `bot` and `nzb` exist exactly when their features are enabled.
+    if cfg!(feature = "bot") {
+        expected.push("bot");
+    }
+    if cfg!(feature = "nzb") {
+        expected.push("nzb");
+    }
     // `dev` exists exactly when its feature is enabled.
     if cfg!(feature = "dev") {
         expected.push("dev");
+    }
+    // The NFS and S3 gateways exist exactly when their feature is on and the
+    // target is Linux (their path safety is built on openat2).
+    if cfg!(all(feature = "nfs", target_os = "linux")) {
+        expected.push("nfs");
+    }
+    if cfg!(all(feature = "s3", target_os = "linux")) {
+        expected.push("s3");
+    }
+    // `iscsi` exists exactly when its (default-off) feature is enabled.
+    if cfg!(feature = "iscsi") {
+        expected.push("iscsi");
+    }
+    // The restored commands (restore/api-services), each behind its own feature.
+    if cfg!(feature = "deadman") {
+        expected.push("deadman");
+    }
+    if cfg!(feature = "serve") {
+        expected.push("serve");
+    }
+    if cfg!(feature = "metrics") {
+        expected.push("metrics");
     }
     expected.extend(["completions", "man", "decrypt", "help"]);
     assert_eq!(top_level_commands(), expected);
@@ -146,28 +268,128 @@ fn keyslot_help_states_any_one_slot_opens_the_volume() {
         .take_while(|l| !l.trim().is_empty())
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    for verb in ["enroll", "remove-slot", "status", "unlock"] {
+    let mut expected = vec!["enroll", "remove-slot", "status", "unlock"];
+    if cfg!(feature = "slot-policy") {
+        expected.extend(["setup", "rotate", "policy"]);
+    }
+    for verb in expected {
         assert!(verbs.contains(&verb), "`keyslot {verb}` missing: {verbs:?}");
     }
-    // The removed verbs are hidden but still explain themselves to old scripts.
-    for (gone, why) in [
-        ("setup", "fake security"),
-        ("rotate", "re-wrapped the legacy vault"),
-    ] {
-        assert!(
-            !verbs.contains(&gone),
-            "`keyslot {gone}` should be hidden: {verbs:?}"
-        );
-        teagarden()
-            .args(["mfa", gone, "some-volume"])
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains("has been REMOVED"))
-            .stderr(predicate::str::contains(why));
+    // `setup` and `rotate` were refused as fake security in 1.0 and are real
+    // again. The factors of the removed vault stay refused, with the reason, and
+    // a refusal happens before the volume is even looked up.
+    if cfg!(feature = "slot-policy") {
+        for flag in ["--totp", "--hardware", "--sep"] {
+            teagarden()
+                .args(["keyslot", "setup", "some-volume", flag])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("protected nothing"));
+        }
     }
 }
 
-/// `status` prints exactly the 1.0 sections, in order: a `Label:` followed by
+/// The restored verbs through the shipped binary, on a real key-protected volume
+/// created offline: `keyslot policy` with no `--require` states the policy in
+/// words, a factor given together with the passphrase reaches the unlock (it is
+/// no longer refused as "mutually exclusive"), `keyslot status` includes the
+/// policy, and the refusals name their reasons. No TPM, FIDO2 key or HSM is used
+/// or needed: a device that is absent fails the open, which is the point.
+#[cfg(feature = "slot-policy")]
+#[test]
+fn keyslot_policy_setup_rotate_and_combined_factors_through_the_binary() {
+    let dir = TempDir::new().unwrap();
+    let pc = teagarden_mfa::unlock::create_protected_volume(
+        Some("policyvol"),
+        b"correct-horse-battery-staple",
+        dir.path(),
+        0,
+        0,
+        0,
+        None,
+    )
+    .expect("create protected volume");
+    let id = pc.created.config.volume_id.to_string();
+    let pw = dir.path().join("pw.txt");
+    std::fs::write(&pw, "correct-horse-battery-staple").unwrap();
+    let pw = pw.to_str().unwrap().to_string();
+
+    // The policy in words: nothing is required yet, each slot opens by itself.
+    teagarden_with_dir(&dir)
+        .args(["keyslot", "policy", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("opens when ANY ONE of these"))
+        .stdout(predicate::str::contains("No requirement is set"));
+    teagarden_with_dir(&dir)
+        .args(["keyslot", "status", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No requirement is set"));
+
+    // Refusals happen before any secret is read or anything is written.
+    let before = std::fs::read(dir.path().join(&id).join("volume.json")).unwrap();
+    for (args, why) in [
+        (vec!["--require", "tpm2"], "at least two"),
+        (
+            vec!["--require", "tpm2", "--require", "tpm2"],
+            "named twice",
+        ),
+        (
+            vec!["--require", "passphrase", "--require", "tang"],
+            "--tang URL",
+        ),
+        (
+            vec![
+                "--require",
+                "passphrase",
+                "--require",
+                "tpm2",
+                "--threshold",
+                "3",
+            ],
+            "outside 1..=2",
+        ),
+        (vec!["--threshold", "2"], "go with --require"),
+    ] {
+        teagarden_with_dir(&dir)
+            .args(["keyslot", "policy", &id, "--yes", "--password-file", &pw])
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(why));
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join(&id).join("volume.json")).unwrap(),
+        before,
+        "refusals must not write"
+    );
+
+    // A passphrase together with a device flag is no longer refused up front. With
+    // no policy the passphrase opens the volume alone, and the command says that
+    // it did NOT prove the device (it never claims a factor worked when the
+    // volume did not need it).
+    teagarden_with_dir(&dir)
+        .args(["keyslot", "unlock", &id, "--password-file", &pw, "--tpm2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("did NOT prove the device factor"))
+        .stdout(predicate::str::contains("keyslot policy"));
+
+    // Rotation names its limits; setup refuses the factors that protected nothing.
+    teagarden_with_dir(&dir)
+        .args(["keyslot", "rotate", &id, "0", "--password-file", &pw])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("wire seal"));
+    teagarden_with_dir(&dir)
+        .args(["keyslot", "setup", &id, "--totp"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("protected nothing"));
+}
+
+/// `status` prints exactly the 1.0 sections (plus `Deadman` when built in), in order: a `Label:` followed by
 /// two or more spaces of alignment. (Other lines — the title, the `↳` mount
 /// lines, the closing hint — are not sections.)
 #[test]
@@ -188,11 +410,13 @@ fn status_reports_exactly_the_1_0_sections() {
             starts_section.then_some(label)
         })
         .collect();
-    assert_eq!(
-        sections,
-        ["Version", "Volumes", "Telegram", "Cache", "Data dir"],
-        "{text}"
-    );
+    // The deadman line is there exactly when the `deadman` feature is built in.
+    let mut expected = vec!["Version", "Volumes", "Telegram", "Cache"];
+    if cfg!(feature = "deadman") {
+        expected.push("Deadman");
+    }
+    expected.push("Data dir");
+    assert_eq!(sections, expected, "{text}");
 }
 
 #[test]
@@ -336,8 +560,112 @@ fn auth_status() {
         );
 }
 
-/// The roster verbs granted and revoked nothing (a `revoke` that does not
-/// revoke misleads), so they are gone. The real sharing verbs stay.
+/// The real sharing verbs (`grant`, `import`, `key`) are always listed. The roster
+/// verbs (`create`, `list`, `revoke`, `invite`, `accept`) only keep local
+/// bookkeeping and grant or revoke nothing, so they exist only in a build with the
+/// default-off `share-roster` feature, and their help says what they do.
+#[cfg(feature = "share")]
+#[test]
+fn share_roster_verbs_exist_only_in_a_share_roster_build() {
+    let out = teagarden().args(["share", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    let verbs: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    for kept in ["grant", "import", "key"] {
+        assert!(verbs.contains(&kept), "`share {kept}` missing: {verbs:?}");
+    }
+    for roster in ["create", "list", "revoke", "invite", "accept"] {
+        let listed = verbs.contains(&roster);
+        assert_eq!(
+            listed,
+            cfg!(feature = "share-roster"),
+            "`share {roster}` listing must follow the share-roster feature: {verbs:?}"
+        );
+        let out = teagarden()
+            .args(["share", roster, "--help"])
+            .output()
+            .unwrap();
+        if cfg!(feature = "share-roster") {
+            assert!(out.status.success(), "share {roster} --help");
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(
+                text.contains("roster"),
+                "share {roster} help must say it works on the roster:\n{text}"
+            );
+            if roster == "revoke" {
+                assert!(text.contains("does not revoke"), "{text}");
+            }
+        } else {
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"),
+                "share {roster}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "share")]
+#[test]
+fn share_help() {
+    teagarden()
+        .args(["share", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("grant"))
+        .stdout(predicate::str::contains("import"))
+        .stdout(predicate::str::contains("key"));
+}
+
+#[cfg(feature = "share")]
+#[test]
+fn share_import_requires_an_authenticated_artifact_fingerprint() {
+    teagarden()
+        .args(["share", "import", "grant.tgci"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--expected-fingerprint"));
+
+    teagarden()
+        .args(["share", "import", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--expected-fingerprint"))
+        .stdout(predicate::str::contains("authenticated channel"));
+}
+
+/// `share key generate` writes the identity keypair under `TEAGARDEN_CONFIG_DIR`,
+/// not under what XDG or HOME would pick.
+#[cfg(feature = "share")]
+#[test]
+fn share_key_generate_honours_the_config_dir_override() {
+    let chosen = TempDir::new().unwrap();
+    let xdg = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let cfg = chosen.path().join("cfg");
+    teagarden()
+        .env("TEAGARDEN_CONFIG_DIR", &cfg)
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("HOME", home.path())
+        .args(["share", "key", "generate"])
+        .assert()
+        .success();
+    assert!(
+        cfg.join("identity.keypair").is_file(),
+        "identity.keypair must be written under TEAGARDEN_CONFIG_DIR"
+    );
+    for (what, dir) in [("XDG_CONFIG_HOME", xdg.path()), ("HOME", home.path())] {
+        let entries: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
+        assert!(entries.is_empty(), "{what} was written to: {entries:?}");
+    }
+}
+
 #[test]
 fn key_help() {
     teagarden()
@@ -488,6 +816,87 @@ fn fstab_mount_all_fails_when_a_configured_mount_cannot_start() {
 #[test]
 fn verbose_flag_accepted() {
     teagarden().args(["--verbose", "status"]).assert().success();
+}
+
+// The nfs gateway is Linux-only (openat2 path safety); the subcommand exists only
+// when the `nfs` feature is on and the target is Linux.
+#[cfg(all(feature = "nfs", target_os = "linux"))]
+#[test]
+fn nfs_serve_help() {
+    teagarden()
+        .args(["nfs", "serve", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mountpoint"))
+        .stdout(predicate::str::contains("bind"));
+}
+
+// The s3 gateway is Linux-only (openat2 path safety); the subcommand exists only
+// when the `s3` feature is on and the target is Linux.
+#[cfg(all(feature = "s3", target_os = "linux"))]
+#[test]
+fn s3_serve_help() {
+    teagarden()
+        .args(["s3", "serve", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("access-key"))
+        .stdout(predicate::str::contains("secret-key"));
+}
+
+// Neither gateway starts against a directory that is not the volume's live FUSE
+// mount: it would serve plaintext host files as if they were an encrypted volume.
+#[cfg(all(feature = "nfs", feature = "s3", target_os = "linux"))]
+#[test]
+fn gateways_refuse_a_volume_that_does_not_exist() {
+    let home = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    for args in [
+        vec!["nfs", "serve"],
+        vec!["s3", "serve", "--secret-key", "irrelevant-secret"],
+    ] {
+        let out = teagarden()
+            .args(&args)
+            .args(["--volume", "no-such-volume", "--mountpoint"])
+            .arg(dir.path())
+            .env("HOME", home.path())
+            .env("TEAGARDEN_CONFIG_DIR", home.path())
+            .env("TEAGARDEN_VOLUMES_DIR", home.path().join("volumes"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} started");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("not found"), "{args:?}: {err}");
+        assert!(!err.contains("irrelevant-secret"), "{args:?}: {err}");
+    }
+}
+
+// `iscsi serve` must refuse before it opens the image or binds a socket: the target's
+// discovery and LUN enumeration do not work with a real initiator, and a listener
+// that accepts logins but yields no device is worse than no listener.
+#[cfg(feature = "iscsi")]
+#[test]
+fn iscsi_serve_refuses_and_starts_nothing() {
+    let dir = TempDir::new().unwrap();
+    let image = dir.path().join("disk.img");
+    let out = teagarden()
+        .args([
+            "iscsi",
+            "serve",
+            "--size-gib",
+            "1",
+            "--bind",
+            "127.0.0.1:0",
+            "--image",
+        ])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("iSCSI serving is unavailable"), "{err}");
+    assert!(err.contains("no target was started"), "{err}");
+    assert!(!image.exists(), "the image was created");
 }
 
 #[test]
@@ -703,9 +1112,10 @@ fn configure_never_offers_to_put_secrets_in_a_shell_startup_file() {
     }
 }
 
-/// `volume add-bots` (automated @BotFather account creation) is gone; its
-/// replacement `add-bot` takes a token the user created by hand, and only from a
-/// file or stdin.
+/// `volume add-bots` (the earlier automated @BotFather command) is gone. Its
+/// replacements are `create-bots`, which drives @BotFather without random
+/// delays, and `add-bot`, which takes a token the user created by hand, only
+/// from a file or stdin.
 #[test]
 fn add_bots_is_gone_and_add_bot_reads_the_token_only_from_a_file() {
     let out = teagarden().args(["volume", "--help"]).output().unwrap();
@@ -719,7 +1129,9 @@ fn add_bots_is_gone_and_add_bot_reads_the_token_only_from_a_file() {
         .collect();
     assert!(!verbs.contains(&"add-bots"), "{verbs:?}");
     assert!(
-        verbs.contains(&"add-bot") && verbs.contains(&"remove-bot"),
+        verbs.contains(&"add-bot")
+            && verbs.contains(&"remove-bot")
+            && verbs.contains(&"create-bots"),
         "{verbs:?}"
     );
     teagarden()
@@ -1262,9 +1674,8 @@ fn fido2_mode_needs_fido2() {
 fn fido2_enrollment_without_a_mode_or_a_terminal_names_the_flag() {
     use std::os::unix::process::CommandExt as _;
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_teagarden"));
-    command
+    with_own_folders!(command)
         .args(["keyslot", "enroll", "no-such-volume", "--fido2"])
-        .env("TEAGARDEN_CONFIG_DIR", default_config_dir())
         .stdin(std::process::Stdio::null());
     // SAFETY: setsid is async-signal-safe and touches no memory.
     unsafe {
@@ -1432,7 +1843,7 @@ impl Fido2Bench {
     /// `teagarden <args>` with the fake plugin first on PATH.
     fn command(&self, args: &[&str]) -> std::process::Command {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_teagarden"));
-        command
+        with_own_folders!(command)
             .args(args)
             .env(
                 "PATH",
@@ -1442,7 +1853,6 @@ impl Fido2Bench {
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
-            .env("TEAGARDEN_CONFIG_DIR", default_config_dir())
             .env("TEAGARDEN_VOLUMES_DIR", self.dir.path())
             .env("FAKE_FIDO2_STATE", self.state.path())
             .env_remove("FIDO2_HMAC_PQ")
@@ -1975,9 +2385,9 @@ fn run_with_inherited_stderr(dir: &TempDir, args: &[String]) -> std::process::Ou
     use std::io::Read as _;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_teagarden"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_teagarden"));
+    let mut child = with_own_folders!(command)
         .args(args)
-        .env("TEAGARDEN_CONFIG_DIR", default_config_dir())
         .env("TEAGARDEN_VOLUMES_DIR", dir.path())
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -2233,6 +2643,168 @@ fn mfa_enroll_and_unlock_pkcs11_through_the_real_cli() {
         .stdout(predicate::str::contains("unlocked via PKCS#11"));
 }
 
+#[cfg(feature = "share-roster")]
+mod share_roster {
+    use super::*;
+
+    // Regression for PUB-013: `share accept` used to redeem (consume) an invite
+    // before confirming its wrapped key actually unwraps with the local identity,
+    // then reported "Invite accepted" either way. A wrong-identity accept would
+    // permanently exhaust a max-uses=1 invite while granting nothing, denying the
+    // real recipient any retry. Drives the real binary end-to-end with two
+    // genuine ML-KEM identities (not a synthetic/garbage key) so this proves the
+    // actual bug, not a parsing edge case.
+
+    fn extract_field<'a>(stdout: &'a str, label: &str) -> &'a str {
+        stdout
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix(label))
+            .unwrap_or_else(|| panic!("field {label:?} not found in output:\n{stdout}"))
+            .trim()
+    }
+
+    #[test]
+    fn share_accept_invite_wrong_identity_fails_and_does_not_consume_it() {
+        let dir = TempDir::new().unwrap();
+        let vol = make_volume(&dir, "correct horse battery staple");
+        let config_home = TempDir::new().unwrap();
+
+        // Identity A: this is who the invite will be wrapped for.
+        let gen_a = teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "key", "generate"])
+            .assert()
+            .success();
+        let stdout_a = String::from_utf8(gen_a.get_output().stdout.clone()).unwrap();
+        let key_a = stdout_a.lines().last().unwrap().trim().to_string();
+        assert_eq!(
+            key_a.len(),
+            2368,
+            "unexpected ML-KEM-768 encapsulation key hex length"
+        );
+
+        // Owner creates a single-use invite wrapped for identity A's public key.
+        let invite_out = teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args([
+                "share",
+                "invite",
+                "--volume",
+                &vol,
+                "--max-uses",
+                "1",
+                "--recipient-key",
+                &key_a,
+                "--password-file",
+                "-",
+            ])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .success();
+        let stdout_invite = String::from_utf8(invite_out.get_output().stdout.clone()).unwrap();
+        let code = extract_field(&stdout_invite, "Invite Code:").to_string();
+        assert!(!code.is_empty());
+
+        // Replace the local identity with a DIFFERENT real keypair (B) — same
+        // config path `accept` will read from, simulating "accepting from an
+        // identity the invite was not actually issued to."
+        teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "key", "generate"])
+            .write_stdin("y\n")
+            .assert()
+            .success();
+
+        // Accepting with the wrong identity must fail, not silently "succeed."
+        teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "accept", &code, "--password-file", "-"])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be decrypted"));
+
+        // The invite must NOT have been consumed by that failed attempt: a retry
+        // (still with the wrong identity) must fail the SAME way — key mismatch —
+        // not with "already fully used" / "not found", which would mean the
+        // single-use invite was burned for nothing.
+        teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "accept", &code, "--password-file", "-"])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be decrypted"))
+            .stderr(predicate::str::contains("already fully used").not())
+            .stderr(predicate::str::contains("Invite not found").not());
+    }
+
+    #[test]
+    fn share_accept_invite_correct_identity_succeeds_and_is_single_use() {
+        let dir = TempDir::new().unwrap();
+        let vol = make_volume(&dir, "correct horse battery staple");
+        let config_home = TempDir::new().unwrap();
+
+        let gen = teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "key", "generate"])
+            .assert()
+            .success();
+        let stdout_gen = String::from_utf8(gen.get_output().stdout.clone()).unwrap();
+        let key = stdout_gen.lines().last().unwrap().trim().to_string();
+
+        let invite_out = teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args([
+                "share",
+                "invite",
+                "--volume",
+                &vol,
+                "--max-uses",
+                "1",
+                "--recipient-key",
+                &key,
+                "--password-file",
+                "-",
+            ])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .success();
+        let stdout_invite = String::from_utf8(invite_out.get_output().stdout.clone()).unwrap();
+        let code = extract_field(&stdout_invite, "Invite Code:").to_string();
+
+        // Same identity that was invited: accept must succeed and report the key
+        // as actually verified (not just "bookkeeping only").
+        teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "accept", &code, "--password-file", "-"])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "access key unwrapped and verified",
+            ));
+
+        // max-uses was 1: a second accept of the same code must now fail as
+        // exhausted, proving redemption really did consume it this time.
+        teagarden_with_dir(&dir)
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .env("TEAGARDEN_CONFIG_DIR", config_home.path().join("teagarden"))
+            .args(["share", "accept", &code, "--password-file", "-"])
+            .write_stdin("correct horse battery staple\n")
+            .assert()
+            .failure();
+    }
+}
+
 /// cli: `--help` must never print a value clap read from the environment (or
 /// from the config `.env`, which the CLI loads into the environment). The
 /// values here are fake; HOME / XDG_CONFIG_HOME point at an empty dir so no real
@@ -2242,7 +2814,12 @@ fn help_does_not_print_env_credentials() {
     let home = TempDir::new().unwrap();
     let fake_hash = "deadbeefcafebabe0123456789abcdef";
     let fake_id = "987654321";
-    for args in [vec!["auth", "login", "--help"]] {
+    let fake_s3 = "s3fakevalue42xyz";
+    #[allow(unused_mut)]
+    let mut helps = vec![vec!["auth", "login", "--help"]];
+    #[cfg(all(feature = "s3", target_os = "linux"))]
+    helps.push(vec!["s3", "serve", "--help"]);
+    for args in helps {
         let out = teagarden()
             .args(&args)
             .env("HOME", home.path())
@@ -2253,11 +2830,12 @@ fn help_does_not_print_env_credentials() {
             )
             .env("TG_API_HASH", fake_hash)
             .env("TG_API_ID", fake_id)
+            .env("TEAGARDEN_S3_SECRET", fake_s3)
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?} failed");
         let text = String::from_utf8_lossy(&out.stdout);
-        for value in [fake_hash, fake_id] {
+        for value in [fake_hash, fake_id, fake_s3] {
             assert!(
                 !text.contains(value),
                 "{args:?} printed an env value ({value}):\n{text}"
@@ -2427,9 +3005,9 @@ fn volume_delete_answered_no_on_a_terminal_exits_nonzero() {
         bin.display(),
         pass.display()
     );
-    let out = Command::new("script")
+    let mut script = Command::new("script");
+    let out = with_own_folders!(script)
         .args(["-qec", &cmd, "/dev/null"])
-        .env("TEAGARDEN_CONFIG_DIR", default_config_dir())
         .env("TEAGARDEN_VOLUMES_DIR", dir.path())
         .write_stdin("n\n")
         .timeout(std::time::Duration::from_secs(60))
@@ -3262,4 +3840,393 @@ fn round4_help_describes_current_command_boundaries() {
         missing.is_empty(),
         "missing factual help text: {missing:#?}"
     );
+}
+
+// ---- Restored commands (restore/api-services) ---------------------------------
+
+#[cfg(feature = "deadman")]
+#[test]
+fn deadman_status() {
+    teagarden()
+        .args(["deadman", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Deadman Status:"));
+}
+
+#[cfg(feature = "deadman")]
+#[test]
+fn deadman_help() {
+    teagarden()
+        .args(["deadman", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("arm"))
+        .stdout(predicate::str::contains("disarm"))
+        .stdout(predicate::str::contains("status"));
+}
+
+#[cfg(feature = "deadman")]
+#[test]
+fn status_reports_the_deadman_switch_from_its_state_not_a_constant() {
+    let dir = TempDir::new().unwrap();
+    teagarden_with_dir(&dir)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Deadman:    not armed"));
+}
+
+#[cfg(not(feature = "deadman"))]
+#[test]
+fn status_has_no_deadman_line_without_the_feature() {
+    let dir = TempDir::new().unwrap();
+    teagarden_with_dir(&dir)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Deadman").not());
+}
+
+/// Arm needs a real target: a switch that would destroy nothing must refuse.
+#[cfg(feature = "deadman")]
+#[test]
+fn deadman_arm_without_a_target_refuses() {
+    let dir = TempDir::new().unwrap();
+    teagarden_with_dir(&dir)
+        .args(["deadman", "arm"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no target volume selected"));
+}
+
+/// A switch configured against a throwaway volume, everything in temporary
+/// folders: the volumes, the configuration and the switch's own files.
+#[cfg(all(feature = "deadman", unix))]
+struct ThrowawaySwitch {
+    volumes: TempDir,
+    cfg: TempDir,
+    state: TempDir,
+    volume_dir: std::path::PathBuf,
+}
+
+#[cfg(all(feature = "deadman", unix))]
+impl ThrowawaySwitch {
+    /// One trigger that never fires (the custom command succeeds).
+    fn configured() -> Self {
+        let volumes = TempDir::new().unwrap();
+        let cfg = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let created = teagarden_core::volume::manager::create_volume(
+            Some("doomed"),
+            b"deadman-test-password",
+            volumes.path(),
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        let volume_dir = volumes.path().join(created.config.volume_id.to_string());
+        let config_json = cfg.path().join("trigger.json");
+        std::fs::write(
+            &config_json,
+            serde_json::json!({
+                "enabled": true,
+                "check_interval_secs": 1,
+                "grace_period_secs": 60,
+                "max_missed_checks": 3,
+                "triggers": [{
+                    "id": "t", "name": "never", "trigger_type": "Incoming", "active": true,
+                    "params": { "Custom": { "command": "true", "timeout_secs": 5 } }
+                }],
+                "destruction": {
+                    "phases": ["WipeKeys", "ShredDatabase", "WipeCache"],
+                    "delete_telegram_messages": false,
+                    "shred_metadata_db": true,
+                    "shred_passes": 1,
+                    "wipe_key_hierarchy": true,
+                    "wipe_cache": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let switch = Self {
+            volumes,
+            cfg,
+            state,
+            volume_dir,
+        };
+        switch
+            .command()
+            .args(["deadman", "configure", config_json.to_str().unwrap()])
+            .assert()
+            .success();
+        switch
+    }
+
+    fn command(&self) -> Command {
+        let mut c = teagarden();
+        c.env("TEAGARDEN_CONFIG_DIR", self.cfg.path())
+            .env("TEAGARDEN_VOLUMES_DIR", self.volumes.path())
+            .env("TEAGARDEN_DEADMAN_DIR", self.state.path());
+        c
+    }
+
+    /// `arm` blocks as the daemon, so it runs as a child process.
+    fn arm(&self) -> std::process::Child {
+        use std::process::Stdio;
+        #[allow(deprecated)]
+        let bin = assert_cmd::cargo::cargo_bin("teagarden");
+        let mut command = std::process::Command::new(bin);
+        with_own_folders!(command)
+            .args(["deadman", "arm", "--volume", "doomed"])
+            .env("TEAGARDEN_CONFIG_DIR", self.cfg.path())
+            .env("TEAGARDEN_VOLUMES_DIR", self.volumes.path())
+            .env("TEAGARDEN_DEADMAN_DIR", self.state.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn stdout_of(&self, args: &[&str]) -> String {
+        let out = self.command().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+/// A restart, a crash or a power cut ends the daemon and leaves the state saying
+/// "armed". Both status commands then say that nothing watches the switch.
+#[cfg(all(feature = "deadman", unix))]
+#[test]
+fn an_armed_switch_whose_daemon_died_is_reported_as_not_running() {
+    use std::time::{Duration, Instant};
+
+    let switch = ThrowawaySwitch::configured();
+    let mut daemon = switch.arm();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut text = switch.stdout_of(&["deadman", "status"]);
+    while !text.contains("Armed: true, a daemon is running") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        text = switch.stdout_of(&["deadman", "status"]);
+    }
+    // SIGKILL: the daemon can write nothing on its way out.
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    assert!(text.contains("Armed: true, a daemon is running"), "{text}");
+
+    let text = switch.stdout_of(&["deadman", "status"]);
+    assert!(text.contains("Armed: true, but NOT RUNNING"), "{text}");
+    let text = switch.stdout_of(&["status"]);
+    let line = text.lines().find(|line| line.starts_with("Deadman:"));
+    let line = line.expect("a line for the switch");
+    assert!(line.contains("ARMED since"), "{line}");
+    assert!(line.contains("but NOT RUNNING"), "{line}");
+    assert!(switch.volume_dir.join("volume.json").exists());
+}
+
+/// The whole path through the real binary: configure a switch, arm it against a
+/// volume from one process, see `status` say ARMED from another, disarm it from
+/// a third (the fresh-process disarm that used to fail), and see it cleared.
+#[cfg(all(feature = "deadman", unix))]
+#[test]
+fn deadman_arm_status_disarm_across_processes() {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    let switch = ThrowawaySwitch::configured();
+    let volume_dir = switch.volume_dir.clone();
+    let mut daemon = switch.arm();
+
+    // Armed once the persisted state says so (another process reads it).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let armed = loop {
+        let mut status = switch.command();
+        let out = status.arg("status").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains("Deadman:    ARMED") {
+            break true;
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    if !armed {
+        let _ = daemon.kill();
+        let mut err = String::new();
+        let _ = daemon.stderr.take().unwrap().read_to_string(&mut err);
+        panic!("the switch never showed as armed; daemon stderr: {err}");
+    }
+    assert!(
+        volume_dir.join("volume.json").exists(),
+        "arming destroys nothing"
+    );
+
+    // An armed switch does not keep the volume to itself: the daemon takes the
+    // volume lock only to preflight at arm time and again at the moment it
+    // fires, so a mount (which takes this lock) is not blocked while armed.
+    {
+        let lock = teagarden_core::volume::manager::VolumeLock::acquire_exclusive(&volume_dir)
+            .expect("the volume lock must be free while the switch is armed");
+        drop(lock);
+    }
+
+    // Disarm from a third process: clears the flag and stops the daemon.
+    let mut disarm = switch.command();
+    disarm
+        .args(["deadman", "disarm"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DISARMED"));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let Some(exit) = exit else {
+        let _ = daemon.kill();
+        panic!("the daemon kept running after a disarm from another process");
+    };
+    assert!(exit.success(), "daemon exit: {exit:?}");
+
+    let mut status = switch.command();
+    status
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Deadman:    not armed"));
+    assert!(volume_dir.join("volume.json").exists());
+}
+
+#[cfg(feature = "serve")]
+#[test]
+fn serve_help() {
+    teagarden()
+        .args(["serve", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("REST API"))
+        .stdout(predicate::str::contains("--unix-socket"))
+        .stdout(predicate::str::contains("--token-file"));
+}
+
+/// `serve --unix-socket` through the real binary: a 0700 directory, a 0600
+/// socket, the bearer token from a 0600 token file, and 401 without it.
+#[cfg(all(feature = "serve", unix))]
+#[test]
+fn serve_on_a_unix_socket_with_a_token_file() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::{Duration, Instant};
+
+    let root = TempDir::new().unwrap();
+    let volumes = TempDir::new().unwrap();
+    let socket = root.path().join("run").join("api.sock");
+    let token_file = root.path().join("private").join("api.token");
+
+    #[allow(deprecated)]
+    let bin = assert_cmd::cargo::cargo_bin("teagarden");
+    let mut command = StdCommand::new(bin);
+    let mut server = with_own_folders!(command)
+        .args(["serve", "--unix-socket"])
+        .arg(&socket)
+        .arg("--token-file")
+        .arg(&token_file)
+        .env("TEAGARDEN_CONFIG_DIR", root.path().join("cfg"))
+        .env("TEAGARDEN_VOLUMES_DIR", volumes.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(socket.exists() && token_file.exists()) {
+        if Instant::now() > deadline {
+            let _ = server.kill();
+            let mut err = String::new();
+            let _ = server.stderr.take().unwrap().read_to_string(&mut err);
+            panic!("the server never created its socket; stderr: {err}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&socket), 0o600);
+    assert_eq!(mode(socket.parent().unwrap()), 0o700);
+    assert_eq!(mode(&token_file), 0o600);
+    let token = std::fs::read_to_string(&token_file)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let get = |path: &str, auth: Option<&str>| {
+        let mut s = UnixStream::connect(&socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let auth = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let version = get("/api/v1/version", None);
+    let denied = get("/api/v1/volumes", None);
+    let allowed = get("/api/v1/volumes", Some(&token));
+    let status = get("/api/v1/status", None);
+    let _ = server.kill();
+    let _ = server.wait();
+
+    assert!(version.starts_with("HTTP/1.1 200"), "{version}");
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    assert!(status.contains("\"deadman_armed\":false"), "{status}");
+}
+
+#[cfg(all(feature = "serve", unix))]
+#[test]
+fn serve_refuses_a_directory_other_users_can_enter() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("open");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let token_file = root.path().join("t.token");
+    teagarden_with_dir(&TempDir::new().unwrap())
+        .args(["serve", "--unix-socket"])
+        .arg(dir.join("api.sock"))
+        .arg("--token-file")
+        .arg(&token_file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0700"));
+    assert!(!dir.join("api.sock").exists());
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn metrics_serve_help_says_the_counters_are_not_fed() {
+    teagarden()
+        .args(["metrics", "serve", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("zeros"));
 }

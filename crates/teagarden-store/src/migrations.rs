@@ -272,6 +272,24 @@ fn create_tables(conn: &Connection, schema: &OpaqueSchema) -> rusqlite::Result<(
         CREATE INDEX IF NOT EXISTS {i_ts} ON {t}({c_ts});"
     ))?;
 
+    // Deadman records (feature `deadman-store` only)
+    #[cfg(feature = "deadman-store")]
+    {
+        let t = schema.require_table("deadman")?;
+        let c_vid = schema.require_column("deadman", "vid")?;
+        let c_data = schema.require_column("deadman", "data")?;
+        let c_armed = schema.require_column("deadman", "armed")?;
+        let c_lc = schema.require_column("deadman", "last_check")?;
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {t} (
+                {c_vid} TEXT PRIMARY KEY,
+                {c_data} BLOB NOT NULL,
+                {c_armed} INTEGER NOT NULL DEFAULT 0,
+                {c_lc} INTEGER
+            );"
+        ))?;
+    }
+
     // Shares table
     let t = schema.require_table("shares")?;
     let c_sid = schema.require_column("shares", "sid")?;
@@ -572,6 +590,9 @@ pub(crate) fn is_legacy_table_shape(conn: &Connection, table: &str) -> rusqlite:
 
 #[cfg(test)]
 pub(crate) mod tests {
+    // The migration-drop tests below are compiled without `deadman-store`; with it
+    // their helpers have no user.
+    #![cfg_attr(feature = "deadman-store", allow(dead_code))]
     use super::*;
     use crate::opaque_schema::OpaqueSchema;
     use crate::schema::logical_tables;
@@ -733,6 +754,9 @@ pub(crate) mod tests {
         p
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn fresh_database_is_at_the_current_version_without_the_legacy_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -753,6 +777,9 @@ pub(crate) mod tests {
         assert_eq!(tables, known);
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn pre_migration_db_opens_with_the_legacy_table_dropped_and_all_rows_intact() {
         let dir = tempfile::tempdir().unwrap();
@@ -809,6 +836,35 @@ pub(crate) mod tests {
         assert_eq!(dump_current_tables(&conn, &schema), before);
     }
 
+    /// With `deadman-store` the pre-1.0 table is the deadman table: migrating an
+    /// old database keeps it and its rows, where a default build drops it.
+    #[cfg(feature = "deadman-store")]
+    #[test]
+    fn with_deadman_store_the_old_deadman_table_survives_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(fixture_copy(&dir)).unwrap();
+        assert_eq!(user_version(&conn), 0);
+        let schema = test_schema();
+        initialize_database(&conn, &schema).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        let rows: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {FIXTURE_LEGACY_TABLE}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "the old deadman row must survive");
+        assert_eq!(
+            schema.require_table("deadman").unwrap(),
+            FIXTURE_LEGACY_TABLE,
+            "the fixture's legacy table is the deadman table under this schema key"
+        );
+    }
+
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn the_legacy_shape_matches_no_current_table_and_does_match_the_fixture() {
         // The safety argument for dropping by shape: no table that holds live
@@ -817,6 +873,12 @@ pub(crate) mod tests {
         let conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn, &schema).unwrap();
         for td in logical_tables() {
+            // The `deadman-store` feature deliberately brings back a table of
+            // the legacy shape. `legacy_tables` skips every table in
+            // `logical_tables()` before it looks at shape, so it is not dropped.
+            if td.name == "deadman" {
+                continue;
+            }
             let t = schema.require_table(&td.name).unwrap();
             assert!(
                 !is_legacy_table_shape(&conn, t).unwrap(),
@@ -833,6 +895,9 @@ pub(crate) mod tests {
         );
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn unrecognised_tables_are_left_alone() {
         let schema = test_schema();
@@ -882,6 +947,9 @@ pub(crate) mod tests {
             .any(|t| t == FIXTURE_LEGACY_TABLE));
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn migration_inside_a_caller_transaction_uses_a_savepoint() {
         let schema = test_schema();
@@ -914,6 +982,8 @@ pub(crate) mod tests {
     /// A real killed writer: a child process runs the migration and aborts
     /// INSIDE the transaction, after the DROP and before the version bump and
     /// COMMIT. The DB must be exactly the old one, and the next open migrates it.
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn killed_mid_migration_leaves_the_old_state_and_the_next_open_finishes() {
         if let Ok(p) = std::env::var(DIE_ENV) {

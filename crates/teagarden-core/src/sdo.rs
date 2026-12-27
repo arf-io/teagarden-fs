@@ -37,11 +37,14 @@ pub const MAX_TGFV3_HEADER_BYTES: u64 = 64 * 1024;
 pub const MAX_TGFE_BYTES: u64 = MAX_HEADER_SIZE as u64 + 40;
 const DOCUMENT_CAPS: [u64; 2] = [2_000 * 1024 * 1024, 4_000 * 1024 * 1024];
 
-/// Worst-case complete wire size, reserving all supported v3/TGFE framing.
+/// Worst-case complete wire size, reserving all supported v3/TGFE framing
+/// and the wire seal every upload carries.
 pub const fn sdo_v3_upload_bound(plaintext: u64) -> Option<u64> {
     let segments = plaintext.div_ceil(SDO_SEGMENT_SIZE as u64);
     match plaintext.checked_add(segments * 16) {
-        Some(n) => n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES),
+        Some(n) => {
+            n.checked_add(MAX_TGFV3_HEADER_BYTES + MAX_TGFE_BYTES + crate::wire::SEAL_RESERVED_LEN)
+        }
         None => None,
     }
 }
@@ -297,6 +300,12 @@ impl SdoView {
     }
 
     /// Whether a file or directory is visible through live directory ancestors.
+    ///
+    /// An ancestor is live when its winning record is a directory that is not
+    /// deleted. A path under a deleted (or replaced) directory is hidden but
+    /// stays in [`Self::history`]: two computers can race, one removing or
+    /// renaming a directory while the other writes inside it, and every reader
+    /// must reach the same tree from the same records.
     pub fn is_visible(&self, path: &str) -> bool {
         let Some(record) = self.winner(path) else {
             return false;
@@ -304,23 +313,53 @@ impl SdoView {
         if record.deleted || !matches!(record.kind, SdoKind::File | SdoKind::Directory) {
             return false;
         }
-        let mut ancestor = String::new();
-        let mut parts = path.split('/').peekable();
-        while let Some(part) = parts.next() {
-            if parts.peek().is_some() {
-                if !ancestor.is_empty() {
-                    ancestor.push('/');
-                }
-                ancestor.push_str(part);
-                if !matches!(
-                    self.winner(&ancestor).map(|r| r.kind),
-                    Some(SdoKind::Directory)
-                ) {
-                    return false;
-                }
+        Self::above(path).all(|folder| self.winner(folder).is_some_and(Self::is_live_folder))
+    }
+
+    /// The paths of the directories above `path`, the outermost first.
+    fn above(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(end, _)| &path[..end])
+    }
+
+    fn is_live_folder(record: &SdoRecord) -> bool {
+        record.kind == SdoKind::Directory && !record.deleted
+    }
+
+    /// The files that nothing has replaced at their own path and that are hidden all
+    /// the same, each with the outermost record above it that hides it: the deletion of
+    /// a directory, or what stands in its place.
+    pub fn hidden_files(&self) -> impl Iterator<Item = (&SdoRecord, &SdoRecord)> {
+        self.history.values().filter_map(|versions| {
+            let file = versions.last()?;
+            if file.deleted || file.kind != SdoKind::File {
+                return None;
+            }
+            let folder = Self::above(&file.path)
+                .find(|folder| !self.winner(folder).is_some_and(Self::is_live_folder))?;
+            // Without any record nobody has deleted it: its own record is on its way.
+            Some((file, self.winner(folder)?))
+        })
+    }
+
+    /// Whether `record`, which is no part of this view, asks for something else
+    /// than what the tree shows: another kind or content at its path, or the
+    /// path gone. `same_content` compares it with the file that is shown.
+    pub fn is_contradicted_by(
+        &self,
+        record: &SdoRecord,
+        same_content: impl FnOnce(&SdoRecord) -> bool,
+    ) -> bool {
+        let shown = self
+            .winner(&record.path)
+            .filter(|_| self.is_visible(&record.path));
+        match shown {
+            None => !record.deleted,
+            Some(shown) => {
+                record.deleted
+                    || record.kind != shown.kind
+                    || (record.kind == SdoKind::File && !same_content(shown))
             }
         }
-        true
     }
 }
 
@@ -420,38 +459,63 @@ impl HybridLogicalClock {
         (self.physical_ms, self.counter)
     }
 
-    /// Advance before creating a local version; caller must persist returned state before upload.
-    pub fn tick(&mut self, utc_ms: u64) -> Result<(u64, u64)> {
-        let physical = utc_ms.max(self.physical_ms);
-        let counter = if physical == self.physical_ms {
-            self.counter.checked_add(1)
+    /// Whether a computer that takes this clock over can still save.
+    ///
+    /// A record names its own clock, so it can carry the last possible one.
+    /// Nothing is later than that: whoever took it over could not save again.
+    pub const fn can_be_passed(physical_ms: u64, counter: u64) -> bool {
+        physical_ms < u64::MAX || counter < u64::MAX / 2
+    }
+
+    /// The later of two clocks, leaving out one that nothing can be later than.
+    /// It must not hide the highest clock that is of use.
+    pub fn later(known: (u64, u64), found: (u64, u64)) -> (u64, u64) {
+        if Self::can_be_passed(found.0, found.1) {
+            known.max(found)
         } else {
-            Some(0)
+            known
         }
-        .ok_or_else(|| CoreError::Manifest("hybrid clock counter overflow".into()))?;
-        self.physical_ms = physical;
-        self.counter = counter;
-        Ok((physical, counter))
+    }
+
+    /// The next clock after `known`, not before `utc_ms`.
+    fn after(known: (u64, u64), utc_ms: u64) -> Result<(u64, u64)> {
+        let overflow = || CoreError::Manifest("hybrid clock overflow".into());
+        // A computer whose own time is the last possible one must not save: the
+        // others could never save over it.
+        if utc_ms == u64::MAX {
+            return Err(overflow());
+        }
+        if utc_ms > known.0 {
+            return Ok((utc_ms, 0));
+        }
+        match known.1.checked_add(1) {
+            Some(counter) => Ok((known.0, counter)),
+            // The counter is full: the next millisecond is later as well.
+            None => Ok((known.0.checked_add(1).ok_or_else(overflow)?, 0)),
+        }
+    }
+
+    /// Advance before creating a local version; caller must persist returned state before upload.
+    ///
+    /// Earlier builds stored whatever they had received. A stored clock at its
+    /// end is dropped and the time of this computer counts again.
+    pub fn tick(&mut self, utc_ms: u64) -> Result<(u64, u64)> {
+        self.receive(0, 0, utc_ms)
     }
 
     /// Observe a received clock and advance beyond both local and remote state.
+    /// A clock that cannot be passed (see [`Self::can_be_passed`]) is not taken over.
     pub fn receive(
         &mut self,
         remote_ms: u64,
         remote_counter: u64,
         utc_ms: u64,
     ) -> Result<(u64, u64)> {
-        let physical = utc_ms.max(self.physical_ms).max(remote_ms);
-        let counter = match (physical == self.physical_ms, physical == remote_ms) {
-            (true, true) => self.counter.max(remote_counter).checked_add(1),
-            (true, false) => self.counter.checked_add(1),
-            (false, true) => remote_counter.checked_add(1),
-            (false, false) => Some(0),
-        }
-        .ok_or_else(|| CoreError::Manifest("hybrid clock counter overflow".into()))?;
-        self.physical_ms = physical;
-        self.counter = counter;
-        Ok((physical, counter))
+        let known = Self::later((0, 0), self.as_pair());
+        let known = Self::later(known, (remote_ms, remote_counter));
+        let next = Self::after(known, utc_ms)?;
+        (self.physical_ms, self.counter) = next;
+        Ok(next)
     }
 }
 
@@ -636,6 +700,166 @@ pub struct HeaderDocument {
     /// Immutable first access cutoff for each revoked installation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocation_cutoffs: BTreeMap<Uuid, RevocationCutoff>,
+    /// Wire-seal keys every member needs to write sealed documents (TGHD2
+    /// only). The header itself always travels sealed, so these are never
+    /// visible on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<HeaderWireKeys>,
+    /// Topic ids of the volume other than `topic_id` (the home topic), strictly
+    /// ascending. Absent when the volume has only its home topic, so such a
+    /// header encodes exactly as it did before extra topics existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_topics: Vec<i64>,
+    /// The extra topics that are gone from Telegram (a group administrator
+    /// deleted them), strictly ascending and each one of `extra_topics`.
+    /// Readers and uploads skip them; they stay in `extra_topics`. Owner-signed
+    /// like every header member, and move-in only: a later revision may add to
+    /// the list, never remove from it. Absent when empty, so a header with no
+    /// retired topic encodes exactly as it did before the member existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_topics: Vec<i64>,
+}
+
+/// The wire-seal keys a sealed volume's header carries (see `crate::wire`),
+/// encrypted under a key derived from the hierarchy root, so that the header
+/// and every copy of it (TGFE envelopes, exports) reveal them only to someone
+/// who can unlock the volume.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderWireKeys {
+    /// XChaCha20-Poly1305 nonce and ciphertext of the keys, lowercase hex.
+    pub sealed: String,
+}
+
+/// The keys inside [`HeaderWireKeys`].
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct WireMemberKeys {
+    /// Random per-volume key.
+    pub volume: [u8; 32],
+    /// Password opener.
+    pub password: [u8; 32],
+    /// Recovery-slot opener, for key-protected volumes with a recovery slot.
+    pub recovery: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for HeaderWireKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderWireKeys")
+    }
+}
+
+impl std::fmt::Debug for WireMemberKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WireMemberKeys")
+    }
+}
+
+const HEADER_WIRE_CONTEXT: &[u8] = b"teagarden.header.wire.v1";
+const HEADER_WIRE_NONCE_CONTEXT: &[u8] = b"teagarden.header.wire.nonce.v1";
+/// Bound on the encrypted member's hex length.
+const MAX_HEADER_WIRE_HEX: usize = 1024;
+
+impl HeaderWireKeys {
+    fn cipher(root: &SymmetricKey) -> Result<XChaCha20Poly1305> {
+        let key = crate::crypto::kdf::hkdf_derive(root, HEADER_WIRE_CONTEXT)?;
+        XChaCha20Poly1305::new_from_slice(key.as_bytes())
+            .map_err(|e| CoreError::Encryption(e.to_string()))
+    }
+
+    fn aad(volume_id: Uuid) -> Vec<u8> {
+        let mut aad = HEADER_WIRE_CONTEXT.to_vec();
+        aad.extend_from_slice(volume_id.as_bytes());
+        aad
+    }
+
+    /// Encrypt `keys` for the header of `volume_id`. Deterministic: the nonce
+    /// is a keyed hash of the plaintext, so a header rebuilt from the same
+    /// state is byte-identical (pending-header retries depend on that), and
+    /// equal members reveal only that they are equal.
+    pub fn seal(keys: &WireMemberKeys, root: &SymmetricKey, volume_id: Uuid) -> Result<Self> {
+        let mut plain = Vec::with_capacity(97);
+        plain.extend_from_slice(&keys.volume);
+        plain.extend_from_slice(&keys.password);
+        match keys.recovery {
+            Some(recovery) => {
+                plain.push(1);
+                plain.extend_from_slice(&recovery);
+            }
+            None => plain.push(0),
+        }
+        let nonce_key = crate::crypto::kdf::hkdf_derive(root, HEADER_WIRE_NONCE_CONTEXT)?;
+        let mut hasher = ::blake3::Hasher::new_keyed(nonce_key.as_bytes());
+        hasher.update(&plain);
+        hasher.update(volume_id.as_bytes());
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&hasher.finalize().as_bytes()[..24]);
+        let sealed = Self::cipher(root)?
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &plain,
+                    aad: &Self::aad(volume_id),
+                },
+            )
+            .map_err(|e| CoreError::Encryption(e.to_string()));
+        use zeroize::Zeroize as _;
+        plain.zeroize();
+        let mut wire = nonce.to_vec();
+        wire.extend_from_slice(&sealed?);
+        Ok(Self {
+            sealed: hex::encode(wire),
+        })
+    }
+
+    /// Decrypt the keys with the volume's hierarchy root.
+    pub fn open(&self, root: &SymmetricKey, volume_id: Uuid) -> Result<WireMemberKeys> {
+        self.check_format()?;
+        let wire = hex::decode(&self.sealed)
+            .map_err(|e| CoreError::Manifest(format!("header wire member: {e}")))?;
+        let mut plain = zeroize::Zeroizing::new(
+            Self::cipher(root)?
+                .decrypt(
+                    XNonce::from_slice(&wire[..24]),
+                    chacha20poly1305::aead::Payload {
+                        msg: &wire[24..],
+                        aad: &Self::aad(volume_id),
+                    },
+                )
+                .map_err(|_| {
+                    CoreError::Manifest("header wire member does not open for this volume".into())
+                })?,
+        );
+        let recovery = match (plain.len(), plain.get(64)) {
+            (65, Some(0)) => None,
+            (97, Some(1)) => Some(plain[65..97].try_into().expect("32 bytes")),
+            _ => return Err(CoreError::Manifest("malformed header wire member".into())),
+        };
+        let keys = WireMemberKeys {
+            volume: plain[..32].try_into().expect("32 bytes"),
+            password: plain[32..64].try_into().expect("32 bytes"),
+            recovery,
+        };
+        use zeroize::Zeroize as _;
+        plain.zeroize();
+        Ok(keys)
+    }
+
+    /// Shape check that needs no key: lowercase hex of a bounded ciphertext.
+    pub fn check_format(&self) -> Result<()> {
+        let len = self.sealed.len();
+        if !len.is_multiple_of(2)
+            || !(2 * (24 + 65 + 16)..=MAX_HEADER_WIRE_HEX).contains(&len)
+            || !self
+                .sealed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(CoreError::Manifest(
+                "header wire member must be bounded lowercase hex".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl HeaderDocument {
@@ -665,6 +889,29 @@ impl HeaderDocument {
                 .generation_cutoffs
                 .iter()
                 .any(|(generation, cutoff)| self.generation_cutoffs.get(generation) != Some(cutoff))
+            // Once sealed, a volume stays sealed: the member is carried
+            // forward byte for byte, except across a root rotation. A rotation
+            // raises the key generation, re-encrypts the member under the new
+            // root and replaces the password and recovery openers; it is the
+            // only revision allowed to change the member, and it may not drop it.
+            || previous.wire.as_ref().is_some_and(|wire| {
+                self.wire.as_ref() != Some(wire)
+                    && (self.wire.is_none()
+                        || self.key_generation.unwrap_or(0) <= previous.key_generation.unwrap_or(0))
+            })
+            // Topics may be added, never dropped: a dropped topic would stop
+            // readers reading documents that are still there.
+            || previous
+                .extra_topics
+                .iter()
+                .any(|topic| !self.extra_topics.contains(topic))
+            // A retired topic stays retired: a revision that dropped one
+            // would make readers ask a deleted topic again, and let uploads
+            // go to it.
+            || previous
+                .retired_topics
+                .iter()
+                .any(|topic| !self.retired_topics.contains(topic))
         {
             return Err(CoreError::Manifest(
                 "owner policy rollback or changed immutable cutoff; retaining the observed policy"
@@ -882,12 +1129,18 @@ impl HeaderDocument {
                 || !self.revoked_device_ids.is_empty()
                 || !self.revoked_account_bindings.is_empty()
                 || self.rotation_state.is_some()
-                || self.generation_boundary_message_id.is_some())
+                || self.generation_boundary_message_id.is_some()
+                || self.wire.is_some())
         {
             return Err(CoreError::Serialization(
                 "TGHD1 cannot carry TGHD2 fields".into(),
             ));
         }
+        if let Some(wire) = &self.wire {
+            wire.check_format()?;
+        }
+        crate::topics::validate_extra(self.topic_id, &self.extra_topics)?;
+        crate::topics::validate_retired(&self.extra_topics, &self.retired_topics)?;
         if self.format == 2 {
             let key = self
                 .owner_public_key
@@ -955,7 +1208,24 @@ impl HeaderDocument {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         }
+    }
+
+    /// The volume's topics: the home topic, the recorded extras and which of
+    /// them are retired (its `all()` is the live topics, which readers and
+    /// uploads use). Fails when the lists are not in canonical form. Decoding a
+    /// header refuses such a set, so this fails only for a header built in
+    /// memory; it does not fall back to the home topic alone, which would read
+    /// the volume partially.
+    pub fn topic_set(&self) -> Result<crate::topics::TopicSet> {
+        crate::topics::TopicSet::with_retired(
+            self.topic_id,
+            &self.extra_topics,
+            &self.retired_topics,
+        )
     }
 }
 
@@ -1987,7 +2257,8 @@ pub fn reencrypt_v3_history(
     )
 }
 
-fn validate_sdo_path(path: &str) -> Result<()> {
+/// Refuse a path that no record may carry: absolute, empty, with `.` or `..`, or too long.
+pub fn validate_sdo_path(path: &str) -> Result<()> {
     let parts: Vec<&str> = path.split('/').collect();
     if path.is_empty()
         || path.len() > 4096
@@ -2598,6 +2869,277 @@ mod vector_fixture {
             include_str!("sdo_password_block_vector.fixture"),
             "synthetic password/header/block/manifest fixture changed"
         );
+    }
+}
+
+#[cfg(test)]
+mod header_wire_member_tests {
+    use super::*;
+
+    /// Known answer: successors carry the member byte for byte, so its
+    /// format must not drift.
+    #[test]
+    fn header_wire_member_known_answer() {
+        let keys = WireMemberKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        };
+        let member = HeaderWireKeys::seal(
+            &keys,
+            &SymmetricKey::from_bytes([4; 32]),
+            Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        assert_eq!(member.sealed, KAT_MEMBER);
+    }
+    const KAT_MEMBER: &str = "029522512a915e7ccadc0b19fcba1b4496d9083c38cccbd87e53473347c766c2f417de3afcb963bb88e9a2305854aaa3c5a7043011e597652cfbde7cc957e06d26a4b8ffea0edcc5a668ef8c9a1d826a15a9f325ad2bbae40ec928ce2c2176eddd5bd511d913ab8c14";
+
+    #[test]
+    fn header_wire_member_is_encrypted_bound_and_never_changes() {
+        let root = SymmetricKey::from_bytes([4; 32]);
+        let volume_id = Uuid::from_bytes([3; 16]);
+        let keys = WireMemberKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: Some([5; 32]),
+        };
+        let member = HeaderWireKeys::seal(&keys, &root, volume_id).unwrap();
+        member.check_format().unwrap();
+        for secret in [[1u8; 32], [2; 32], [5; 32]] {
+            assert!(!member.sealed.contains(&hex::encode(secret)));
+        }
+        let opened = member.open(&root, volume_id).unwrap();
+        assert_eq!(
+            (opened.volume, opened.password, opened.recovery),
+            ([1; 32], [2; 32], Some([5; 32]))
+        );
+        assert!(member
+            .open(&SymmetricKey::from_bytes([6; 32]), volume_id)
+            .is_err());
+        assert!(member.open(&root, Uuid::from_bytes([7; 16])).is_err());
+        let mut tampered = member.clone();
+        let last = if tampered.sealed.ends_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        let end = tampered.sealed.len() - 1;
+        tampered.sealed.replace_range(end.., last);
+        assert!(tampered.open(&root, volume_id).is_err());
+        assert!(HeaderWireKeys {
+            sealed: "AB".repeat(60)
+        }
+        .check_format()
+        .is_err());
+        assert!(HeaderWireKeys {
+            sealed: "ab".repeat(600)
+        }
+        .check_format()
+        .is_err());
+
+        let mut previous = HeaderDocument::test_fixture();
+        previous.wire = Some(member.clone());
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.require_policy_successor(&previous).unwrap();
+        let mut dropped = next.clone();
+        dropped.wire = None;
+        assert!(dropped.require_policy_successor(&previous).is_err());
+        // Sealing the same keys again gives the same member; other keys do not.
+        assert_eq!(
+            HeaderWireKeys::seal(&keys, &root, volume_id).unwrap(),
+            member
+        );
+        let mut resealed = next.clone();
+        let other = WireMemberKeys {
+            volume: [9; 32],
+            ..keys.clone()
+        };
+        resealed.wire = Some(HeaderWireKeys::seal(&other, &root, volume_id).unwrap());
+        assert!(resealed.require_policy_successor(&previous).is_err());
+        // A rotation (higher key generation) may replace the member under the
+        // new root, but still may not drop it.
+        let mut rotated = resealed.clone();
+        rotated.key_generation = Some(previous.key_generation.unwrap_or(0) + 1);
+        rotated.require_policy_successor(&previous).unwrap();
+        let mut rotated_without = rotated.clone();
+        rotated_without.wire = None;
+        assert!(rotated_without.require_policy_successor(&previous).is_err());
+        // Equal or lower generations never change it.
+        let mut same_generation = resealed.clone();
+        same_generation.key_generation = previous.key_generation;
+        assert!(same_generation.require_policy_successor(&previous).is_err());
+        let mut unsealed = previous.clone();
+        unsealed.wire = None;
+        next.require_policy_successor(&unsealed).unwrap();
+
+        // TGHD1 cannot carry the member.
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        assert_eq!(previous.format, 1);
+        assert!(previous.encode(&integrity).is_err());
+        previous.wire = None;
+        previous.encode(&integrity).unwrap();
+    }
+
+    #[test]
+    fn header_topic_set_round_trips_and_is_absent_for_old_volumes() {
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        let mut header = HeaderDocument::test_fixture();
+        assert_eq!(header.topic_id, 42);
+
+        // No extra topics: the member is not written, so the bytes are what
+        // an older build wrote, and they read back as the home topic alone.
+        let plain = header.encode(&integrity).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&plain).contains("extra_topics"),
+            "an empty set must not appear in the header"
+        );
+        let decoded = HeaderDocument::decode(&plain, &integrity).unwrap();
+        assert!(decoded.extra_topics.is_empty());
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42]);
+
+        // With extras: they are in the authenticated bytes and come back in order.
+        header.extra_topics = vec![50, 61, 70];
+        let multi = header.encode(&integrity).unwrap();
+        assert_ne!(multi, plain);
+        assert_eq!(multi, header.encode(&integrity).unwrap(), "deterministic");
+        let decoded = HeaderDocument::decode(&multi, &integrity).unwrap();
+        assert_eq!(decoded.extra_topics, vec![50, 61, 70]);
+        assert_eq!(decoded.topic_set().unwrap().all(), vec![42, 50, 61, 70]);
+        // A set that is not canonical is an error, not the home topic alone.
+        let mut bad = decoded.clone();
+        bad.extra_topics = vec![61, 50];
+        assert!(bad.topic_set().is_err());
+        bad.extra_topics = vec![42];
+        assert!(bad.topic_set().is_err(), "home repeated");
+
+        // The set is authenticated: flipping a topic id breaks the MAC.
+        let at = multi
+            .windows(2)
+            .position(|w| w == b"61")
+            .expect("topic id in the header json");
+        let mut tampered = multi.clone();
+        tampered[at] = b'7';
+        assert!(HeaderDocument::decode(&tampered, &integrity).is_err());
+
+        // Only canonical sets are accepted: unsorted, repeated, General, home.
+        for bad in [vec![61, 50], vec![50, 50], vec![1], vec![42], vec![0]] {
+            header.extra_topics = bad.clone();
+            assert!(
+                header.encode(&integrity).is_err()
+                    || HeaderDocument::decode(&header.encode(&integrity).unwrap(), &integrity)
+                        .is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_successor_may_add_topics_but_never_drop_one() {
+        let mut previous = HeaderDocument::test_fixture();
+        previous.extra_topics = vec![50, 61];
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.require_policy_successor(&previous).unwrap();
+        next.extra_topics = vec![50, 61, 70];
+        next.require_policy_successor(&previous).unwrap();
+        next.extra_topics = vec![50];
+        assert!(next.require_policy_successor(&previous).is_err());
+        next.extra_topics = Vec::new();
+        assert!(next.require_policy_successor(&previous).is_err());
+        // An old single-topic header accepts a successor that adds topics.
+        let mut old = HeaderDocument::test_fixture();
+        old.revision = 1;
+        let mut grown = old.clone();
+        grown.revision = 2;
+        grown.extra_topics = vec![50];
+        grown.require_policy_successor(&old).unwrap();
+    }
+
+    #[test]
+    fn retired_topics_round_trip_and_are_absent_when_empty() {
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        let mut header = HeaderDocument::test_fixture();
+        header.extra_topics = vec![50, 61, 70];
+        let plain = header.encode(&integrity).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&plain).contains("retired_topics"),
+            "an empty list must not appear in the header, so older headers keep their bytes"
+        );
+
+        header.retired_topics = vec![61];
+        let retired = header.encode(&integrity).unwrap();
+        assert_ne!(retired, plain);
+        assert_eq!(retired, header.encode(&integrity).unwrap(), "deterministic");
+        let decoded = HeaderDocument::decode(&retired, &integrity).unwrap();
+        assert_eq!(decoded.retired_topics, vec![61]);
+        // The header still names the topic; readers and uploads do not use it.
+        assert_eq!(decoded.extra_topics, vec![50, 61, 70]);
+        let set = decoded.topic_set().unwrap();
+        assert_eq!(set.all(), vec![42, 50, 70]);
+        assert_eq!(set.declared_extra(), &[50, 61, 70]);
+        assert_eq!(set.retired(), &[61]);
+        assert!(!set.contains(61));
+
+        // The list is authenticated.
+        let at = retired
+            .windows(r#""retired_topics":[61]"#.len())
+            .position(|w| w == br#""retired_topics":[61]"#.as_slice())
+            .expect("retired list in the header json");
+        let mut tampered = retired.clone();
+        tampered[at + r#""retired_topics":["#.len()] = b'5';
+        assert!(HeaderDocument::decode(&tampered, &integrity).is_err());
+    }
+
+    #[test]
+    fn retired_topics_must_be_canonical_extras() {
+        let integrity = SymmetricKey::from_bytes([8; 32]);
+        let mut header = HeaderDocument::test_fixture();
+        header.extra_topics = vec![50, 61, 70];
+        for bad in [
+            vec![61, 50], // not ascending
+            vec![61, 61], // repeated
+            vec![42],     // the home topic holds the headers
+            vec![99],     // not one of the volume's topics
+            vec![1],      // General
+        ] {
+            header.retired_topics = bad.clone();
+            assert!(header.topic_set().is_err(), "{bad:?}");
+            assert!(
+                header.encode(&integrity).is_err(),
+                "{bad:?} must not encode"
+            );
+        }
+        header.retired_topics = vec![50, 70];
+        header.encode(&integrity).unwrap();
+        // Retiring every extra leaves the home topic.
+        header.retired_topics = vec![50, 61, 70];
+        assert_eq!(header.topic_set().unwrap().all(), vec![42]);
+    }
+
+    #[test]
+    fn a_policy_successor_may_retire_topics_but_never_unretire_one() {
+        let mut previous = HeaderDocument::test_fixture();
+        previous.extra_topics = vec![50, 61, 70];
+        previous.retired_topics = vec![61];
+        let mut next = previous.clone();
+        next.revision += 1;
+        next.require_policy_successor(&previous).unwrap();
+        next.retired_topics = vec![61, 70];
+        next.require_policy_successor(&previous).unwrap();
+        // Dropping a retired topic would make readers ask for it again.
+        next.retired_topics = vec![70];
+        assert!(next.require_policy_successor(&previous).is_err());
+        next.retired_topics = Vec::new();
+        assert!(next.require_policy_successor(&previous).is_err());
+        // A header from before the member accepts a successor that retires.
+        let mut old = HeaderDocument::test_fixture();
+        old.extra_topics = vec![50, 61];
+        let mut retired = old.clone();
+        retired.revision += 1;
+        retired.retired_topics = vec![50];
+        retired.require_policy_successor(&old).unwrap();
     }
 }
 

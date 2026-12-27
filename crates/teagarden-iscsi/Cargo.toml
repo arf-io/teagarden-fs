@@ -1,0 +1,27 @@
+[package]
+name = "teagarden-iscsi"
+description = "Partial iSCSI protocol library for generic block devices (RFC 7143, CHAP, IQN); no interoperable teagarden CLI target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true }
+md5 = "0.8"
+rand = { workspace = true }
+zeroize = { workspace = true }
+teagarden-blockdev = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+teagarden-blockdev = { workspace = true, features = ["test-util"] }

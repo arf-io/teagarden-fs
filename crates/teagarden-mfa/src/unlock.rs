@@ -112,6 +112,14 @@ pub enum EnrollFactor {
     /// Inject a software protector while retaining the production slot mutation pipeline.
     #[cfg(feature = "test-util")]
     Test(Box<dyn SlotProtector + Send>),
+    /// An additional passphrase slot: another way in with its own password.
+    /// The master key does not change; every other slot keeps opening the volume.
+    Passphrase {
+        /// The new password (at least [`MIN_PASSPHRASE_LEN`] bytes).
+        password: Zeroizing<Vec<u8>>,
+        /// The slot's label, shown by `keyslot status`.
+        label: String,
+    },
     /// A TPM2 sealing slot; selected PCR values must match those recorded at enrollment.
     Tpm2 {
         /// PCR selection to bind the seal to (e.g. `Some("sha256:0,1,7")`); `None`
@@ -166,7 +174,8 @@ pub fn create_rotation_credentials(
         ));
     }
     let (mut vault, master_key) = SlotVault::create("teagarden-volume-rotation");
-    let mut passphrase_slot = PassphraseProtector::new(passphrase.to_vec(), Argon2Cost::default());
+    let mut passphrase_slot =
+        PassphraseProtector::new(passphrase.to_vec(), Argon2Cost::for_new_slots());
     vault.add_independent_slot(&master_key, &mut passphrase_slot, "passphrase")?;
     let mut recovery_slot = RecoveryProtector::for_enroll();
     vault.add_independent_slot(&master_key, &mut recovery_slot, "recovery")?;
@@ -177,7 +186,7 @@ pub fn create_rotation_credentials(
     Ok((vault, master_key, Zeroizing::new(sentence)))
 }
 
-fn load_config(config_path: &Path) -> Result<VolumeConfig> {
+pub(crate) fn load_config(config_path: &Path) -> Result<VolumeConfig> {
     let json = std::fs::read_to_string(config_path).map_err(MfaError::Io)?;
     serde_json::from_str(&json).map_err(MfaError::Serialization)
 }
@@ -432,18 +441,35 @@ fn unlock_vault_master_key(
 
 /// As [`unlock_vault_master_key`], optionally refusing to use slot `exclude`
 /// (and any threshold group containing it) — see [`SlotVault::unlock_excluding`].
-#[cfg_attr(not(feature = "factor-fido2"), allow(unused_variables))]
-fn unlock_vault_master_key_excluding(
+pub(crate) fn unlock_vault_master_key_excluding(
     vault: &SlotVault,
     inputs: &UnlockInputs<'_>,
     exclude: Option<SlotId>,
     volume: &str,
 ) -> Result<MasterKey> {
+    let (protectors, use_targeted) = build_protectors(inputs, volume)?;
+    let refs: Vec<&dyn SlotProtector> = protectors.iter().map(AsRef::as_ref).collect();
+    match exclude {
+        Some(slot_id) => vault.unlock_excluding(&refs, use_targeted, slot_id),
+        None if use_targeted => vault.unlock_targeted(&refs),
+        None => vault.unlock(&refs),
+    }
+}
+
+/// Build every protector an [`UnlockInputs`] carries, counter-free and device,
+/// exactly as an unlock does. Returns them with whether any device factor was
+/// requested (which selects the targeted unlock).
+///
+/// Device factors are TARGETED: each one either costs a retry against a counter
+/// (PKCS#11 PIN), requires physical user presence (FIDO2 touch), or makes a
+/// network round-trip (Tang). None may be tried speculatively, so requesting any
+/// of them switches the open to `unlock_targeted`.
+#[cfg_attr(not(feature = "factor-fido2"), allow(unused_variables))]
+pub(crate) fn build_protectors(
+    inputs: &UnlockInputs<'_>,
+    volume: &str,
+) -> Result<(Vec<Box<dyn SlotProtector>>, bool)> {
     let mut protectors = build_counter_free_protectors(inputs)?;
-    // Device factors are TARGETED: each one either costs a retry against a counter
-    // (PKCS#11 PIN), requires physical user presence (FIDO2 touch), or makes a
-    // network round-trip (Tang). None may be tried speculatively, so requesting any
-    // of them switches the open to `unlock_targeted`.
     let use_targeted =
         inputs.tpm2 || inputs.tang.is_some() || inputs.pkcs11.is_some() || inputs.fido2;
     if inputs.tpm2 {
@@ -489,12 +515,7 @@ fn unlock_vault_master_key_excluding(
                 .into(),
         ));
     }
-    let refs: Vec<&dyn SlotProtector> = protectors.iter().map(AsRef::as_ref).collect();
-    match exclude {
-        Some(slot_id) => vault.unlock_excluding(&refs, use_targeted, slot_id),
-        None if use_targeted => vault.unlock_targeted(&refs),
-        None => vault.unlock(&refs),
-    }
+    Ok((protectors, use_targeted))
 }
 
 /// Create a **key-protected** (MK-rooted) volume: mint a random master key behind
@@ -519,7 +540,7 @@ pub fn create_protected_volume(
     let (mut vault, mk) = SlotVault::create("teagarden-volume");
 
     // 2) Enroll the passphrase slot.
-    let mut pp = PassphraseProtector::new(password.to_vec(), Argon2Cost::default());
+    let mut pp = PassphraseProtector::new(password.to_vec(), Argon2Cost::for_new_slots());
     vault.add_independent_slot(&mk, &mut pp, "passphrase")?;
 
     // 3) Enroll a recovery co-slot (mandated fallback).
@@ -586,7 +607,8 @@ pub fn setup_shared_recipient(
     let mut vault = SlotVault::create_around("teagarden-shared", foreign_root);
     let mk = MasterKey::from_bytes(*foreign_root);
 
-    let mut pp = PassphraseProtector::new(recipient_passphrase.to_vec(), Argon2Cost::default());
+    let mut pp =
+        PassphraseProtector::new(recipient_passphrase.to_vec(), Argon2Cost::for_new_slots());
     vault.add_independent_slot(&mk, &mut pp, "passphrase")?;
 
     let mut rec = RecoveryProtector::for_enroll();
@@ -634,6 +656,122 @@ pub fn enroll_factor_in_transaction(
     volumes_dir: &Path,
     admin: &manager::OwnerAdminLock,
 ) -> Result<SlotId> {
+    change_slots_in_transaction(
+        volume_id,
+        existing,
+        volumes_dir,
+        admin,
+        "this volume is not key-protected; a factor cannot protect password-rooted \
+         data — create the volume with --key-protection",
+        |vault, mk| {
+            Ok(match factor {
+                #[cfg(feature = "test-util")]
+                EnrollFactor::Test(mut protector) => {
+                    vault.add_independent_slot(mk, protector.as_mut(), "software test factor")?
+                }
+                EnrollFactor::Passphrase { password, label } => {
+                    if password.len() < MIN_PASSPHRASE_LEN {
+                        return Err(MfaError::Factor(format!(
+                            "a password must be at least {MIN_PASSPHRASE_LEN} bytes"
+                        )));
+                    }
+                    let mut p =
+                        PassphraseProtector::new(password.to_vec(), Argon2Cost::for_new_slots());
+                    vault.add_independent_slot(mk, &mut p, &label)?
+                }
+                EnrollFactor::Tpm2 { pcrs } => {
+                    let mut p = Tpm2SealProtector::new(pcrs);
+                    vault.add_independent_slot(mk, &mut p, "tpm2")?
+                }
+                EnrollFactor::Tang { url, thumbprint } => {
+                    let mut p = TangProtector::new(url, thumbprint);
+                    vault.add_independent_slot(mk, &mut p, "tang")?
+                }
+                #[cfg(feature = "factor-pkcs11")]
+                EnrollFactor::Pkcs11(i) => {
+                    let mut p =
+                        Pkcs11Protector::new(&i.module, i.token_label, i.key_id, i.pin.as_str());
+                    vault.add_independent_slot(mk, &mut p, "pkcs11")?
+                }
+                #[cfg(feature = "factor-fido2")]
+                EnrollFactor::Fido2 { generation } => {
+                    let mut p = Fido2HmacProtector::new().with_generation_options(generation)?;
+                    vault.add_independent_slot(mk, &mut p, "fido2")?
+                }
+            })
+        },
+    )
+}
+
+/// The shortest password a passphrase slot accepts, as `volume create` does.
+pub const MIN_PASSPHRASE_LEN: usize = 8;
+
+/// What [`replace_recovery_slot_in_transaction`] did.
+pub struct ReplacedRecovery {
+    /// The new recovery slot.
+    pub slot_id: SlotId,
+    /// The sentence that opens it. Show it once; it is not stored anywhere.
+    pub sentence: Zeroizing<String>,
+    /// The recovery slots that were removed.
+    pub removed: Vec<crate::kslot::SlotInfo>,
+}
+
+/// Replace the volume's recovery sentence: add a new recovery slot, then
+/// remove every earlier one, as one change to the vault (one header revision).
+/// The master key does not change. `existing` is any counter-free factor that
+/// opens the vault, including the sentence being replaced.
+pub fn replace_recovery_slot_in_transaction(
+    volume_id: &str,
+    existing: &UnlockInputs<'_>,
+    volumes_dir: &Path,
+    admin: &manager::OwnerAdminLock,
+) -> Result<ReplacedRecovery> {
+    change_slots_in_transaction(
+        volume_id,
+        existing,
+        volumes_dir,
+        admin,
+        "this volume is not key-protected; it has no recovery slot to replace",
+        |vault, mk| {
+            let earlier: Vec<_> = vault
+                .slots()
+                .into_iter()
+                .filter(|slot| slot.slot_type == crate::kslot::SlotType::Recovery)
+                .collect();
+            let mut protector = RecoveryProtector::for_enroll();
+            let slot_id = vault.add_independent_slot(mk, &mut protector, "recovery")?;
+            let sentence = Zeroizing::new(
+                protector
+                    .enrolled_sentence()
+                    .ok_or_else(|| {
+                        MfaError::Factor("recovery enroll did not yield a sentence".into())
+                    })?
+                    .to_owned(),
+            );
+            for slot in &earlier {
+                vault.remove_slot(mk, slot.slot_id)?;
+            }
+            Ok(ReplacedRecovery {
+                slot_id,
+                sentence,
+                removed: earlier,
+            })
+        },
+    )
+}
+
+/// The shared transaction of a slot change that adds or replaces slots: take
+/// the volume lock, open the vault through `existing`, verify the volume as
+/// it is, let `change` edit the vault, reserve the exact pending header
+/// revision, save the vault and re-pin its anchor.
+fn change_slots_in_transaction<T>(
+    volume_id: &str,
+    existing: &UnlockInputs<'_>,
+    volumes_dir: &Path,
+    admin: &manager::OwnerAdminLock,
+    not_protected: &str,
+    change: impl FnOnce(&mut SlotVault, &MasterKey) -> Result<T>,
+) -> Result<T> {
     admin
         .require_config(&volumes_dir.join(volume_id).join("volume.json"))
         .map_err(|e| MfaError::Core(e.to_string()))?;
@@ -662,11 +800,7 @@ pub fn enroll_factor_in_transaction(
         .map_err(|e| MfaError::Core(e.to_string()))?;
     let mut config = load_config(&config_path)?;
     if config.key_protection.is_none() {
-        return Err(MfaError::Core(
-            "this volume is not key-protected; a factor cannot protect password-rooted \
-             data — create the volume with --key-protection"
-                .into(),
-        ));
+        return Err(MfaError::Core(not_protected.into()));
     }
 
     let vault_path = base_dir.join(SLOT_VAULT_FILENAME);
@@ -678,7 +812,7 @@ pub fn enroll_factor_in_transaction(
     let existing_protectors = build_counter_free_protectors(existing)?;
     if existing_protectors.is_empty() {
         return Err(MfaError::Factor(
-            "enrolling a new factor needs an existing passphrase or recovery sentence \
+            "changing the slots needs an existing passphrase or recovery sentence \
              to unlock the vault"
                 .into(),
         ));
@@ -694,30 +828,7 @@ pub fn enroll_factor_in_transaction(
     verify_before_slot_change(volume_id, &mk, &vault, volumes_dir)?;
     slot_header_base(&config, &mk, &config_path)?;
 
-    let slot_id = match factor {
-        #[cfg(feature = "test-util")]
-        EnrollFactor::Test(mut protector) => {
-            vault.add_independent_slot(&mk, protector.as_mut(), "software test factor")?
-        }
-        EnrollFactor::Tpm2 { pcrs } => {
-            let mut p = Tpm2SealProtector::new(pcrs);
-            vault.add_independent_slot(&mk, &mut p, "tpm2")?
-        }
-        EnrollFactor::Tang { url, thumbprint } => {
-            let mut p = TangProtector::new(url, thumbprint);
-            vault.add_independent_slot(&mk, &mut p, "tang")?
-        }
-        #[cfg(feature = "factor-pkcs11")]
-        EnrollFactor::Pkcs11(i) => {
-            let mut p = Pkcs11Protector::new(&i.module, i.token_label, i.key_id, i.pin.as_str());
-            vault.add_independent_slot(&mk, &mut p, "pkcs11")?
-        }
-        #[cfg(feature = "factor-fido2")]
-        EnrollFactor::Fido2 { generation } => {
-            let mut p = Fido2HmacProtector::new().with_generation_options(generation)?;
-            vault.add_independent_slot(&mk, &mut p, "fido2")?
-        }
-    };
+    let outcome = change(&mut vault, &mk)?;
 
     reserve_pending_header_revision(&mut config, &mk, &vault, &config_path, admin)?;
 
@@ -726,7 +837,7 @@ pub fn enroll_factor_in_transaction(
     // the vault one generation ahead of the anchor, which the next reseal repairs).
     vault.save(&vault_path)?;
     reseal_after_slot_change_in_transaction(volume_id, &mk, &vault, volumes_dir, admin)?;
-    Ok(slot_id)
+    Ok(outcome)
 }
 
 /// Remove slot `slot_id` from a **key-protected** volume's slot vault (mfa-H2).
@@ -830,7 +941,7 @@ pub fn remove_factor_slot_in_transaction(
 
 /// Authenticate the complete TGHD2 policy and require the independent owner
 /// capability before a global slot mutation. Legacy block volumes have no pin.
-fn slot_header_base(
+pub(crate) fn slot_header_base(
     config: &VolumeConfig,
     mk: &MasterKey,
     config_path: &Path,
@@ -885,18 +996,14 @@ fn slot_hierarchy(
     config: &VolumeConfig,
     mk: &MasterKey,
 ) -> Result<teagarden_core::crypto::keys::KeyHierarchy> {
-    teagarden_core::crypto::kdf::derive_hierarchy_from_master_key(
-        mk.as_bytes(),
-        &config.salt,
-        config.telegram_group_id,
-        config.telegram_topic_id,
-    )
-    .map_err(|e| MfaError::Core(e.to_string()))
+    // The label set the volume was written with (older volumes: `legacy-volumes`).
+    manager::derive_master_key_hierarchy(config, mk.as_bytes())
+        .map_err(|e| MfaError::Core(e.to_string()))
 }
 
 /// Reserve the full signed intent BEFORE writing the changed vault. No pending
 /// revision can exist without the exact authenticated bytes needed for retry.
-fn reserve_pending_header_revision(
+pub(crate) fn reserve_pending_header_revision(
     config: &mut VolumeConfig,
     mk: &MasterKey,
     vault: &SlotVault,
@@ -932,7 +1039,7 @@ fn reserve_pending_header_revision(
 /// its anchor (a crash between `vault.save` and the reseal) is refused too: it
 /// cannot be told apart from a substituted vault without trusting the vault
 /// file, so it is reported rather than silently re-anchored.
-fn verify_before_slot_change(
+pub(crate) fn verify_before_slot_change(
     volume_id: &str,
     mk: &MasterKey,
     vault: &SlotVault,
@@ -998,13 +1105,7 @@ pub fn reseal_after_slot_change_in_transaction(
             "refusing to reseal: volume.json is not key-protected".into(),
         ));
     }
-    let hierarchy = teagarden_core::crypto::kdf::derive_hierarchy_from_master_key(
-        mk.as_bytes(),
-        &config.salt,
-        config.telegram_group_id,
-        config.telegram_topic_id,
-    )
-    .map_err(|e| MfaError::Core(e.to_string()))?;
+    let hierarchy = slot_hierarchy(&config, mk)?;
     // mfa-H1: authenticate the struct we are about to re-sign (hash + HMAC under
     // this MK). The anchor is deliberately NOT compared here: the caller has
     // already advanced the vault, and re-running this after a crash between
@@ -1110,6 +1211,15 @@ fn encode_slot_header(
         generation_boundary_message_id: None,
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
+        wire: None,
+        extra_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.extra_topic_ids.iter().copied(),
+        ),
+        retired_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.retired_topic_ids.iter().copied(),
+        ),
     };
     header
         .encode(&hierarchy.integrity)

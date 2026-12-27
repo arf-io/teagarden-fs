@@ -1,0 +1,58 @@
+# cargo-mutants configuration for the traffic-shape and wire-seal guards.
+#
+# Run it through scripts/mutation-guards.sh, which chooses the package, the
+# files and the tests for each group. This file says which mutants count: the
+# guard and shape functions changed by the wire seal, size buckets, client
+# identity, group shape, pushed updates and several topics. Everything else in
+# those files, and every other file, is left alone.
+#
+# Each pattern is matched against the name `cargo mutants --list` prints, for
+# example
+#   crates/teagarden-core/src/wire.rs:70:5: replace size_bucket -> (u64, u64) with (0, 0)
+#   crates/teagarden-core/src/wire.rs:72:15: replace < with == in size_bucket
+# so one pattern names a file and the functions in it. A function-level mutant
+# names the function after "replace"; an operator mutant names it after "in".
+
+examine_re = [
+  # teagarden-core: the seal. Seal, open, the prefix wraps, padding, the size
+  # buckets and the authenticated length field.
+  '''crates/teagarden-core/src/wire\.rs:\d+:\d+: replace .*\b(size_bucket|max_sealed_len|default_document_cap|seal_prefix|open_prefix|open_volume_key|inner_start|total_len|range_fits|pad_word|front_pad|layout|apply_body|apply|length_tag|length_plain|length_field|inner_len|seal|seal_with_seed|open|can_seal|can_open|is_plaintext_object|password_key|recovery_key|root_key|device_keys)\b''',
+  # The grid constants (MIN_BUCKET, MAX_FRONT_PAD, MIN_TOTAL_PAD): the only
+  # `*` mutants of this file outside a function have no "in <function>".
+  '''crates/teagarden-core/src/wire\.rs:\d+:\d+: replace [*] with [+/]$''',
+  # teagarden-core: the group-title templates and the encrypted description.
+  '''crates/teagarden-core/src/volume/names\.rs:\d+:\d+: replace .*\b(group_name_from_template|generate_group_name|title_case|pick|current_year)\b''',
+  '''crates/teagarden-core/src/volume/description\.rs:\d+:\d+: replace .*\b(encode_description|decode_description|encode_bytes|decode_bytes|check_description|codec_capacity|plaintext_capacity|block_len|note_block|seal|open)\b''',
+  # teagarden-telegram: sealed uploads, UUID names, the topic set, the pager's
+  # offset and max_id handling, the watcher's delays, channel id handling.
+  '''crates/teagarden-telegram/src/wire\.rs:\d+:\d+: replace .*\b(wire_document_name|prepare_upload|prepare_source|open_download|open_head|read_range|cap_for|was_sealed|remember|cached|forget|cacheable)\b''',
+  '''crates/teagarden-telegram/src/upload_topics\.rs:\d+:\d+: replace .*\b(choose|install|installed)\b''',
+  '''crates/teagarden-telegram/src/topic_poller\.rs:\d+:\d+: replace .*\b(resync_delay|short_resync_delay|settle_delay|random_between|start|refill|cutoff|next_page|list_set_page|collect_topic_batch|collect_set_batch)\b''',
+  '''crates/teagarden-telegram/src/topic_watch\.rs:\d+:\d+: replace .*\b(bare_channel_id|new_message_topic|message_topic|watch|watch_set|deliver|deliver_update)\b''',
+  # teagarden-telegram: the client profile, bot identity, topic icon colour
+  # and group title as sent.
+  '''crates/teagarden-telegram/src/client_profile\.rs:\d+:\d+: replace .*\b(from_facts|device_model|system_version|lang_code|lang_from_locale|mac_family_from_identifier|linux_family_from_product|sanitize|connection_params|with_overrides|load_or_create_with|read_profile|create_profile|create_profile_with)\b''',
+  '''crates/teagarden-telegram/src/bot_identity\.rs:\d+:\d+: replace .*\b(random_admin_title|random_admin_title_with|random_bot_name|random_bot_name_with|username_warning|is_generated_shape|promote_bot_request)\b''',
+  '''crates/teagarden-telegram/src/client\.rs:\d+:\d+: replace .*\b(random_topic_icon_color|forum_group_title)\b''',
+  # teagarden-cli: the refusal guards that stop a command on a volume with no
+  # wire-seal keys, and the recovery of keys from a credential.
+  '''crates/teagarden-cli/src/commands/wire_seal\.rs:\d+:\d+: replace .*\b(require|require_local|require_local_opened|credential_openers|from_authenticated_header|root_opener)\b''',
+]
+
+# Mutants left out on purpose. Add an entry only with the reason.
+exclude_re = [
+  # A Debug impl lists which keys are present. It is neither a guard nor a
+  # shape function, and the text carries no key material; no test reads it.
+  'impl std::fmt::Debug for ',
+]
+
+# The mutated package's own tests judge each mutant. Other settings that depend
+# on the group (package, features, extra tests) are chosen by the script.
+#
+# Waiting for the shared target directory's lock counts against a test's time,
+# so the floor is high; a mutant that makes a loop spin is still stopped.
+minimum_test_timeout = 600
+timeout_multiplier = 4.0
+# A mutant that fails a lint (`unused_*`, `deny(warnings)`) must be tested,
+# not counted as unviable.
+cap_lints = true

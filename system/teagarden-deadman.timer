@@ -1,0 +1,38 @@
+# teagarden deadman heartbeat timer -- systemd user timer
+#
+# Triggers the heartbeat writer once per day. It only resets the Heartbeat
+# trigger's timer for a switch armed separately with `teagarden deadman arm`;
+# installing it does not arm anything.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user/
+#   cp teagarden-deadman.timer ~/.config/systemd/user/
+#   cp teagarden-deadman.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now teagarden-deadman.timer
+#
+# Check timer status:
+#   systemctl --user status teagarden-deadman.timer
+#   systemctl --user list-timers
+
+[Unit]
+Description=teagarden deadman heartbeat timer (writes check-ins; the armed daemon is `deadman arm`, run separately)
+Documentation=https://github.com/arf-io/teagarden-fs
+
+[Timer]
+# Run once per day
+OnCalendar=daily
+
+# If the system was off when the timer should have fired,
+# run immediately on next boot/login
+Persistent=true
+
+# Add random delay up to 15 minutes to avoid thundering herd
+# if multiple machines check in simultaneously
+RandomizedDelaySec=900
+
+# Ensure the timer is reasonably accurate (default is 1 minute)
+AccuracySec=60
+
+[Install]
+WantedBy=timers.target

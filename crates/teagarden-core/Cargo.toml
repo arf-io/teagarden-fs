@@ -12,9 +12,17 @@ readme = "../../README.md"
 
 [features]
 key-rotation = []
+# Open volumes written before the HKDF labels were renamed (`SentenceRefs.v1:*`
+# hierarchy labels, then the `tgcryptfs.*` names). ON by default: a volume
+# written by an older build stays openable. Restored from the tgcryptfs trees
+# (8af4a97^, cd8ed08^); see docs/design/TDD-keyslot-policy.md section "Old volumes".
+legacy-volumes = []
+default = ["legacy-volumes"]
 
 [dependencies]
+subtle = { workspace = true }
 chacha20poly1305 = { workspace = true }
+chacha20 = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 hkdf = { workspace = true }

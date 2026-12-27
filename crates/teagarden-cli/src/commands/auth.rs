@@ -212,6 +212,7 @@ pub async fn login_qr(
             api_id: credentials.api_id,
             api_hash: credentials.api_hash.to_string(),
             session_path: session_file_path().to_string_lossy().to_string(),
+            client_profile: super::utils::client_profile_overrides(),
             ..Default::default()
         };
         let client = TelegramClient::new(config);
@@ -440,6 +441,7 @@ pub async fn approve(uri: &str, yes: bool) -> Result<()> {
         api_id: credentials.api_id,
         api_hash: credentials.api_hash.to_string(),
         session_path: session_file_path().to_string_lossy().to_string(),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(config);
@@ -541,6 +543,7 @@ async fn sign_in(api_id: i32, api_hash: &str) -> Result<()> {
         api_id,
         api_hash: api_hash.to_string(),
         session_path: session_file_path().to_string_lossy().to_string(),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use teagarden_core::sdo::SdoRecord;
 use zeroize::Zeroize;
 
 /// Tracks open file handles and the per-inode write buffers for the FUSE
@@ -204,6 +205,63 @@ impl HandleTable {
             .filter(|(_, h)| h.ino == ino)
             .map(|(fh, _)| *fh)
             .collect()
+    }
+
+    /// Whether programs have `ino` open, all of them only to read, and one of them
+    /// at a version other than `version`. The kernel keeps one length and one set
+    /// of pages for each inode, so `version` then needs an inode of its own, as if
+    /// it had been renamed over the old one. A program that may still write keeps
+    /// the inode that has the name, since its save belongs there.
+    pub(crate) fn only_reads_another(&self, ino: u64, version: uuid::Uuid) -> bool {
+        let tables = self.lock();
+        let mut open = tables.handles.values().filter(|h| h.ino == ino && !h.stale);
+        let mut another = false;
+        open.all(|handle| {
+            another |= handle.pinned_sdo_version != Some(version);
+            !handle.writable()
+        }) && another
+    }
+
+    /// What programs have begun to save through descriptors that are still open: the
+    /// inode, and the record under which the save will be published. Its time is that
+    /// of its end, so until it is prepared it is later than everything.
+    pub(crate) fn begun_saves(&self) -> Result<Vec<(u64, SdoRecord)>, libc::c_int> {
+        let spools: Vec<_> = {
+            let tables = self.lock();
+            let open = |fh| tables.handles.get(fh).is_some_and(|h| !h.stale);
+            let spools = tables.spools.iter();
+            spools
+                .filter(|((portable, fh), _)| *portable && open(fh))
+                .map(|(_, spool)| std::sync::Arc::clone(spool))
+                .collect()
+        };
+        let mut saves = Vec::new();
+        for spool in spools {
+            let spool = spool.lock().map_err(|_| libc::EIO)?;
+            let save = &spool.intent.metadata;
+            let Some(path) = save.path.clone() else {
+                continue;
+            };
+            let (clock_ms, clock_counter) = match spool.intent.plan {
+                Some(_) => (save.clock_ms, save.clock_counter),
+                None => (u64::MAX, u64::MAX),
+            };
+            saves.push((
+                spool.intent.inode,
+                SdoRecord {
+                    path,
+                    kind: save.kind,
+                    clock_ms,
+                    clock_counter,
+                    author_device_id: save.author_device_id,
+                    version_id: save.version_id,
+                    deleted: save.deleted,
+                    legacy: false,
+                    implicit: false,
+                },
+            ));
+        }
+        Ok(saves)
     }
 
     /// Mark every handle currently open on `ino` stale: its file was deleted.

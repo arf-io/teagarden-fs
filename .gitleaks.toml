@@ -23,6 +23,22 @@ regexTarget = "match"
 regexes = ['''0123456789abcdef0123456789abcdef''']
 
 [[allowlists]]
+description = "The isolated localhost S3 interoperability test uses a fixed test-only credential."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)scripts/s3-interop-test\.sh$''']
+regexTarget = "match"
+regexes = ['''interopsecret0123456789''']
+
+[[allowlists]]
+description = "An NFS handle design comment names the HMAC domain-separation label; it is a constant string, not a credential. (Reworded in a later commit; kept for the history.)"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)crates/teagarden-nfs/src/handle\.rs$''']
+regexTarget = "match"
+regexes = ['''teagarden-nfs-fh-v1''']
+
+[[allowlists]]
 description = "HTTP API examples use visibly non-secret bearer placeholders."
 condition = "AND"
 targetRules = ["curl-auth-header"]

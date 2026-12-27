@@ -12,5 +12,7 @@ pub mod error;
 pub mod fs;
 /// Open-file-handle table tracking per-handle state for FUSE operations.
 pub mod handle;
+/// Interrupted saves that a mount set aside, and how to read them.
+pub mod quarantine;
 
 mod spool;

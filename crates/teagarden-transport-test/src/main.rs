@@ -114,6 +114,7 @@ async fn main() -> Result<()> {
             access_hash,
             topic_id,
         }),
+        client_profile: teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
     };
 
     let client = Arc::new(TelegramClient::new(config));
@@ -213,6 +214,8 @@ async fn test_one(client: Arc<TelegramClient>, size: usize) -> TestRecord {
     let expected_hash = hex::encode(Sha256::digest(&blob));
 
     info!("uploading {size} bytes as {filename}");
+    // Random bytes of no volume: there are no keys to seal them with.
+    let _ = client.allow_unsealed_uploads();
     let upload_start = Instant::now();
     let upload_res = client.upload_block(&blob, &filename).await;
     let upload_ms = upload_start.elapsed().as_millis();

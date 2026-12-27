@@ -8,6 +8,11 @@
 //! users, sharing, the manifest-history DAG, and volume config), plus
 //! migrations, query rewriting, and crash-recovery journal replay.
 //!
+//! With the `deadman-store` feature the crate also has the typed deadman-record
+//! facade `deadman_store` and its table. Nothing in the workspace calls it
+//! (the deadman switch keeps its state in its own MAC-sealed file), and a
+//! default build neither creates the table nor ships the facade.
+//!
 //! The schema version lives in SQLite's `user_version`
 //! ([`migrations::SCHEMA_VERSION`]). Version 1 drops a legacy table, unused since
 //! before 1.0.0, from databases created by older builds; see
@@ -19,6 +24,9 @@
 pub mod block_store;
 /// Manifest-history DAG edges (parent/child relations between manifest versions).
 pub mod dag_store;
+/// Encrypted deadman-switch configuration storage (feature `deadman-store`).
+#[cfg(feature = "deadman-store")]
+pub mod deadman_store;
 /// Encrypted inode (filesystem metadata) storage.
 pub mod inode_store;
 /// Crash-recovery: rebuild the metadata DB from a base snapshot plus a delta chain.

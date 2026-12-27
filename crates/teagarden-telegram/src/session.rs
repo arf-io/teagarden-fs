@@ -354,7 +354,20 @@ impl Session for SqliteSession {
                     ChannelKind::Gigagroup => CHANNEL_GIGAGROUP,
                 }),
             };
-            self.database()?.execute(
+            let database = self.database()?;
+            // Each list of chats brings all of them again. One synced write for
+            // each took 23 seconds on a busy disk.
+            let known = database
+                .query_row(
+                    "SELECT 1 FROM peer_info WHERE peer_id = ?1 AND hash IS ?2 AND subtype IS ?3",
+                    params![peer_id, hash, subtype],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if known.is_some() {
+                return Ok(());
+            }
+            database.execute(
                 "INSERT OR REPLACE INTO peer_info (peer_id, hash, subtype) VALUES (?1, ?2, ?3)",
                 params![peer_id, hash, subtype],
             )?;
@@ -409,6 +422,46 @@ impl Session for SqliteSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_chat_that_did_not_change_is_not_written_again() {
+        let session = SqliteSession::open(":memory:").unwrap();
+        let writes = || -> i64 {
+            let database = session.database().unwrap();
+            database
+                .query_row("SELECT total_changes()", [], |row| row.get(0))
+                .unwrap()
+        };
+        let chat = PeerInfo::Channel {
+            id: 1_700_000_001,
+            auth: Some(PeerAuth::from_hash(5)),
+            kind: None,
+        };
+        // A user without a hash or a mark: both columns are NULL.
+        let user = PeerInfo::User {
+            id: 77,
+            auth: None,
+            bot: None,
+            is_self: None,
+        };
+        session.cache_peer(&chat).await.unwrap();
+        session.cache_peer(&user).await.unwrap();
+        let before = writes();
+        session.cache_peer(&chat).await.unwrap();
+        session.cache_peer(&user).await.unwrap();
+        assert_eq!(writes(), before);
+        // What was not known of it before is added.
+        let user = PeerInfo::User {
+            id: 77,
+            auth: Some(PeerAuth::from_hash(6)),
+            bot: None,
+            is_self: None,
+        };
+        session.cache_peer(&user).await.unwrap();
+        assert!(writes() > before);
+        let stored = session.peer(user.id()).await.unwrap().unwrap();
+        assert_eq!(stored.auth().map(PeerAuth::hash), Some(6));
+    }
 
     fn custom_dc_option(id: i32) -> DcOption {
         DcOption {

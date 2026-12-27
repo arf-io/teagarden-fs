@@ -1,0 +1,42 @@
+[package]
+name = "teagarden-mcp"
+description = "Model Context Protocol server for teagarden — exposes volumes, files, sharing, and agent memory to AI assistants"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "teagarden-mcp"
+path = "src/main.rs"
+
+[features]
+default = ["transport-stdio"]
+transport-stdio = ["rmcp/transport-io"]
+
+[dependencies]
+teagarden-core = { workspace = true }
+teagarden-sharing = { workspace = true }
+
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros"] }
+schemars = "1"
+
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+parking_lot = "0.12"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }
+# Client side of rmcp, to drive the server over a real in-process transport in tests.
+rmcp = { version = "3.16", default-features = false, features = ["client"] }

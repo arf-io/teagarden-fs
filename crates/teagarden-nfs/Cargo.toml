@@ -1,0 +1,31 @@
+[package]
+name = "teagarden-nfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "NFSv3 server adapter for teagarden volumes"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# utimensat(2) for SETATTR atime/mtime (read-write gateway)
+libc = { workspace = true }
+# Authenticated file handles: HMAC-SHA256 under a per-process random key.
+hmac = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+
+# fs_safe (openat2 path resolution) exists on Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+teagarden-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

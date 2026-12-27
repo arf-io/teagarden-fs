@@ -69,4 +69,4 @@ Three installations ran on one host, sharing one Telegram login.
 | Attach an existing volume from Telegram | 7.7 s |
 | Change propagation between mounted computers, 6 samples | median 6.3 s, maximum 27.6 s |
 
-The maximum is the first sample. A computer that has been idle polls Telegram less often, so its first change takes longer to arrive. Mounted computers poll every 4 s while active and every 30 s while idle.
+The maximum is the first sample. A computer that has been idle polls Telegram less often, so its first change takes longer to arrive. These samples were taken when mounted computers polled every 4 s while active and every 30 s while idle. Changes now arrive by push, read 0.5–3 s after Telegram delivers the new message; that has not been measured yet.

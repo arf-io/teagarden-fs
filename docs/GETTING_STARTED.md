@@ -54,6 +54,11 @@ export PATH="$HOME/.local/bin:$PATH"
 teagarden --version
 ```
 
+`teagarden --version` prints the number alone, such as `teagarden 1.0.0`, only for the
+release of that number. Any other build names its commit: `teagarden 1.0.0 (after
+1.0.0, abc1234)`, or `(commit abc1234)` if the tag of the release is missing in the
+clone. Built from a source without Git, it says `(commit not known)`.
+
 Options: `--prefix DIR` installs to `DIR/bin` instead; `--no-dev` leaves out the
 block device. `scripts/uninstall.sh` removes the binary and leaves your volumes,
 session and settings alone. To build by hand: `cargo build --release`
@@ -126,7 +131,9 @@ volume prints that the password is the only way in, and names `teagarden key
 export` and `volume create --key-protection`.
 
 On your first volume, TeaGarden creates a private Telegram group to hold all your
-volumes and devices. Its title is random unless you pass `--group-name`. Each
+volumes and devices. Its title is random unless you pass `--group-name`, and its description is
+English-looking text that hides an encrypted note (see
+[USER_GUIDE.md](USER_GUIDE.md#the-storage-group-and-its-description)). Each
 volume gets a topic in that group with a random title; the volume's name is kept
 only on your computer.
 
@@ -141,6 +148,32 @@ teagarden volume create --name personal --key-protection
 List your volumes with `teagarden volume list` and inspect one with
 `teagarden volume info personal`.
 
+### What to keep if this computer is lost
+
+The volume's files are in Telegram, but a new computer cannot open them from
+Telegram alone. Write down these three things now and keep them off this
+computer:
+
+1. **The password**, or for a key-protected volume the **recovery sentence**.
+2. **The group and topic numbers**, printed as `Group ID` and `Topic ID` when
+   the volume is created. They are part of the key derivation, and attach needs
+   them as `GROUP_ID:TOPIC_ID`.
+3. **The owner public key** (`Owner public key:` in the same output). It is not
+   secret. A new computer will not attach without it, because the password
+   alone cannot tell the owner from someone else who knows the password.
+
+With those, on a computer that has nothing of the volume:
+
+```bash
+teagarden volume attach GROUP_ID:TOPIC_ID --owner-public-key OWNER_PUBLIC_KEY
+```
+
+This rebuilds the volume's file list from its Telegram topic. The volume's name
+is kept only on the computers that had it, so the new computer gives it a
+generated name, and it does not get the owner's signing capability. Without the
+owner public key, `volume attach` refuses; the offline `teagarden decrypt` can
+still open a single downloaded document with the password or sentence.
+
 ## 5. Mount
 
 ```bash
@@ -151,7 +184,8 @@ teagarden volume mount personal ~/private
 By default the mount runs in the foreground. Leave the terminal open and use `~/private`
 like any other directory. A read-write mount needs a working Telegram login and is
 refused when Telegram credentials are not configured. Multiple computers may mount
-read-write; each polls the topic, and the last write wins.
+read-write; each is told of new documents by Telegram's pushed updates, and the
+last write wins.
 
 `teagarden personal ~/private` is a shorthand for the same mount.
 

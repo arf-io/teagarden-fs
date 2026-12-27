@@ -52,6 +52,13 @@ pub trait UploadSource: Read + Send {
     fn acknowledged(&self, part: usize) -> bool;
     /// Append the acknowledged offset to the small durable progress record.
     fn acknowledge(&mut self, part: usize) -> io::Result<()>;
+    /// Called once before this source is sent through a wire seal. A source
+    /// that kept acknowledgements from an earlier attempt without a seal must
+    /// restart (a new upload id and an empty ledger): those parts went to
+    /// Telegram as plaintext and do not belong to the sealed document.
+    fn begin_sealed(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Optional passive storage meter; it remains live after the upload is confirmed.
     fn local_write_meter(&self) -> Option<Arc<LocalWriteStats>> {
         None
@@ -75,6 +82,17 @@ impl<'a> SliceSource<'a> {
             position: 0,
             id: rand::thread_rng().gen(),
             publication: rand::thread_rng().gen(),
+            acked: BTreeSet::new(),
+        }
+    }
+
+    /// Borrow bytes under fixed durable ids, as a resumed upload does.
+    pub fn with_ids(bytes: &'a [u8], upload_id: i64, publication_id: i64) -> Self {
+        Self {
+            bytes,
+            position: 0,
+            id: upload_id,
+            publication: publication_id,
             acked: BTreeSet::new(),
         }
     }

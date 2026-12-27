@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 env:
+  # Fixed, as in .forgejo/workflows/ci.yml, and raised together with it.
+  RUST_STABLE: "1.100.1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -51,8 +53,8 @@ jobs:
           test -c /dev/fuse
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal -c clippy,rustfmt
-          rustup default stable
+          rustup toolchain install "$RUST_STABLE" --profile minimal -c clippy,rustfmt
+          rustup default "$RUST_STABLE"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy and tests with real FUSE, software TPM, SoftHSM and Tang
@@ -71,6 +73,14 @@ jobs:
           cargo clippy --workspace --all-targets --locked "${features[@]}" -- -D warnings
           cargo test --workspace --all-targets --locked --no-fail-fast "${features[@]}"
           cargo test --workspace --doc --locked "${features[@]}"
+      - name: REST server tests and the pre-restore feature set still builds
+        if: matrix.features == 'default'
+        run: |
+          # The server's integration tests need the test-helpers feature, which the
+          # workspace-wide run above does not turn on.
+          cargo test -p teagarden-api --features test-helpers --locked
+          # The default set before the REST/deadman restore.
+          cargo check -p teagarden-cli --no-default-features --features dev --all-targets --locked
       - name: CLI help snapshot is current
         if: matrix.features == 'default'
         run: bash scripts/check-docs-help.sh
@@ -101,8 +111,8 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-macos-
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal -c clippy
-          rustup default stable
+          rustup toolchain install "$RUST_STABLE" --profile minimal -c clippy
+          rustup default "$RUST_STABLE"
       - name: macFUSE headers and pkg-config
         run: |
           brew install pkg-config
@@ -146,7 +156,10 @@ jobs:
           version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)"
           test -n "$version"
           scripts/install.sh --deps --yes --prefix "$prefix"
-          test "$("$prefix/bin/teagarden" --version)" = "teagarden $version"
+          line="$("$prefix/bin/teagarden" --version)"
+          echo "$line"
+          # Any commit but the release has its id after the number.
+          test "${line%% (*}" = "teagarden $version"
           scripts/uninstall.sh --prefix "$prefix"
           test ! -e "$prefix/bin/teagarden"
 

@@ -21,6 +21,10 @@ released as patch versions and described in [`CHANGELOG.md`](CHANGELOG.md).
 
 The security model, cryptographic design and limits are documented
 in [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md). In short: Telegram stores
-only ciphertext and never receives your keys. Telegram sees your account, how much
-you store, the exact size of each stored object (a volume block is its plaintext
-plus 40 bytes), and when you read or write.
+only ciphertext and never receives your keys. Telegram sees your account, about how
+much you store, which size bucket each stored document fell in, and when you read or
+write. Two things it sees exactly. One is a group title you choose yourself with
+`--group-name`: Telegram and everyone in the group read it as you typed it. The other is
+the size of each block (its plaintext plus 40 bytes) of a volume from before 1.0 that
+`key rotate` re-encrypts: programs that old cannot open a sealed document. The command
+says so and asks before it uploads anything.

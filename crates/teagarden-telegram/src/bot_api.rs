@@ -13,7 +13,7 @@
 //! hash, came from.
 //!
 //! Downloads still go by `message_id`, which the Bot API cannot fetch arbitrarily;
-//! those are served by the user's MTProto session via [`MultiTransport`](crate::multi::MultiTransport)
+//! those are served by the user's MTProto session via [`crate::multi::MultiTransport`]
 //! fallthrough. So a `BotApiTransport` parallelizes the (bottleneck) UPLOAD path and
 //! deliberately fails reads/deletes so the pool routes them to the MTProto session.
 
@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use crate::client::BlockTransport;
 use crate::error::{Result, TelegramError};
 use crate::types::{DocumentInfo, DownloadResult, UploadResult};
+use crate::upload_topics::Placement;
 
 /// A single storage bot that uploads blocks via the Telegram Bot HTTP API.
 pub struct BotApiTransport {
@@ -34,6 +35,12 @@ pub struct BotApiTransport {
     chat_id: i64,
     /// Forum topic id (`message_thread_id`) this volume's blocks post into.
     topic_id: i64,
+    /// Wire seal keys (see [`crate::wire`]); uploads are sealed once installed.
+    wire: crate::wire::WireState,
+    /// The volume's topic set. With one, each post goes to a topic of the set
+    /// chosen at random (`message_thread_id`); `topic_id` is then the fallback
+    /// for a bot that was built with a single topic.
+    upload_topics: crate::upload_topics::UploadTopics,
 }
 
 impl BotApiTransport {
@@ -64,6 +71,8 @@ impl BotApiTransport {
             api_base: api_base.into(),
             chat_id: to_bot_api_chat_id(group_id),
             topic_id,
+            wire: crate::wire::WireState::with_document_cap(crate::wire::BOT_API_DOCUMENT_LIMIT),
+            upload_topics: crate::upload_topics::UploadTopics::new(),
         }
     }
 
@@ -80,6 +89,50 @@ impl BotApiTransport {
 
     fn url(&self, method: &str) -> String {
         format!("{}/bot{}/{}", self.api_base, self.token, method)
+    }
+
+    /// Post one sealed document into the topic `placement` picks.
+    async fn post_document(&self, data: &[u8], placement: Placement) -> Result<UploadResult> {
+        let size = data.len();
+        let wire = self.wire.prepare_upload(data)?;
+        let thread = self.upload_topics.choose(placement, self.topic_id);
+        // The same MIME type as the MTProto path (`client.rs`): what
+        // Telegram's apps send for an unrecognised file. See
+        // docs/design/TDD-traffic-shape.md, section 2.
+        let part = reqwest::multipart::Part::bytes(wire.into_owned())
+            .file_name(crate::wire::wire_document_name())
+            .mime_str(crate::wire::DOCUMENT_MIME_TYPE)
+            .map_err(|e| TelegramError::Upload(format!("document part: {e}")))?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", self.chat_id.to_string())
+            .text("message_thread_id", thread.to_string())
+            .part("document", part);
+
+        let resp = self
+            .client
+            .post(self.url("sendDocument"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| TelegramError::Upload(format!("bot sendDocument: {}", self.redact(e))))?;
+        let json: serde_json::Value = resp.json().await.map_err(|e| {
+            TelegramError::Upload(format!("bot sendDocument decode: {}", self.redact(e)))
+        })?;
+        if json.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let desc = json
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(TelegramError::Upload(format!(
+                "bot sendDocument failed: {desc}"
+            )));
+        }
+        let message_id = json
+            .get("result")
+            .and_then(|r| r.get("message_id"))
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| TelegramError::Upload("bot sendDocument: no message_id".into()))?;
+        Ok(UploadResult { message_id, size })
     }
 }
 
@@ -193,6 +246,22 @@ pub(crate) async fn leave_chat_at(api_base: &str, token: &str, group_id: i64) ->
     bot_api_result(token, "leaveChat", resp).await.map(drop)
 }
 
+/// Set the bot's display name (Bot API `setMyName`), using the bot's own token.
+/// Descriptions are not touched: they stay empty.
+pub async fn set_my_name(token: &str, name: &str) -> Result<()> {
+    set_my_name_at(BOT_API, token, name).await
+}
+
+pub(crate) async fn set_my_name_at(api_base: &str, token: &str, name: &str) -> Result<()> {
+    let resp = short_lived_client()?
+        .post(format!("{api_base}/bot{token}/setMyName"))
+        .form(&[("name", name)])
+        .send()
+        .await
+        .map_err(|e| TelegramError::Api(format!("Bot API setMyName: {}", redact(token, e))))?;
+    bot_api_result(token, "setMyName", resp).await.map(drop)
+}
+
 /// Convert a raw supergroup id to the Bot-API `-100`-prefixed chat id.
 /// (A supergroup with raw id `4320408240` is `-1004320408240` to the Bot API.)
 fn to_bot_api_chat_id(group_id: i64) -> i64 {
@@ -205,54 +274,17 @@ fn to_bot_api_chat_id(group_id: i64) -> i64 {
 
 #[async_trait]
 impl BlockTransport for BotApiTransport {
-    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
-        let size = data.len();
-        // No Content-Type on the document part, deliberately.
-        //
-        // The MTProto path (`client.rs`) sends an empty `mime_type` because a
-        // constant non-empty MIME on every upload is itself a fingerprint —
-        // "application/octet-stream" on every document says "this account
-        // uploads anonymous binary blobs" as loudly as any magic byte would.
-        // This path used to send exactly that constant, which both contradicted
-        // the MTProto rationale and made the documented "every document is sent
-        // with an empty MIME type" (docs/FORMAT.md §3) false for Bot API uploads.
-        //
-        // reqwest omits the part's Content-Type header entirely when no mime is
-        // set (`PartMetadata::mime` is `None`), which is the closest this
-        // transport can get to the MTProto behaviour: HTTP has no way to send a
-        // literally empty Content-Type, so the header is absent rather than
-        // constant.
-        let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(filename.to_string());
-        let form = reqwest::multipart::Form::new()
-            .text("chat_id", self.chat_id.to_string())
-            .text("message_thread_id", self.topic_id.to_string())
-            .part("document", part);
+    async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        self.post_document(data, Placement::Spread).await
+    }
 
-        let resp = self
-            .client
-            .post(self.url("sendDocument"))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| TelegramError::Upload(format!("bot sendDocument: {}", self.redact(e))))?;
-        let json: serde_json::Value = resp.json().await.map_err(|e| {
-            TelegramError::Upload(format!("bot sendDocument decode: {}", self.redact(e)))
-        })?;
-        if json.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-            let desc = json
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown error");
-            return Err(TelegramError::Upload(format!(
-                "bot sendDocument failed: {desc}"
-            )));
-        }
-        let message_id = json
-            .get("result")
-            .and_then(|r| r.get("message_id"))
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| TelegramError::Upload("bot sendDocument: no message_id".into()))?;
-        Ok(UploadResult { message_id, size })
+    async fn upload_home(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        self.post_document(data, Placement::Home).await
+    }
+
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        self.upload_topics.install(topics);
+        Ok(())
     }
 
     async fn download_block(&self, _message_id: i64) -> Result<DownloadResult> {
@@ -326,7 +358,7 @@ impl BlockTransport for BotApiTransport {
 
     async fn sync_metadata(&self, data: &[u8]) -> Result<i64> {
         // Snapshots can ride the bot upload path too.
-        self.upload_block(data, "snapshot.bin")
+        self.upload_block(data, "snapshot")
             .await
             .map(|r| r.message_id)
     }
@@ -342,6 +374,23 @@ impl BlockTransport for BotApiTransport {
         // Bot-API transports carry no MTProto access_hash; the group routing is via
         // chat_id. Report None so callers rely on the MTProto session's channel_ref.
         None
+    }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        self.wire.install(keys)
+    }
+
+    fn allow_unsealed_uploads(&self) -> Result<()> {
+        self.wire.allow_unsealed();
+        Ok(())
+    }
+
+    fn wire_keys(&self) -> Option<std::sync::Arc<teagarden_core::wire::WireKeys>> {
+        self.wire.keys()
+    }
+
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.wire.was_sealed(message_id)
     }
 }
 
@@ -415,6 +464,171 @@ mod tests {
         let t = BotApiTransport::with_api_base(TOKEN, 1, 2, format!("http://{addr}"));
         assert_no_token(&t.upload_block(b"x", "f").await.expect_err("bad body"));
         assert_no_token(&t.delete_message(5).await.expect_err("bad body"));
+    }
+
+    /// With a topic set installed, each post names a topic of the set in
+    /// `message_thread_id`, observed at a real HTTP server; `upload_home`
+    /// always names the home topic.
+    #[tokio::test]
+    async fn posts_name_a_topic_of_the_set_in_message_thread_id() {
+        use crate::client::BlockTransport;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let threads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = threads.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = vec![0u8; 65536];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .expect("content length");
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let thread = text
+                        .split("name=\"message_thread_id\"\r\n\r\n")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .expect("message_thread_id part")
+                        .to_string();
+                    recorded.lock().unwrap().push(thread);
+                    let body = r#"{"ok":true,"result":{"message_id":7}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let transport = BotApiTransport::with_api_base(TOKEN, 5, 6, format!("http://{addr}"));
+        transport
+            .install_wire_keys(teagarden_core::wire::WireKeys::new(
+                Some([1; 32]),
+                Some([2; 32]),
+                None,
+                Some([4; 32]),
+            ))
+            .unwrap();
+        // Without a set every post names the bot's own topic.
+        transport.upload_block(b"x", "f").await.unwrap();
+        assert_eq!(threads.lock().unwrap().as_slice(), ["6"]);
+        threads.lock().unwrap().clear();
+
+        transport
+            .set_upload_topics(teagarden_core::topics::TopicSet::new(6, &[7, 8]).unwrap())
+            .unwrap();
+        for _ in 0..60 {
+            transport.upload_block(b"x", "f").await.unwrap();
+        }
+        let spread: std::collections::BTreeSet<String> =
+            threads.lock().unwrap().iter().cloned().collect();
+        assert_eq!(
+            spread,
+            ["6", "7", "8"].iter().map(|s| s.to_string()).collect(),
+            "every topic of the set is named and no other"
+        );
+        threads.lock().unwrap().clear();
+        for _ in 0..30 {
+            transport.upload_home(b"x", "h").await.unwrap();
+        }
+        assert!(threads.lock().unwrap().iter().all(|t| t == "6"));
+    }
+
+    /// The document part goes up as application/octet-stream under a UUID
+    /// name, padded and sealed, observed at a real HTTP server.
+    #[tokio::test]
+    async fn documents_go_up_as_octet_stream_under_a_uuid_name() {
+        use crate::client::BlockTransport;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .expect("multipart body has a content length");
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            let body = r#"{"ok":true,"result":{"message_id":42}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            request
+        });
+        let transport = BotApiTransport::with_api_base(TOKEN, 5, 6, format!("http://{addr}"));
+        transport
+            .install_wire_keys(teagarden_core::wire::WireKeys::new(
+                Some([1; 32]),
+                Some([2; 32]),
+                None,
+                Some([4; 32]),
+            ))
+            .unwrap();
+        let inner = vec![0x5a; 1000];
+        let result = transport.upload_block(&inner, "label.tgf").await.unwrap();
+        assert_eq!(result.message_id, 42);
+        let request = server.await.unwrap();
+        let start = request
+            .windows(b"name=\"document\"".len())
+            .position(|w| w == b"name=\"document\"")
+            .expect("document part");
+        let part_head = String::from_utf8_lossy(&request[start..start + 300]).into_owned();
+        assert!(
+            part_head.contains("Content-Type: application/octet-stream"),
+            "{part_head}"
+        );
+        let name = part_head
+            .split("filename=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("filename");
+        assert!(uuid::Uuid::parse_str(name).is_ok(), "{name}");
+        assert!(!part_head.contains("label"), "{part_head}");
+        // Sealed and padded: well over the inner size.
+        assert!(request.len() > inner.len() + 16 * 1024);
+        assert!(!request.windows(64).any(|w| w == &inner[..64]));
     }
 
     /// A one-shot HTTP server answering every request with `status` + `body`,
@@ -528,6 +742,79 @@ mod tests {
             .await
             .expect_err("400");
         assert!(e.to_string().contains("chat not found"), "{e}");
+        assert_no_token(&e);
+    }
+
+    /// The text of a form-encoded request body, decoded (`+` is a space).
+    fn form_fields(request: &str) -> Vec<(String, String)> {
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        body.split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                let decode = |text: &str| {
+                    let text = text.replace('+', " ");
+                    let mut out = Vec::new();
+                    let bytes = text.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' && i + 2 < bytes.len() {
+                            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                            out.push(u8::from_str_radix(hex, 16).unwrap());
+                            i += 3;
+                        } else {
+                            out.push(bytes[i]);
+                            i += 1;
+                        }
+                    }
+                    String::from_utf8(out).unwrap()
+                };
+                (decode(key), decode(value))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn set_my_name_posts_only_the_name() {
+        let (base, seen) = canned_server("200 OK", r#"{"ok":true,"result":true}"#).await;
+        super::set_my_name_at(&base, TOKEN, "Maya Brooks")
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "exactly one Bot API call: {requests:?}");
+        let req = &requests[0];
+        assert!(
+            req.starts_with(&format!("POST /bot{TOKEN}/setMyName ")),
+            "{req}"
+        );
+        assert_eq!(
+            form_fields(req),
+            vec![("name".to_string(), "Maya Brooks".to_string())],
+            "the name is the only field; no description is sent"
+        );
+        assert!(!req.contains("setMyDescription") && !req.contains("setMyShortDescription"));
+    }
+
+    #[tokio::test]
+    async fn set_my_name_refusals_are_errors_without_the_token() {
+        let (base, _) = canned_server(
+            "429 Too Many Requests",
+            r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3600"}"#,
+        )
+        .await;
+        let e = super::set_my_name_at(&base, TOKEN, "Maya Brooks")
+            .await
+            .expect_err("429");
+        assert!(e.to_string().contains("retry after 3600"), "{e}");
+        assert_no_token(&e);
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let e = super::set_my_name_at(&format!("http://127.0.0.1:{port}"), TOKEN, "x")
+            .await
+            .expect_err("refused");
         assert_no_token(&e);
     }
 

@@ -6,6 +6,14 @@
 #   scripts/install.sh --deps          # also install the system packages it needs (uses sudo)
 #   scripts/install.sh --prefix /usr/local
 #   scripts/install.sh --no-dev        # leave out the TeaGarden block device
+#   scripts/install.sh --no-deadman    # leave out `teagarden deadman` (the dead man's switch)
+#   scripts/install.sh --no-rest       # leave out `teagarden serve` (the REST API)
+#   scripts/install.sh --with-metrics  # add `teagarden metrics serve` (counters read zero for now)
+#   scripts/install.sh --no-nfs --no-s3   # leave out the NFS / S3 gateways (Linux)
+#   scripts/install.sh --features s3   # build exactly these: a comma-separated feature list
+#
+# The block device (dev) is built everywhere; the NFS (nfs) and S3 (s3) gateways
+# only on Linux, because their path safety is built on openat2(2).
 #
 # It never downloads a prebuilt binary. It runs `cargo install --locked` on the
 # checked-out source, so what you install is exactly what you can read here.
@@ -16,10 +24,19 @@ set -euo pipefail
 PREFIX="${HOME}/.local"
 INSTALL_DEPS=0
 FEATURES_ARGS=()
+# The default feature set of teagarden-cli, spelled out so that leaving one out
+# is a list without it. Keep in step with `full` in crates/teagarden-cli/Cargo.toml.
+WANT_DEV=1
+WANT_DEADMAN=1
+WANT_REST=1
+WANT_METRICS=0
 ASSUME_YES=0
+WANT_NFS=1
+WANT_S3=1
+FEATURE_LIST=""
 
 usage() {
-    sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR >= 3 && /^#/ { sub(/^# ?/, ""); print } NR >= 3 && !/^#/ && /^set -/ { exit }' "$0"
 }
 
 while [ $# -gt 0 ]; do
@@ -27,7 +44,14 @@ while [ $# -gt 0 ]; do
         --prefix) PREFIX="${2:?--prefix needs a directory}"; shift 2 ;;
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --deps) INSTALL_DEPS=1; shift ;;
-        --no-dev) FEATURES_ARGS=(--no-default-features); shift ;;
+        --no-dev) WANT_DEV=0; shift ;;
+        --no-nfs) WANT_NFS=0; shift ;;
+        --no-s3) WANT_S3=0; shift ;;
+        --features) FEATURE_LIST="${2:?--features needs a comma-separated list (nfs,s3,dev)}"; shift 2 ;;
+        --features=*) FEATURE_LIST="${1#--features=}"; shift ;;
+        --no-deadman) WANT_DEADMAN=0; shift ;;
+        --no-rest) WANT_REST=0; shift ;;
+        --with-metrics) WANT_METRICS=1; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -132,6 +156,29 @@ if [ "$OS" = Darwin ]; then
 fi
 if [ ${#missing[@]} -gt 0 ]; then
     die "missing: ${missing[*]}. Rerun with --deps to install them, or see docs/GETTING_STARTED.md"
+fi
+# --- Features ------------------------------------------------------------------
+if [ -n "$FEATURE_LIST" ]; then
+    IFS=',' read -r -a requested <<< "$FEATURE_LIST"
+    for feature in "${requested[@]}"; do
+        case "$feature" in
+            nfs|s3)
+                [ "$OS" = Linux ] || die "$feature requires Linux"
+                ;;
+            dev|full|share|share-roster|nzb|bot|iscsi|deadman|serve|metrics|legacy-volumes|slot-policy|key-rotation) ;;
+            *) die "unknown feature '$feature'" ;;
+        esac
+    done
+    FEATURES_ARGS=(--no-default-features --features "$FEATURE_LIST")
+elif [ "$WANT_DEV$WANT_NFS$WANT_S3$WANT_DEADMAN$WANT_REST$WANT_METRICS" != 111110 ]; then
+    features=(share nzb legacy-volumes slot-policy)
+    [ "$WANT_DEV" = 1 ] && features+=(dev)
+    [ "$WANT_NFS" = 1 ] && [ "$OS" = Linux ] && features+=(nfs)
+    [ "$WANT_S3" = 1 ] && [ "$OS" = Linux ] && features+=(s3)
+    [ "$WANT_DEADMAN" = 1 ] && features+=(deadman)
+    [ "$WANT_REST" = 1 ] && features+=(serve)
+    [ "$WANT_METRICS" = 1 ] && features+=(metrics)
+    FEATURES_ARGS=(--no-default-features --features "$(IFS=,; echo "${features[*]}")")
 fi
 
 # --- Build and install ---------------------------------------------------------

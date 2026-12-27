@@ -71,16 +71,15 @@ pub struct SystemStatus {
     pub volumes_open: usize,
     /// Total number of volumes known to the server.
     pub total_volumes: usize,
-    /// Aggregate number of cached entries across open sessions.
-    ///
-    /// Currently always `0` because per-session cache instrumentation is not
-    /// yet wired in.
+    /// Aggregate number of cached block files across open sessions.
     pub cache_entries: usize,
-    /// Aggregate cache size in bytes across open sessions.
-    ///
-    /// Currently always `0` because per-session cache instrumentation is not
-    /// yet wired in.
+    /// Aggregate size in bytes of those cached block files.
     pub cache_size_bytes: u64,
+    /// Whether the dead man's switch is armed according to its persisted
+    /// state. `false` when no switch has been armed or when this build has no
+    /// `deadman` feature.
+    #[serde(default)]
+    pub deadman_armed: bool,
     /// Server uptime in seconds.
     pub uptime_secs: u64,
 }
@@ -146,6 +145,7 @@ mod tests {
             total_volumes: 5,
             cache_entries: 100,
             cache_size_bytes: 1024 * 1024 * 50,
+            deadman_armed: false,
             uptime_secs: 3600,
         };
         let json = serde_json::to_string(&status).unwrap();

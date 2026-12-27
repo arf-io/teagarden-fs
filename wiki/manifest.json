@@ -1,0 +1,50 @@
+[
+  {
+    "source": "README.md",
+    "path": "teagarden",
+    "title": "teagarden",
+    "description": "Encrypted Telegram-backed filesystem and gateway documentation"
+  },
+  {
+    "source": "docs/GETTING_STARTED.md",
+    "path": "teagarden/getting-started",
+    "title": "Getting started",
+    "description": "Install, configure, and verify teagarden"
+  },
+  {
+    "source": "docs/SUPPORTED_PLATFORMS.md",
+    "path": "teagarden/supported-platforms",
+    "title": "Supported platforms",
+    "description": "The teagarden 1.0 platform, feature, artifact, and CI matrix"
+  },
+  {
+    "source": "docs/VERIFYING.md",
+    "path": "teagarden/verifying",
+    "title": "Verifying releases",
+    "description": "Checksums, signatures, source, SBOM, and provenance verification"
+  },
+  {
+    "source": "docs/SECURITY.md",
+    "path": "teagarden/security",
+    "title": "Security",
+    "description": "Security model, disclosure process, and residual risks"
+  },
+  {
+    "source": "docs/CLI_REFERENCE.md",
+    "path": "teagarden/cli",
+    "title": "CLI reference",
+    "description": "User-facing teagarden command reference"
+  },
+  {
+    "source": "docs/FAQ.md",
+    "path": "teagarden/faq",
+    "title": "FAQ",
+    "description": "Frequently asked questions and release limitations"
+  },
+  {
+    "source": "docs/BENCHMARK_PROVENANCE.md",
+    "path": "teagarden/benchmark-provenance",
+    "title": "Benchmark provenance",
+    "description": "How teagarden benchmark evidence is captured, signed, and uploaded"
+  }
+]

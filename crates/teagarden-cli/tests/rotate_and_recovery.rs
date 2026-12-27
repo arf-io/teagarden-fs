@@ -345,3 +345,53 @@ fn protected_volume_opens_with_recovery_slot_and_with_exported_root() {
         assert!(out.ok, "{what}: {}{}", out.stdout, out.stderr);
     }
 }
+
+/// `share grant --recovery-file` with the exported root of a password-rooted
+/// volume produces a grant (offline: `share grant` only needs a recorded
+/// snapshot id, which is outside the config HMAC, so the test sets one).
+#[cfg(feature = "share")]
+#[test]
+fn exported_root_authorises_share_grant() {
+    let env = Env::new();
+    let id = env.password_volume("granting", PW);
+    let pw = env.file("pw.txt", PW);
+    let sentence = exported_sentence(&env, &id, &pw);
+    let rec = env.file("root.txt", &sentence);
+    let cfg_path = env.base(&id).join("volume.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    v["metadata_snapshot_id"] = serde_json::json!(4242);
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+
+    assert!(run(env.cli().args(["share", "key", "generate"])).ok);
+    let shown = run(env.cli().args(["share", "key", "show"]));
+    let ek = shown
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() > 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .expect("encapsulation key")
+        .to_string();
+    let grant = env.home.path().join("grant.tgci");
+    let out = run(env
+        .cli()
+        .args([
+            "share",
+            "grant",
+            "--volume",
+            &id,
+            "--recipient-key",
+            &ek,
+            "--out",
+        ])
+        .arg(&grant)
+        .arg("--recovery-file")
+        .arg(&rec));
+    assert!(
+        out.ok,
+        "share grant --recovery-file: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(grant.exists(), "the grant artifact was written");
+    assert!(out.stdout.contains("b3:"), "the fingerprint is printed");
+}

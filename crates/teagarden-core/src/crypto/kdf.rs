@@ -2,7 +2,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::keys::{Argon2Params, EpochKey, KeyHierarchy, SymmetricKey};
+use crate::crypto::keys::{Argon2Params, EpochKey, KeyHierarchy, LabelSet, SymmetricKey, CURRENT};
 use crate::error::{CoreError, Result};
 
 /// Derive the root key from a password and salt using Argon2id.
@@ -71,7 +71,7 @@ pub fn hkdf_derive_with_salt(
 /// defense-in-depth against related-key scenarios across volumes.
 /// Used for legacy (v0) volumes that were created before channel binding.
 pub fn derive_hierarchy(root: SymmetricKey, salt: &[u8; 32]) -> Result<KeyHierarchy> {
-    derive_hierarchy_raw(root, salt)
+    derive_hierarchy_raw(root, salt, &CURRENT)
 }
 
 /// Derive the complete key hierarchy, cryptographically bound to a specific
@@ -90,11 +90,24 @@ pub fn derive_hierarchy_v1(
     group_id: i64,
     topic_id: i64,
 ) -> Result<KeyHierarchy> {
+    derive_hierarchy_v1_with(root, salt, group_id, topic_id, &CURRENT)
+}
+
+/// [`derive_hierarchy_v1`] under an explicit label set. New volumes use
+/// [`CURRENT`]; the open path tries the legacy sets (`legacy-volumes`) to open
+/// volumes written before the labels were renamed.
+pub fn derive_hierarchy_v1_with(
+    root: SymmetricKey,
+    salt: &[u8; 32],
+    group_id: i64,
+    topic_id: i64,
+    labels: &LabelSet,
+) -> Result<KeyHierarchy> {
     let mut bound_salt = [0u8; 48];
     bound_salt[..32].copy_from_slice(salt);
     bound_salt[32..40].copy_from_slice(&group_id.to_le_bytes());
     bound_salt[40..48].copy_from_slice(&topic_id.to_le_bytes());
-    derive_hierarchy_raw(root, &bound_salt)
+    derive_hierarchy_raw(root, &bound_salt, labels)
 }
 
 /// Derive the key hierarchy for a **MK-rooted** volume (K0b): the slot vault's
@@ -118,22 +131,36 @@ pub fn derive_hierarchy_from_master_key(
     group_id: i64,
     topic_id: i64,
 ) -> Result<KeyHierarchy> {
-    let mk_key = SymmetricKey::from_bytes(*mk);
-    let root = hkdf_derive(&mk_key, b"teagarden.v2:mk-hierarchy-root")?;
-    derive_hierarchy_v1(root, salt, group_id, topic_id)
+    derive_hierarchy_from_master_key_with(mk, salt, group_id, topic_id, &CURRENT)
 }
 
-fn derive_hierarchy_raw(root: SymmetricKey, salt: &[u8]) -> Result<KeyHierarchy> {
-    use crate::crypto::keys::labels;
+/// [`derive_hierarchy_from_master_key`] under an explicit label set (see
+/// [`derive_hierarchy_v1_with`]).
+pub fn derive_hierarchy_from_master_key_with(
+    mk: &[u8; 32],
+    salt: &[u8; 32],
+    group_id: i64,
+    topic_id: i64,
+    labels: &LabelSet,
+) -> Result<KeyHierarchy> {
+    let mk_key = SymmetricKey::from_bytes(*mk);
+    let root = hkdf_derive(&mk_key, labels.mk_root)?;
+    derive_hierarchy_v1_with(root, salt, group_id, topic_id, labels)
+}
 
-    let data = hkdf_derive_with_salt(&root, labels::DATA, Some(salt))?;
-    let meta = hkdf_derive_with_salt(&root, labels::META, Some(salt))?;
-    let schema = hkdf_derive_with_salt(&root, labels::SCHEMA, Some(salt))?;
-    let integrity = hkdf_derive_with_salt(&root, labels::INTEGRITY, Some(salt))?;
-    let wrapping = hkdf_derive_with_salt(&root, labels::WRAPPING, Some(salt))?;
-    let block_id = hkdf_derive_with_salt(&root, labels::BLOCK_ID, Some(salt))?;
-    let filename = hkdf_derive_with_salt(&root, labels::FILENAME, Some(salt))?;
-    let manifest = hkdf_derive_with_salt(&root, labels::MANIFEST, Some(salt))?;
+fn derive_hierarchy_raw(
+    root: SymmetricKey,
+    salt: &[u8],
+    labels: &LabelSet,
+) -> Result<KeyHierarchy> {
+    let data = hkdf_derive_with_salt(&root, labels.data, Some(salt))?;
+    let meta = hkdf_derive_with_salt(&root, labels.meta, Some(salt))?;
+    let schema = hkdf_derive_with_salt(&root, labels.schema, Some(salt))?;
+    let integrity = hkdf_derive_with_salt(&root, labels.integrity, Some(salt))?;
+    let wrapping = hkdf_derive_with_salt(&root, labels.wrapping, Some(salt))?;
+    let block_id = hkdf_derive_with_salt(&root, labels.block_id, Some(salt))?;
+    let filename = hkdf_derive_with_salt(&root, labels.filename, Some(salt))?;
+    let manifest = hkdf_derive_with_salt(&root, labels.manifest, Some(salt))?;
 
     Ok(KeyHierarchy {
         root,
@@ -500,5 +527,167 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// Known-answer tests for the legacy label sets (`legacy-volumes`).
+    ///
+    /// `TGCRYPTFS` values are the 27 keys the tgcryptfs-era test pinned at
+    /// 8af4a97^ (taken verbatim from there). `SENTENCE_REFS_RENAMED` values were
+    /// computed with an independent HKDF-SHA256 script (Python `hmac`/`hashlib`)
+    /// that first reproduced those 27 values. Order per case: root, data, meta,
+    /// schema, integrity, wrapping, block_id, filename, manifest.
+    #[cfg(feature = "legacy-volumes")]
+    #[test]
+    fn legacy_hierarchy_kat() {
+        use crate::crypto::keys::legacy_labels::{SENTENCE_REFS_RENAMED, TGCRYPTFS};
+
+        fn check(tag: &str, h: &KeyHierarchy, expect: [&str; 9]) {
+            let got = [
+                ("root", h.root.as_bytes()),
+                ("data", h.data.as_bytes()),
+                ("meta", h.meta.as_bytes()),
+                ("schema", h.schema.as_bytes()),
+                ("integrity", h.integrity.as_bytes()),
+                ("wrapping", h.wrapping.as_bytes()),
+                ("block_id", h.block_id.as_bytes()),
+                ("filename", h.filename.as_bytes()),
+                ("manifest", h.manifest.as_bytes()),
+            ];
+            for ((name, bytes), ehex) in got.iter().zip(expect.iter()) {
+                assert_eq!(hex::encode(bytes), *ehex, "{tag}: {name} key changed");
+            }
+        }
+        let root = || SymmetricKey::from_bytes([0x42; 32]);
+        let cases: [(&LabelSet, [[&str; 9]; 3]); 2] = [
+            (
+                &TGCRYPTFS,
+                [
+                    [
+                        "4242424242424242424242424242424242424242424242424242424242424242",
+                        "032fbe13d4ec556a3279df9b7fec3b588558ea081b036fe7c20b989b0a67ea1a",
+                        "a3b7afc96d71d25558d30feb4c6657dc27927303a4d7afa5486f26c9b46c6724",
+                        "d1998e162ad1c328a2996e49fe38b2561d7c644db4d874148fb3e714cacb3eeb",
+                        "f42aac8335f7669b0d20c224730e61eeffb5af2b5e7aed7e8044968cfb6ff203",
+                        "08032cf0d3777b7e3ad6f760b4b6acd7a4f169a5f971ec83bc19c29c91133576",
+                        "4953ba677f836067d7de10f2473f1a37cbb67053b37198aa8e5f9bf57e3539f1",
+                        "65bf28d331c4ce91995c0020db5c422298dde7d206bf249a810d899981acb1f0",
+                        "fbbef71f6756713bcf8793ce73a6b88ce048852395bb6f80b9dec2b712fa2667",
+                    ],
+                    [
+                        "4242424242424242424242424242424242424242424242424242424242424242",
+                        "230130d63b92a3ac18bf38b06b5d9ebebdfd8ce3891d37fdb6b9d4bcf1b72589",
+                        "567df278fedccd2d481215a4b229274154f3fc164dcec150c1c544327b5cb77d",
+                        "11cb144ea37cfd3526c92a8195b7fff1ee0f02df4e299b1cd0358fb6862ed406",
+                        "e4b94944a6fbefb906346154f40420ef9226ede086294c2d31b0d6a3ce993620",
+                        "91d0f83b0fb1e3eba4f2ad3da89f501318fcc25370954c16e69698889603c5ff",
+                        "60504fabd981985ba18b05576c31f90e2f8ac3158283e18ba535ea6e22df3409",
+                        "36c54d5b8a0a5c01fd5ca3110b17bdbdb5f41bfe8718be4ffb8662d348c037c4",
+                        "6abd00275ff904fea9cce241f0a127a0183d9e21e4094706321af8a43ba4e9ad",
+                    ],
+                    [
+                        "25a20718894c690dd33fb919e99437a9d38a6a0f2a37a050e1bdba4190f61066",
+                        "20ef117485cc60f34b892512287ad612eaa59c52d47ec8970b23feeb4fecbfaa",
+                        "b6dfdac47054abe4140876b2ffe5aec993e1cb898168b1a291e1e2ed4158f9ad",
+                        "f54ae5d0bfc7e14c64394191c4ce17c1f38672561d1e339955c50af3c71df3ba",
+                        "3f2e806e98c438aeae4028631c5d93067c35bcc52fba47e417c01d89161b08ff",
+                        "3e79096d36cd5bdc542681478c7952ba41b543d327d31bb21cd11f541d922e33",
+                        "c277d99877a017c765cfda360b08b76d5fd9a5057ce8e63ecfebd5a1fdf381eb",
+                        "506c47f270af89c401874879e5f7aa9f1724859acd7a9a6394eadbdc5a066dea",
+                        "e4dfbdccbfeeefdd486446c55a88e622ce15bb89309ee619518a71f02d6ac76d",
+                    ],
+                ],
+            ),
+            (
+                &SENTENCE_REFS_RENAMED,
+                [
+                    [
+                        "4242424242424242424242424242424242424242424242424242424242424242",
+                        "032fbe13d4ec556a3279df9b7fec3b588558ea081b036fe7c20b989b0a67ea1a",
+                        "a3b7afc96d71d25558d30feb4c6657dc27927303a4d7afa5486f26c9b46c6724",
+                        "d1998e162ad1c328a2996e49fe38b2561d7c644db4d874148fb3e714cacb3eeb",
+                        "f42aac8335f7669b0d20c224730e61eeffb5af2b5e7aed7e8044968cfb6ff203",
+                        "08032cf0d3777b7e3ad6f760b4b6acd7a4f169a5f971ec83bc19c29c91133576",
+                        "43b0c18af94e5681929423e420460b8efac0d6f76a169c1e5ef5310f8f6f0495",
+                        "a952541a79eec2f3ced6f66d836b70f12ebbf44af66f8c2a5562850662e5d10d",
+                        "c41a4e88a5d8ba42ac48f9a712bff89cee46b5b26d27e1a96af2daf7a6cf9f43",
+                    ],
+                    [
+                        "4242424242424242424242424242424242424242424242424242424242424242",
+                        "230130d63b92a3ac18bf38b06b5d9ebebdfd8ce3891d37fdb6b9d4bcf1b72589",
+                        "567df278fedccd2d481215a4b229274154f3fc164dcec150c1c544327b5cb77d",
+                        "11cb144ea37cfd3526c92a8195b7fff1ee0f02df4e299b1cd0358fb6862ed406",
+                        "e4b94944a6fbefb906346154f40420ef9226ede086294c2d31b0d6a3ce993620",
+                        "91d0f83b0fb1e3eba4f2ad3da89f501318fcc25370954c16e69698889603c5ff",
+                        "2b5c1c2c3270b9a87b97775a6d226d81a5de88d3e34ebe5f10d06c979b76d783",
+                        "396521016cd4d686bfeec3a284b55abc43ece21ccde4b48ef1e42739dbd626b1",
+                        "d485fc50b05fa3092802719241cbbbbf1f1667bcb6f5cdcb67879896e981b748",
+                    ],
+                    [
+                        "03197d063b7eab33dd695c5b94d9c91ca7d89ba6220b70ac9489b5ad06fefca9",
+                        "975231a106897c5d375621b16ef7a461cf33b0b3f66aab3dde9e0ffbadb51b56",
+                        "d005dd331b9d661c7e7a3ef39c872cc9fd2067a29065dbf8d5e72bdf34483b64",
+                        "0472c07cf328b9f44a7fd537073c18f157955f988210c843e14f531506326ac5",
+                        "5a3ffe9b7c34a5c337a04602211ad9c548653b525b4549901405e455f4981362",
+                        "0421da57e0e9de60848949d27b5542f16e02328eaf4d3548984be6b46294801e",
+                        "1b3cee9b13600238fc6140d60d57c819d905c0be4a944ec54e0d5589fb0a2525",
+                        "4df112469b09f8c8822ec05aadb4be059419df8277f7020a2537c2251ee5164f",
+                        "e68512177f51132ca5481def91fdff4e52ad9d58edb95ac1f18abcfb47c3ce03",
+                    ],
+                ],
+            ),
+        ];
+        for (labels, [v0, v1, mk]) in cases {
+            let tag = labels.name;
+            check(
+                tag,
+                &derive_hierarchy_raw(root(), &[0x01; 32], labels).unwrap(),
+                v0,
+            );
+            let salt = [0x07; 32];
+            check(
+                tag,
+                &derive_hierarchy_v1_with(root(), &salt, 1_000_000_000, 5, labels).unwrap(),
+                v1,
+            );
+            check(
+                tag,
+                &derive_hierarchy_from_master_key_with(
+                    &[0x5a; 32],
+                    &salt,
+                    -1_001_234_567_890,
+                    42,
+                    labels,
+                )
+                .unwrap(),
+                mk,
+            );
+        }
+    }
+
+    /// The legacy sets must really differ from the current one, or a "fallback"
+    /// would be the same derivation tried twice. The two legacy sets share the
+    /// five `SentenceRefs.v1` labels and differ in the block-id, filename and
+    /// manifest labels; both differ from the current set in the five hierarchy keys.
+    #[cfg(feature = "legacy-volumes")]
+    #[test]
+    fn legacy_label_sets_derive_different_hierarchies() {
+        let salt = [0x07; 32];
+        let sets = crate::crypto::keys::label_sets();
+        assert_eq!(sets.len(), 3);
+        let h: Vec<KeyHierarchy> = sets
+            .iter()
+            .map(|l| {
+                derive_hierarchy_v1_with(SymmetricKey::from_bytes([0x42; 32]), &salt, 1, 2, l)
+                    .unwrap()
+            })
+            .collect();
+        for legacy in &h[1..] {
+            assert_ne!(h[0].data.as_bytes(), legacy.data.as_bytes());
+            assert_ne!(h[0].integrity.as_bytes(), legacy.integrity.as_bytes());
+        }
+        // The renamed-project set already used the current block-id label.
+        assert_eq!(h[0].block_id.as_bytes(), h[1].block_id.as_bytes());
+        assert_ne!(h[0].block_id.as_bytes(), h[2].block_id.as_bytes());
+        assert_eq!(h[1].data.as_bytes(), h[2].data.as_bytes());
     }
 }

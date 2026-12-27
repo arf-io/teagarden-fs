@@ -952,7 +952,7 @@ impl<T: BlockTransport> TeaGardenDevice<T> {
         // segment is charged at most once however many FTL pieces it resolves
         // into (advisor C2), and `earned` accumulates the charges of pieces that
         // completed successfully. Heat is committed to `seg_read_hits` only after
-        // the WHOLE logical read succeeds (Codex P3.1 FIX-1): a fragmented read
+        // the WHOLE logical read succeeds (review P3.1 FIX-1): a fragmented read
         // whose first piece succeeds but a later piece fails must NOT creep the
         // first segment toward a whole-segment promotion — the read failed.
         let mut gate = GateCharge::default();
@@ -4430,6 +4430,20 @@ mod tests {
         );
     }
 
+    /// What Telegram receives: the transport replaces every label with a
+    /// random UUIDv4 and no extension.
+    fn assert_wire_name(name: &str) {
+        assert_eq!(name.len(), 36, "wire name {name:?} is not a UUID");
+        assert!(!name.contains('.'), "wire name {name:?} has an extension");
+        assert_eq!(
+            uuid::Uuid::parse_str(name)
+                .map(|id| id.get_version_num())
+                .ok(),
+            Some(4),
+            "wire name {name:?} is not a random UUID"
+        );
+    }
+
     #[test]
     fn upload_names_are_random_12_hex_without_extension() {
         let names: std::collections::HashSet<String> =
@@ -4452,7 +4466,7 @@ mod tests {
         d.checkpoint().await.unwrap();
         assert!(t.message_count() >= 2); // ≥1 segment + the head
 
-        // (1) filenames: 12 random hex characters, no role marker, no id, no extension
+        // (1) filenames: random UUIDs, no role marker, no id, no extension
         let names = t.uploaded_filenames();
         assert!(!names.is_empty());
         for name in &names {
@@ -4461,7 +4475,7 @@ mod tests {
             assert!(!lower.contains("head"), "filename leaks role: {name}");
             assert!(!lower.contains("dev"), "filename leaks role: {name}");
             assert!(!lower.ends_with(".bin"), "filename leaks format: {name}");
-            assert_upload_name(name);
+            assert_wire_name(name);
         }
 
         // (2) document BODIES: no plaintext format magics anywhere. (ASCII magics
@@ -4860,7 +4874,7 @@ mod tests {
         assert_eq!(rep.compacted, vec![1]);
 
         for name in t.uploaded_filenames() {
-            assert_upload_name(&name);
+            assert_wire_name(&name);
         }
         for mid in 1..=1000i64 {
             if let Some(body) = t.get_raw(mid) {
@@ -5034,6 +5048,127 @@ mod tests {
         let r = d.read_at(30, 1).await.unwrap();
         assert_eq!(&r[..], &data[30 * BS as usize..31 * BS as usize]);
         assert_eq!(t.read_count(), 4, "warm read costs 0 RTT");
+    }
+
+    /// With the device's seal keys installed, every segment, head and checkpoint
+    /// goes up sealed and padded to a size drawn from its size bucket, so the
+    /// documents do not share the segment size. Ranged reads still fetch only the seal head, the
+    /// tail probe and one record, and a fresh machine recovers from the head.
+    #[tokio::test]
+    async fn sealed_segments_are_padded_and_still_read_ranged_and_recover() {
+        let wire_root = [9u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let t = Arc::new(MockTransport::new());
+        t.install_wire_keys(teagarden_core::wire::device_keys(&wire_root))
+            .unwrap();
+        let mut d = TeaGardenDevice::create(
+            Arc::clone(&t),
+            keys(),
+            [7u8; 16],
+            1024,
+            dir.path(),
+            ranged_config(),
+        )
+        .unwrap();
+        let data: Vec<u8> = (0..128 * BS as usize).map(|i| (i / 7) as u8).collect();
+        d.write_at(0, &data).await.unwrap();
+        d.close().await.unwrap();
+        let head = d.checkpoint().await.unwrap();
+        drop(d);
+
+        let opener = teagarden_core::wire::device_keys(&wire_root);
+        let mut sizes = Vec::new();
+        for id in t.message_ids() {
+            let raw = t.get_raw(id).unwrap();
+            let inner = teagarden_core::wire::open(&opener, &raw)
+                .unwrap_or_else(|| panic!("message {id} is not sealed"));
+            assert!(
+                raw.len() >= inner.len() + 16 * 1024,
+                "message {id} is not padded"
+            );
+            // The size is drawn from the inner size's bucket, not fixed.
+            let (low, high) = teagarden_core::wire::size_bucket(inner.len() as u64);
+            assert!((low..high).contains(&(raw.len() as u64)), "message {id}");
+            sizes.push(raw.len());
+        }
+        assert!(sizes.len() >= 3, "{sizes:?}");
+        sizes.sort_unstable();
+        sizes.dedup();
+        assert!(sizes.len() >= 2, "every document has one size: {sizes:?}");
+
+        let mut d = reopen(&t, &dir, ranged_config());
+        t.reset_counters();
+        let r = d.read_at(0, 1).await.unwrap();
+        assert_eq!(&r[..], &data[..BS as usize]);
+        // Seal head (prefix and inner length), tail probe, one sealed record.
+        let sealed_rec = 8192 + 40;
+        assert_eq!(t.read_count(), 3);
+        assert_eq!(
+            t.bytes_served(),
+            teagarden_core::wire::SEAL_PREFIX_LEN as u64
+                + teagarden_core::wire::LENGTH_FIELD_LEN
+                + 64 * 1024
+                + sealed_rec
+        );
+        let r = d.read_at(10, 1).await.unwrap();
+        assert_eq!(&r[..], &data[10 * BS as usize..11 * BS as usize]);
+        assert_eq!(t.read_count(), 4, "the seal head is read once per document");
+        drop(d);
+
+        let fresh = tempfile::tempdir().unwrap();
+        let mut r = TeaGardenDevice::recover_from_head(
+            Arc::clone(&t),
+            keys(),
+            [7u8; 16],
+            fresh.path(),
+            head,
+            ranged_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.read_at(0, 128).await.unwrap(), data);
+    }
+
+    /// A device written before it had seal keys keeps reading its unsealed
+    /// segments once the keys are installed, and seals what it writes next.
+    #[tokio::test]
+    async fn unsealed_segments_still_read_after_the_device_starts_sealing() {
+        let wire_root = [9u8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, t) = dev(&dir, 1024, ranged_config()).await;
+        let old: Vec<u8> = (0..64 * BS as usize).map(|i| (i / 5) as u8).collect();
+        d.write_at(0, &old).await.unwrap();
+        d.close().await.unwrap();
+        drop(d);
+        let unsealed = t.message_ids();
+        let opener = teagarden_core::wire::device_keys(&wire_root);
+        assert!(unsealed.iter().all(|id| teagarden_core::wire::open(
+            &opener,
+            &t.get_raw(*id).unwrap()
+        )
+        .is_none()));
+
+        t.install_wire_keys(teagarden_core::wire::device_keys(&wire_root))
+            .unwrap();
+        let mut d = reopen(&t, &dir, ranged_config());
+        let r = d.read_at(3, 1).await.unwrap();
+        assert_eq!(&r[..], &old[3 * BS as usize..4 * BS as usize]);
+        let new: Vec<u8> = vec![0x5c; 64 * BS as usize];
+        d.write_at(64, &new).await.unwrap();
+        d.close().await.unwrap();
+        let sealed: Vec<i64> = t
+            .message_ids()
+            .into_iter()
+            .filter(|id| !unsealed.contains(id))
+            .collect();
+        assert!(!sealed.is_empty());
+        for id in sealed {
+            assert!(teagarden_core::wire::open(&opener, &t.get_raw(id).unwrap()).is_some());
+        }
+        drop(d);
+        let mut d = reopen(&t, &dir, ranged_config());
+        assert_eq!(&d.read_at(0, 64).await.unwrap()[..], &old[..]);
+        assert_eq!(&d.read_at(64, 64).await.unwrap()[..], &new[..]);
     }
 
     // TC-INT-5: with promotion disabled, lone random reads NEVER pull the
@@ -5214,7 +5349,7 @@ mod tests {
         assert!(!d.seg_read_hits.contains_key(&1));
     }
 
-    // Codex P3.1 FIX-1: a logical read whose EARLIER piece succeeds but a LATER
+    // Review P3.1 FIX-1: a logical read whose EARLIER piece succeeds but a LATER
     // piece fails must NOT commit the earlier segment's gate charge — the read
     // failed, so repeating it cannot creep that segment toward promotion.
     #[tokio::test]

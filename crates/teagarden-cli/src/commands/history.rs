@@ -23,6 +23,8 @@ type SdoHistoryRecord = (
     u64,
     bool,
     Option<String>,
+    // Held back: it came without a seal after the volume was sealed.
+    bool,
 );
 
 type SdoTopicScan = (
@@ -33,13 +35,22 @@ type SdoTopicScan = (
     std::sync::Arc<dyn teagarden_telegram::client::BlockTransport>,
 );
 
-async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<SdoTopicScan> {
+/// A connection to the volume's topic that opens and seals its documents, and
+/// the authenticated current header with its bytes.
+pub(crate) async fn connect_to_topic(
+    v: &OpenedVolume,
+) -> Result<(
+    std::sync::Arc<dyn teagarden_telegram::client::BlockTransport>,
+    teagarden_core::sdo::HeaderDocument,
+    Vec<u8>,
+)> {
     anyhow::ensure!(
         v.group_id != 0 && v.topic_id != 0,
         "TGFV volume is missing its Telegram topic"
     );
     let transport = history_transport().await?;
-    let (_, header, _) = super::volume::discover_latest_header(
+    super::wire_seal::install_parts(transport.as_ref(), &v.base_dir, &v.hierarchy, v.volume_id)?;
+    let (_, header, wire) = super::volume::discover_latest_header(
         transport.as_ref(),
         v.group_id,
         v.topic_id,
@@ -49,6 +60,15 @@ async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<
     .await?
     .ok_or_else(|| anyhow::anyhow!("no authenticated TGHD header found in Telegram topic"))?;
     super::volume::observe_header_revision(&v.base_dir.join("volume.json"), &header)?;
+    // A restore publishes a new version: spread it like any other write.
+    transport
+        .set_upload_topics(header.topic_set()?)
+        .map_err(|e| anyhow::anyhow!("install the volume's topics: {e}"))?;
+    Ok((transport, header, wire))
+}
+
+async fn scan_tgfvs(v: &OpenedVolume, restore_id: Option<uuid::Uuid>) -> Result<SdoTopicScan> {
+    let (transport, header, _) = connect_to_topic(v).await?;
     scan_tgfvs_with_source(v, transport, header, restore_id).await
 }
 
@@ -66,6 +86,7 @@ async fn history_transport(
             api_hash,
             session_path: utils::session_file_path().to_string_lossy().to_string(),
             channel_ref: None,
+            client_profile: super::utils::client_profile_overrides(),
             ..Default::default()
         },
     );
@@ -77,7 +98,7 @@ async fn history_transport(
     Ok(std::sync::Arc::new(client))
 }
 
-fn history_volumes_dir() -> std::path::PathBuf {
+pub(crate) fn history_volumes_dir() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(dir) = TEST_VOLUMES_DIR.with(|dir| dir.borrow().clone()) {
         return dir;
@@ -111,7 +132,7 @@ fn ensure_legacy_revert_only_in(volumes_dir: &std::path::Path, volume: &str) -> 
     Ok(())
 }
 
-fn emit_history_output(output: &str) {
+pub(crate) fn emit_history_output(output: &str) {
     #[cfg(test)]
     COMMAND_OUTPUT.with(|captured| *captured.borrow_mut() = Some(output.to_owned()));
     print!("{output}");
@@ -161,14 +182,13 @@ fn render_tgfvs_history(
             .collect();
         versions.retain(|(identity, ..)| identities.contains(identity));
     }
-    versions
-        .sort_by_key(|(identity, _, _, _, ms, counter, _, _, _)| (identity.clone(), *ms, *counter));
+    versions.sort_by_key(|(identity, _, _, _, ms, counter, ..)| (identity.clone(), *ms, *counter));
     let mut out = format!(
         "Volume: {}\nStorage: authenticated TGFV topic history\n\n",
         v.display_name
     );
     out.push_str("FILE ID    VERSION UUID                         AUTHOR INSTALLATION                    TIME (UTC)               SIZE    STATE  PATH\n");
-    for (file_id, version_path, version_id, author, ms, counter, size, deleted, _) in
+    for (file_id, version_path, version_id, author, ms, counter, size, deleted, _, held_back) in
         versions.iter()
     {
         out.push_str(&format!(
@@ -178,11 +198,21 @@ fn render_tgfvs_history(
             author,
             format!("{ms}.{counter} ms since Unix epoch"),
             size,
-            if *deleted { "DELETE" } else { "FILE" },
+            match (held_back, deleted) {
+                (true, _) => "HELD",
+                (false, true) => "DELETE",
+                (false, false) => "FILE",
+            },
             version_path
         ));
     }
     out.push_str(&format!("\nTotal: {} TGFV version(s)\n", versions.len()));
+    if versions.iter().any(|version| version.9) {
+        out.push_str(
+            "HELD: a save or deletion from a computer that still runs 1.0.0, which is not the \
+             current version. See `teagarden volume held-back`.\n",
+        );
+    }
     Ok(out)
 }
 
@@ -277,13 +307,14 @@ pub(crate) struct OpenedVolume {
     meta: teagarden_core::crypto::keys::SymmetricKey,
     manifest_key: teagarden_core::crypto::keys::SymmetricKey,
     pub(crate) hierarchy: teagarden_core::crypto::keys::KeyHierarchy,
-    display_name: String,
+    pub(crate) display_name: String,
     current_epoch: u32,
     group_id: i64,
     topic_id: i64,
-    base_dir: std::path::PathBuf,
+    pub(crate) volume_id: uuid::Uuid,
+    pub(crate) base_dir: std::path::PathBuf,
     owner_public_key: Option<String>,
-    is_tgfv: bool,
+    pub(crate) is_tgfv: bool,
     author_device_id: Option<uuid::Uuid>,
     _lock: manager::VolumeLock,
 }
@@ -391,6 +422,7 @@ pub(crate) fn open_for_read(
         current_epoch: result.config.current_epoch,
         group_id: result.config.telegram_group_id,
         topic_id: result.config.telegram_topic_id,
+        volume_id: result.config.volume_id,
         base_dir: result.paths.base_dir,
         owner_public_key: result.config.sdo_owner_public_key.clone(),
         is_tgfv,
@@ -593,6 +625,55 @@ async fn restore_tgfvs_with_source(
         scan_tgfvs_with_source(v, transport.clone(), header, Some(target_id)).await?;
     let (source_metadata, content) =
         restored.context("selected TGFV content was not downloaded")?;
+    anyhow::ensure!(
+        source_metadata.kind == teagarden_core::sdo::SdoKind::File,
+        "only file versions can be restored"
+    );
+    let previous = Some(source_metadata.version_id);
+    let clock = super::volume::make_room_for_file(
+        v,
+        transport.as_ref(),
+        &header,
+        &header_wire,
+        path.trim_start_matches('/'),
+        &source_metadata,
+    )
+    .await?;
+    let metadata = publish_as_new_version(
+        v,
+        transport.as_ref(),
+        &header,
+        &header_wire,
+        source_metadata,
+        &content,
+        path,
+        previous,
+        clock.max(max_clock),
+        now_ms,
+    )
+    .await?;
+    Ok(format!(
+        "Restored {version_prefix} to '{path}' as new TGFV version {} ({} bytes).",
+        metadata.version_id,
+        content.len()
+    ))
+}
+
+/// Publish what `source` holds as a new version at `path`, by this computer. It
+/// follows `previous`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_as_new_version(
+    v: &OpenedVolume,
+    transport: &dyn teagarden_telegram::client::BlockTransport,
+    header: &teagarden_core::sdo::HeaderDocument,
+    header_wire: &[u8],
+    source: teagarden_core::sdo::SdoObjectMetadataV3,
+    content: &[u8],
+    path: &str,
+    previous: Option<uuid::Uuid>,
+    max_clock: (u64, u64),
+    now_ms: u64,
+) -> Result<teagarden_core::sdo::SdoObjectMetadataV3> {
     let author = v
         .author_device_id
         .context("TGFV volume has no author installation identity")?;
@@ -610,14 +691,14 @@ async fn restore_tgfvs_with_source(
         );
     }
     let generation = header.key_generation.unwrap_or(0);
-    let metadata =
-        build_restored_metadata(source_metadata, path, author, generation, max_clock, now_ms)?;
+    let mut metadata = new_version_of(source, path, author, generation, max_clock, now_ms)?;
+    metadata.previous_version_id = previous;
     let wire = teagarden_core::sdo::SdoFileObjectV3::encode_with_signer(
         header.volume_id,
         generation,
         &v.hierarchy.meta,
         metadata.clone(),
-        &content,
+        content,
         Some(&signer),
     )
     .context("encode restored TGFV version")?;
@@ -628,23 +709,19 @@ async fn restore_tgfvs_with_source(
         &v.hierarchy.meta,
     )?;
     anyhow::ensure!(
-        teagarden_core::sdo::object_transition_is_acceptable(&header, &signed.metadata, i64::MAX),
+        teagarden_core::sdo::object_transition_is_acceptable(header, &signed.metadata, i64::MAX),
         "restored save is not authorized by the current volume policy"
     );
-    let wire = teagarden_core::sdo::ObjectEnvelope::seal(&wire, &header_wire, &v.hierarchy)
+    let wire = teagarden_core::sdo::ObjectEnvelope::seal(&wire, header_wire, &v.hierarchy)
         .context("seal restored TGFV with the current credential envelope")?;
     transport
         .upload_file_object(&wire, "teagarden-file-v3.tgf")
         .await
         .context("publish restored bytes as a new TGFV version")?;
-    Ok(format!(
-        "Restored {version_prefix} to '{path}' as new TGFV version {} ({} bytes).",
-        metadata.version_id,
-        content.len()
-    ))
+    Ok(metadata)
 }
 
-fn build_restored_metadata(
+fn new_version_of(
     mut metadata: teagarden_core::sdo::SdoObjectMetadataV3,
     path: &str,
     author: uuid::Uuid,
@@ -652,11 +729,6 @@ fn build_restored_metadata(
     max_clock: (u64, u64),
     now_ms: u64,
 ) -> Result<teagarden_core::sdo::SdoObjectMetadataV3> {
-    use teagarden_core::sdo::SdoKind;
-    anyhow::ensure!(
-        metadata.kind == SdoKind::File,
-        "only file versions can be restored"
-    );
     let previous = metadata.version_id;
     metadata.path = Some(path.trim_start_matches('/').to_owned());
     metadata.version_id = uuid::Uuid::new_v4();
@@ -667,15 +739,8 @@ fn build_restored_metadata(
         .local_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("file version counter overflow"))?;
-    metadata.clock_ms = now_ms.max(max_clock.0);
-    metadata.clock_counter = if now_ms > max_clock.0 {
-        0
-    } else {
-        max_clock
-            .1
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("hybrid clock counter overflow"))?
-    };
+    (metadata.clock_ms, metadata.clock_counter) =
+        teagarden_core::sdo::HybridLogicalClock::new(max_clock.0, max_clock.1).tick(now_ms)?;
     metadata.saved_at_ns = (now_ms as i64).saturating_mul(1_000_000);
     metadata.deleted = false;
     // This is a new author, UUID, path and clock, not an owner migration of
@@ -703,7 +768,7 @@ pub async fn restore_version(
     .await
 }
 
-async fn restore_version_in(
+pub(crate) async fn restore_version_in(
     volumes_dir: &std::path::Path,
     volume: &str,
     path: &str,
@@ -719,6 +784,8 @@ async fn restore_version_in(
         recovery_file,
     )?;
     anyhow::ensure!(v.is_tgfv, "volume restore-version requires a TGFV volume");
+    // It publishes a new version: refuse up front without the wire-seal keys.
+    super::wire_seal::require_local(&v.base_dir, &v.hierarchy.wrapping, v.volume_id)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
@@ -892,20 +959,31 @@ mod tests {
     ) {
         use teagarden_core::sdo::{HeaderDocument, SdoFileObjectV3, SdoKind, SdoObjectMetadataV3};
         let dir = tempfile::tempdir().unwrap();
-        let created = manager::create_volume(
-            Some("history-fixture"),
+        let created = crate::commands::test_volume::create(
+            "history-fixture",
             b"pw",
             dir.path(),
             999_000_000,
             7,
             42,
-            None,
-        )
-        .unwrap();
+        );
         let mut config = created.config.clone();
         config.sdo_author_device_id = Some(uuid::Uuid::from_bytes([0xc1; 16]));
         manager::save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path)
             .unwrap();
+        // A sealed volume: this computer holds wire-seal keys. The fixture's
+        // own documents below are written unsealed, as 1.0.0 left them.
+        super::super::wire_seal::store(
+            &created.paths.base_dir,
+            &created.hierarchy.wrapping,
+            created.config.volume_id,
+            &super::super::wire_seal::SealKeys {
+                volume: [0x5a; 32],
+                password: [0x5b; 32],
+                recovery: None,
+            },
+        )
+        .unwrap();
         let pass = dir.path().join("pw");
         std::fs::write(&pass, "pw").unwrap();
         let opened = open_for_read(
@@ -928,6 +1006,14 @@ mod tests {
         let paths = ["docs/old.txt", "docs/new.txt", "docs/new.txt"];
         let authors = [author_a, author_b, author_b];
         let transport = std::sync::Arc::new(teagarden_telegram::mock::MockTransport::new_unbound());
+        // As `scan_tgfvs` does before any read or upload.
+        assert!(super::super::wire_seal::install_parts(
+            transport.as_ref(),
+            &created.paths.base_dir,
+            &created.hierarchy,
+            created.config.volume_id,
+        )
+        .unwrap());
         let mut header = HeaderDocument::test_fixture();
         header.volume_id = created.config.volume_id;
         header.group_id = 999_000_000;
@@ -1012,6 +1098,15 @@ mod tests {
         header.format = 2;
         header.revision = 2;
         header.owner_public_key = Some(pin.clone());
+        // A sealed volume's header carries the keys members learn on attach.
+        header.wire = super::super::wire_seal::load(
+            &opened.base_dir,
+            &opened.hierarchy.wrapping,
+            header.volume_id,
+        )
+        .unwrap()
+        .map(|keys| keys.to_header(&opened.hierarchy, header.volume_id).unwrap());
+        assert!(header.wire.is_some());
         let generation = u64::from(cfg!(feature = "key-rotation"));
         header.key_generation = Some(generation);
         header.generation_boundary_message_id = (generation > 0).then_some(110);
@@ -1570,6 +1665,7 @@ mod tests {
         assert_eq!(transport.message_count(), count + 1);
         let mut downgrade = header.clone();
         downgrade.format = 1;
+        downgrade.wire = None;
         downgrade.revision += 2;
         downgrade.owner_public_key = None;
         downgrade.key_generation = None;
@@ -1735,7 +1831,8 @@ mod tests {
             "restore must query the recording transport capability"
         );
         assert!(output.contains("Restored"), "{output}");
-        assert_eq!(transport.message_count(), 5);
+        // The file, and the folder `docs`, which this history does not have.
+        assert_eq!(transport.message_count(), 6);
     }
 
     #[tokio::test]
@@ -1790,19 +1887,20 @@ mod tests {
             "restore must initialize Premium capability before uploading"
         );
         assert!(output.contains("Restored"), "{output}");
-        assert!(transport
-            .uploaded_filenames()
-            .contains(&"teagarden-file-v3.tgf".to_string()));
+        assert_eq!(
+            transport.uploaded_labels(),
+            vec!["teagarden-file-v3.tgf".to_string()]
+        );
+        let wire_name = &transport.uploaded_filenames()[0];
+        assert!(uuid::Uuid::parse_str(wire_name).is_ok(), "{wire_name}");
         assert_eq!(transport.message_count(), 5);
         use teagarden_telegram::client::BlockTransport;
         let docs = transport
             .list_topic_documents(999_000_000, 42, None, 100)
             .await
             .unwrap();
-        let restored_doc = docs
-            .iter()
-            .find(|doc| doc.filename == "teagarden-file-v3.tgf")
-            .unwrap();
+        let restored_doc = docs.iter().find(|doc| &doc.filename == wire_name).unwrap();
+        transport.assert_sealed(restored_doc.message_id);
         let restored_wire = transport
             .download_block(restored_doc.message_id)
             .await
@@ -1944,6 +2042,7 @@ mod tests {
             7,
             false,
             Some("aa".into()),
+            false,
         );
         let b = (
             "id1".into(),
@@ -1955,6 +2054,7 @@ mod tests {
             7,
             false,
             Some("bb".into()),
+            false,
         );
         let output = tgfvdiff_summary(&a, &b);
         assert!(output.contains("Content: different"), "{output}");
@@ -1995,7 +2095,7 @@ mod tests {
             content_sha256: hex::encode(teagarden_core::block::srb2::sha256(b"")),
         };
         let previous = metadata.version_id;
-        let restored = build_restored_metadata(
+        let restored = new_version_of(
             metadata.clone(),
             "/renamed/path.txt",
             uuid::Uuid::new_v4(),

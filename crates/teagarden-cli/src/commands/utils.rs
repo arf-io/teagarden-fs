@@ -178,6 +178,13 @@ pub fn session_file_path() -> PathBuf {
         .join("teagarden.session")
 }
 
+/// Client identity overrides from `TEAGARDEN_CLIENT_*` (environment or `.env`).
+/// Every connection passes these, so a login, a mount and an upload all send the
+/// same profile.
+pub fn client_profile_overrides() -> teagarden_telegram::client_profile::ClientProfileOverrides {
+    teagarden_telegram::client_profile::ClientProfileOverrides::from_env()
+}
+
 /// The TeaGarden configuration directory — the ONE place every config file
 /// (`.env`, `teagarden.fstab`, `group.json`, `identity.keypair`, the default session)
 /// is resolved from.
@@ -300,6 +307,13 @@ pub fn telegram_err(e: teagarden_telegram::error::TelegramError) -> anyhow::Erro
 
 /// Convert an API error to an anyhow error with suggestion.
 pub fn api_err(e: teagarden_api::error::ApiError) -> anyhow::Error {
+    let suggestion = e.suggestion();
+    cli_error(e, suggestion)
+}
+
+/// Convert a deadman error to an anyhow error with suggestion.
+#[cfg(feature = "deadman")]
+pub fn deadman_err(e: teagarden_deadman::error::DeadmanError) -> anyhow::Error {
     let suggestion = e.suggestion();
     cli_error(e, suggestion)
 }
@@ -605,6 +619,15 @@ mod tests {
         let err = api_err(api_err_val);
         let msg = format!("{err}");
         assert!(msg.contains("test"));
+        assert!(msg.contains("Suggestion:"));
+    }
+
+    #[cfg(feature = "deadman")]
+    #[test]
+    fn deadman_err_includes_suggestion() {
+        let de = teagarden_deadman::error::DeadmanError::NotArmed;
+        let err = deadman_err(de);
+        let msg = format!("{err}");
         assert!(msg.contains("Suggestion:"));
     }
 

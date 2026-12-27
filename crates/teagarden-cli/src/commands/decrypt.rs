@@ -1,5 +1,6 @@
 //! Offline decryption for downloaded TGFV v2 file objects.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -24,9 +25,13 @@ struct DecodedVersion {
     record: SdoRecord,
     kind: SdoKind,
     unverified: bool,
+    /// It came without a seal after the volume was sealed.
+    held_back: bool,
 }
 
 /// Decrypt one downloaded object or all TGFV objects in a directory.
+/// [`run_with_volume`] without a Telegram group and topic.
+#[cfg(test)]
 pub fn run(
     input: &Path,
     output: Option<&Path>,
@@ -35,6 +40,32 @@ pub fn run(
     only_file_id: Option<Uuid>,
     owner_public_key: Option<&str>,
     include_unverified: bool,
+) -> Result<()> {
+    run_with_volume(
+        input,
+        output,
+        password_file,
+        recovery_file,
+        only_file_id,
+        owner_public_key,
+        include_unverified,
+        None,
+    )
+}
+
+/// Decrypt downloaded or exported file objects. `volume_topic` is the
+/// volume's `GROUP_ID:TOPIC_ID`, which opening sealed documents with a
+/// password needs.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_volume(
+    input: &Path,
+    output: Option<&Path>,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+    only_file_id: Option<Uuid>,
+    owner_public_key: Option<&str>,
+    include_unverified: bool,
+    volume_topic: Option<&str>,
 ) -> Result<()> {
     if password_file.is_some() && recovery_file.is_some() {
         bail!("choose only one of --password-file and --recovery-file");
@@ -51,6 +82,27 @@ pub fn run(
     if input_meta.file_type().is_symlink() {
         bail!("input must not be a symbolic link");
     }
+    let default_output = if input_meta.is_dir() {
+        input.join("decrypted")
+    } else {
+        input
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("decrypted")
+    };
+    let topic = volume_topic.map(parse_group_topic).transpose()?;
+    let staged = super::wire_seal_files::stage(
+        input,
+        input_meta.is_dir(),
+        credential.as_bytes(),
+        is_recovery,
+        topic,
+    )?;
+    let (input, input_meta) = match &staged {
+        Some(staged) => (staged.input.as_path(), fs::symlink_metadata(&staged.input)?),
+        None => (input, input_meta),
+    };
+    let output = Some(output.unwrap_or(default_output.as_path()));
     let (directory, requested_objects) = if input_meta.is_dir() {
         let mut objects = Vec::new();
         for entry in fs::read_dir(input).with_context(|| format!("read {}", input.display()))? {
@@ -125,6 +177,11 @@ pub fn run(
     }
     anyhow::ensure!(!include_unverified || input_meta.is_dir(),
         "--include-unverified requires directory input; a single object already uses forensic recovery");
+    let unsealed = staged
+        .as_ref()
+        .map(|staged| staged.unsealed.clone())
+        .unwrap_or_default();
+    let mut sealed_versions = BTreeSet::new();
     let mut versions = Vec::with_capacity(requested_objects.len());
     let mut refused = Vec::new();
     for object_path in requested_objects {
@@ -250,6 +307,15 @@ pub fn run(
                 object_path.display()
             ),
         };
+        // An export says it of each object. In a folder of documents as they were
+        // downloaded nothing tells their order: see `hold_back_unsealed`.
+        let held_back = provenance.as_ref().is_some_and(|bundle| {
+            let name = object_path.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| bundle.payload["objects"][name]["held_back"] == true)
+        });
+        if provenance.is_none() && !unsealed.contains(&object_path) {
+            sealed_versions.insert(record.version_id);
+        }
         let mut unverified = false;
         if input_meta.is_dir() {
             let (policy, _) = local_header.as_ref().unwrap();
@@ -287,8 +353,12 @@ pub fn run(
                 record,
                 kind,
                 unverified,
+                held_back,
             });
         }
+    }
+    if input_meta.is_dir() && !unsealed.is_empty() && provenance.is_none() {
+        hold_back_unsealed(&mut versions, &sealed_versions);
     }
     if !refused.is_empty() {
         bail!("directory restore refused: {} object(s) cannot be included safely; no files written. {}. Use --include-unverified to recover objects with missing owner provenance, labelled UNVERIFIED; it does not override a proven policy rejection.", refused.len(), refused.join("; "));
@@ -331,10 +401,11 @@ pub fn run(
             } else {
                 ""
             },
-            if version.metadata.deleted {
-                " [deleted]"
-            } else {
-                ""
+            match (version.held_back, version.metadata.deleted) {
+                (true, true) => " [deleted; held back]",
+                (true, false) => " [held back]",
+                (false, true) => " [deleted]",
+                (false, false) => "",
             },
         );
     }
@@ -344,8 +415,30 @@ pub fn run(
 
     // A directory may contain every historical version. Resolve the newest record
     // independently for each path so a rename tombstone only hides the old path.
-    let view = reduce_records(versions.iter().map(|version| version.record.clone()))
-        .context("reduce decrypted file versions")?;
+    // A version of which another copy counts is not held back.
+    let counts: BTreeSet<Uuid> = versions
+        .iter()
+        .filter(|version| !version.held_back)
+        .map(|version| version.record.version_id)
+        .collect();
+    let view = reduce_records(
+        versions
+            .iter()
+            .filter(|version| counts.contains(&version.record.version_id))
+            .map(|version| version.record.clone()),
+    )
+    .context("reduce decrypted file versions")?;
+    let held_back = versions
+        .iter()
+        .filter(|version| !counts.contains(&version.record.version_id))
+        .count();
+    if held_back > 0 && input_meta.is_dir() {
+        eprintln!(
+            "{held_back} version(s) marked \"held back\" are not in the result: a computer that \
+             still ran 1.0.0 sent them after the volume was sealed. Decrypt such an object by \
+             itself to get its content."
+        );
+    }
     let selected: Vec<_> = if input_meta.is_file() {
         let version = versions
             .first()
@@ -387,6 +480,44 @@ pub fn run(
         out_dir.display()
     );
     Ok(())
+}
+
+/// In documents as they were downloaded, without the export's record of their
+/// order, nothing tells whether one without a seal was sent before the volume was
+/// sealed or after it by a computer that still ran 1.0.0. Where a path has a
+/// sealed version, the sealed ones stand; the other paths are recovered as before.
+fn hold_back_unsealed(versions: &mut [DecodedVersion], sealed: &BTreeSet<Uuid>) {
+    let with_a_seal: BTreeSet<String> = versions
+        .iter()
+        .filter(|version| sealed.contains(&version.record.version_id))
+        .map(|version| version.record.path.clone())
+        .collect();
+    let mut without = 0;
+    for version in versions {
+        if version.kind == SdoKind::Device || sealed.contains(&version.record.version_id) {
+            continue;
+        }
+        without += 1;
+        version.held_back = with_a_seal.contains(&version.record.path);
+    }
+    if without > 0 {
+        eprintln!(
+            "{without} file object(s) here have no seal. If a computer still ran 1.0.0 after the \
+             volume was sealed, its changes cannot be told from older ones in this folder; \
+             `teagarden volume export` records which they are."
+        );
+    }
+}
+
+/// Parse `GROUP_ID:TOPIC_ID`.
+fn parse_group_topic(value: &str) -> Result<(i64, i64)> {
+    let (group, topic) = value
+        .split_once(':')
+        .context("--volume takes the Telegram group and topic as GROUP_ID:TOPIC_ID")?;
+    Ok((
+        group.trim().parse().context("invalid Telegram group id")?,
+        topic.trim().parse().context("invalid Telegram topic id")?,
+    ))
 }
 
 fn has_magic(path: &Path, magic: &[u8; 4]) -> Result<bool> {
@@ -1372,6 +1503,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         fs::write(
             input.join("teagarden-header-v1.tgh"),
@@ -1606,6 +1740,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         assert_eq!(
             derive_header_hierarchy(&password_header, exported_root.as_bytes(), true)
@@ -1666,6 +1803,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         assert_eq!(
             derive_header_hierarchy(&protected_header, b"protected-password", false)

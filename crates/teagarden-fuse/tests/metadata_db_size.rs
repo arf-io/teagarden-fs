@@ -2,11 +2,15 @@
 //! uploads) grows per file, measured through a real FUSE mount in the
 //! production configuration: journal on, upload queue on, block integrity on.
 //!
-//! 10,000 small files are written with ordinary syscalls, the filesystem is
+//! 500 small files are written with ordinary syscalls, the filesystem is
 //! unmounted cleanly, and the size of `metadata.db` is divided by the file
-//! count. The figure is printed (it is what docs/USER_GUIDE.md quotes) and
-//! bounded, so a schema change that bloats the DB per file fails here. It also
-//! reports how many such files fit under the snapshot upload limit.
+//! count. The figure is printed and bounded, so a schema change that bloats the
+//! DB per file fails here. It also reports how many such files fit under the
+//! snapshot upload limit.
+//!
+//! The figure does not depend on the number of files: 999, 1,008, 979, 977 and 979
+//! bytes per file with 250, 500, 1,000, 2,000 and 4,000 files. With 10,000 this
+//! one test took 26 minutes of every coverage run.
 //!
 //! Requires an unprivileged FUSE mount; SKIPS without one unless
 //! `TEAGARDEN_REQUIRE_FUSE` is set.
@@ -27,7 +31,7 @@ use teagarden_store::schema::logical_tables;
 use teagarden_telegram::client::{BlockTransport, MAX_METADATA_UPLOAD_BYTES};
 use teagarden_telegram::mock::MockTransport;
 
-const FILES: usize = 10_000;
+const FILES: usize = 500;
 const FILE_BYTES: usize = 200;
 
 fn fuse_available() -> bool {
@@ -127,7 +131,7 @@ fn metadata_db_bytes_per_small_file() {
         }
         std::fs::read_dir(&mp).unwrap().count()
     });
-    drop(session); // clean unmount: CryptFs and its DB connection are dropped
+    session.join(); // clean unmount: CryptFs and its DB connection are dropped
     force_unmount(&mp);
     let listed = written.expect("writing the files through the mount");
     assert_eq!(listed, FILES);

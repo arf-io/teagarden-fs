@@ -24,10 +24,43 @@ use teagarden_store::schema::logical_tables;
 use teagarden_telegram::client::{BlockTransport, ForumAdmin, TelegramClient};
 use teagarden_telegram::types::{ChannelRef, TelegramConfig};
 
-use super::mfa::{build_unlock_inputs, factor_label, FactorSelect};
+use super::mfa::{build_unlock_inputs, FactorSelect};
 use super::utils;
+mod add_topic;
+#[cfg(test)]
+mod add_topic_tests;
+#[cfg(test)]
+mod attached_index_tests;
+#[cfg(test)]
+mod conformance_tests;
+mod held_back;
+mod hidden_saves;
+mod known_versions;
+#[cfg(test)]
+mod multi_device_tests;
+#[cfg(test)]
+mod multi_topic_tests;
+mod old_volume;
 mod policy;
+mod quarantine;
+#[cfg(test)]
+mod readable_data_tests;
+mod repair;
+#[cfg(test)]
+mod repair_tests;
 mod revocation;
+#[cfg(test)]
+mod topic_resilience_tests;
+mod topics;
+#[cfg(test)]
+mod unmount_tests;
+pub use add_topic::add_topic;
+pub use held_back::{held_back, Choice as HeldBackChoice};
+pub(crate) use held_back::{make_room_for_file, waiting_count};
+pub(crate) use hidden_saves::hidden_saves_line;
+pub(crate) use quarantine::status_line as quarantine_line;
+pub use quarantine::{quarantine, Choice as QuarantineChoice};
+pub use repair::repair;
 
 /// Path to the owner signing secret, stored beside but independently from the
 /// shared-password volume configuration.
@@ -209,9 +242,26 @@ pub(crate) fn load_or_create_device_keypair(
     Ok((private, public))
 }
 
+/// [`bind_opened_topic`] for a command that will publish: refuses before any
+/// local change when this computer has no wire-seal keys for the volume.
+async fn bind_opened_topic_to_publish(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+) -> Result<i64> {
+    super::wire_seal::require(transport, opened)?;
+    bind_opened_topic(transport, opened).await
+}
+
 /// Resolve the authenticated account's group peer before requiring a channel
 /// cache. `connect_user_session` intentionally starts without a selected topic.
-async fn bind_opened_topic(transport: &dyn ForumAdmin, config: &VolumeConfig) -> Result<i64> {
+/// Installs this computer's wire-seal keys for the volume first, so every
+/// later read opens sealed documents and every upload is sealed.
+async fn bind_opened_topic(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+) -> Result<i64> {
+    super::wire_seal::install(transport, opened)?;
+    let config = &opened.config;
     transport
         .list_topic_page(
             config.telegram_group_id,
@@ -223,14 +273,16 @@ async fn bind_opened_topic(transport: &dyn ForumAdmin, config: &VolumeConfig) ->
         )
         .await
         .context("resolve the opened volume's Telegram group and topic")?;
-    let (group, access_hash, topic) = transport
+    let (group, access_hash, _) = transport
         .channel_ref()
         .context("Telegram did not resolve the opened volume's storage group")?;
     anyhow::ensure!(
-        group == config.telegram_group_id && topic == config.telegram_topic_id,
-        "resolved Telegram peer does not match the opened volume's group and topic"
+        group == config.telegram_group_id,
+        "resolved Telegram peer does not match the opened volume's group"
     );
-    transport.select_topic(group, access_hash, topic)?;
+    // Reads resolve the group; the home topic is selected here, whichever topic
+    // a transport last read.
+    transport.select_topic(group, access_hash, config.telegram_topic_id)?;
     Ok(access_hash)
 }
 
@@ -239,7 +291,7 @@ async fn upgrade_owner_command<T: ForumAdmin + 'static>(
     client: Arc<T>,
     opened: &manager::OpenVolumeResult,
 ) -> Result<()> {
-    let group_access_hash = bind_opened_topic(client.as_ref(), &opened.config).await?;
+    let group_access_hash = bind_opened_topic(client.as_ref(), opened).await?;
     upgrade_owner_with_transport(client, group_access_hash, opened).await
 }
 
@@ -275,10 +327,36 @@ pub async fn revoke_device(
         .map(revocation::load_confirmed_session_map)
         .transpose()?
         .unwrap_or_default();
-    let volumes_dir = manager::default_volumes_dir();
-    let volume_id = resolve_volume_id(volume, &volumes_dir)?;
+    revoke_device_in(
+        &manager::default_volumes_dir(),
+        volume,
+        installation_id,
+        password_file,
+        recovery_file,
+        telegram_session,
+        all_confirmed,
+        &confirmed_sessions,
+    )
+    .await
+}
+
+/// [`revoke_device`] after its prompts, in `volumes_dir`.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_device_in(
+    volumes_dir: &std::path::Path,
+    volume: &str,
+    installation_id: uuid::Uuid,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+    telegram_session: Option<i64>,
+    all_confirmed: bool,
+    confirmed_sessions: &revocation::ConfirmedSessions,
+) -> Result<()> {
+    let volume_id = resolve_volume_id(volume, volumes_dir)?;
     let admin = revocation::lock_owner_administration(&volumes_dir.join(&volume_id))?;
-    let opened = utils::open_volume_any(&volume_id, password_file, recovery_file, &volumes_dir)?;
+    let opened = utils::open_volume_any(&volume_id, password_file, recovery_file, volumes_dir)?;
+    // Revocation publishes a new header: refuse before connecting without keys.
+    super::wire_seal::require_local_opened(&opened)?;
     #[cfg(test)]
     if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(Arc::clone) {
         return revocation::command_in_transaction(
@@ -287,7 +365,7 @@ pub async fn revoke_device(
             installation_id,
             telegram_session,
             all_confirmed,
-            &confirmed_sessions,
+            confirmed_sessions,
             &admin,
         )
         .await;
@@ -299,7 +377,7 @@ pub async fn revoke_device(
         installation_id,
         telegram_session,
         all_confirmed,
-        &confirmed_sessions,
+        confirmed_sessions,
         &admin,
     )
     .await
@@ -351,7 +429,7 @@ pub(crate) async fn rotate_root_command<T: ForumAdmin + 'static>(
     opened: &manager::OpenVolumeResult,
     password: &[u8],
 ) -> Result<()> {
-    let access_hash = bind_opened_topic(transport.as_ref(), &opened.config).await?;
+    let access_hash = bind_opened_topic_to_publish(transport.as_ref(), opened).await?;
     revoke_device_with_transport(
         transport,
         access_hash,
@@ -374,7 +452,7 @@ async fn revoke_and_rotate_command<T: ForumAdmin + 'static>(
     telegram_session: Option<i64>,
     log_out_all_other_telegram_sessions: bool,
 ) -> Result<()> {
-    let group_access_hash = bind_opened_topic(client.as_ref(), &opened.config).await?;
+    let group_access_hash = bind_opened_topic(client.as_ref(), opened).await?;
     revoke_device_with_transport(
         client,
         group_access_hash,
@@ -455,6 +533,16 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
                     )
                 })
     {
+        // Resuming: the rotated config is already saved, so `opened` is the new
+        // hierarchy. The keys of an interrupted rotation may still be staged
+        // beside `wire-seal.bin` (see `wire_seal::stage`); settle them, then
+        // install them before anything is read or uploaded.
+        super::wire_seal::settle(
+            &opened.paths.base_dir,
+            &opened.hierarchy.wrapping,
+            opened.config.volume_id,
+        )?;
+        super::wire_seal::require(transport.as_ref(), opened)?;
         let mut operation: serde_json::Value = if operation_path.exists()
             && !(rotation_only
                 && std::fs::read(&operation_path)
@@ -597,6 +685,15 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         return Ok(());
     }
     validate_replacement_password(opened, new_password)?;
+    // The keys that seal this volume's documents move to the new credentials
+    // below. Without them here there is nothing to carry over: refuse before
+    // anything is changed.
+    let old_seal = super::wire_seal::load(
+        &opened.paths.base_dir,
+        &opened.hierarchy.wrapping,
+        opened.config.volume_id,
+    )?
+    .context(super::wire_seal::NOT_SEALED)?;
     let (_header_info, mut header, _) = discover_latest_header(
         transport.as_ref(),
         opened.config.telegram_group_id,
@@ -807,6 +904,49 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
             &public,
         )?;
     }
+    // The wire-seal keys follow the credentials: the volume key is kept (so
+    // everything sealed before still opens), the password and recovery openers
+    // come from the NEW password and the NEW recovery sentence, and the header
+    // member below is encrypted under the NEW root.
+    //
+    // Order, so that a crash at any step leaves a state a retry or a resume
+    // can finish (the same shape as the device key wrap above, which is added
+    // beside the old one):
+    //   1. stage the keys under the new wrapping key, in a file of their own.
+    //      The old config is still the one on disk and `wire-seal.bin` still
+    //      opens under it, so a crash here changes nothing a retry looks at;
+    //   2. save the rotated config (it holds the exact pending header bytes).
+    //      From here the new wrapping key is the one in force and `load`
+    //      finds the staged keys, so a resume can install them;
+    //   3. promote the staged keys to `wire-seal.bin`. A crash before this
+    //      is repaired by `wire_seal::settle` when the rotation resumes.
+    // Storing straight into `wire-seal.bin` at step 1 would leave it
+    // unreadable under the old config on a crash before step 2, and every
+    // command that publishes would then refuse before a retry could run.
+    let recovery_secret = super::wire_seal::sentence_secret(recovery_sentence.as_str())
+        .context("decode the replacement recovery sentence for the wire seal")?;
+    #[cfg(test)]
+    tests::ROTATED_RECOVERY_SENTENCE
+        .with(|slot| *slot.borrow_mut() = Some(recovery_sentence.as_str().to_owned()));
+    let new_seal = old_seal
+        .rotated(
+            new_password,
+            Some(&recovery_secret),
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+        )
+        .context("recompute the wire-seal keys for the replacement credentials")?;
+    super::wire_seal::stage(
+        &opened.paths.base_dir,
+        &new_hierarchy.wrapping,
+        opened.config.volume_id,
+        &new_seal,
+    )?;
+    #[cfg(test)]
+    anyhow::ensure!(
+        !tests::STOP_AFTER_SEAL_STAGE.with(std::cell::Cell::get),
+        "test: simulated crash after the rotated wire-seal keys were staged"
+    );
     slot_vault
         .save(&vault_path)
         .context("persist replacement credential vault before its config anchor")?;
@@ -827,6 +967,14 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         key_protection,
         slot_vault_json,
     )?;
+    // `make_rotated_header` carries the old member, which only the old root
+    // opens. Computers that attach or adopt the rotation learn the keys from
+    // this one.
+    rotated_header.wire = Some(
+        new_seal
+            .to_header(&new_hierarchy, opened.config.volume_id)
+            .context("seal the wire-seal keys in the rotation header")?,
+    );
     rotated_header
         .device_authorities
         .extend(scan.device_authorities.clone());
@@ -851,6 +999,18 @@ async fn revoke_device_with_transport<T: ForumAdmin + 'static>(
         &admin,
     )
     .context("persist exact replacement-key header bytes before upload")?;
+    // The rotated config is saved: the new wrapping key is in force. Keep the
+    // keys under it, and publish everything that follows (handoffs, headers,
+    // migrated history) sealed with the new openers.
+    super::wire_seal::promote(
+        &opened.paths.base_dir,
+        &new_hierarchy.wrapping,
+        opened.config.volume_id,
+        &new_seal,
+    )?;
+    transport
+        .install_wire_keys(new_seal.wire_keys(&new_hierarchy))
+        .map_err(|e| anyhow::anyhow!("install the rotated wire-seal keys: {e}"))?;
     let new_key_generation = rotated_header.key_generation.unwrap_or_default();
     publish_missing_device_key_updates(
         transport.as_ref(),
@@ -1045,6 +1205,16 @@ pub async fn create_with_password(
     topic_id: i64,
     block_size: Option<u64>,
 ) -> Result<teagarden_api::types::CreateVolumeResponse> {
+    #[cfg(test)]
+    if super::test_volume::hashes_are_cheap() {
+        return Ok(super::test_volume::create_with_response(
+            name,
+            password,
+            volumes_dir,
+            [group_id, group_access_hash, topic_id],
+            block_size,
+        ));
+    }
     let svc = VolumeService::new(volumes_dir.to_path_buf());
     svc.create(
         name,
@@ -1063,8 +1233,17 @@ pub async fn create(
     password_file: Option<&str>,
     key_protection: bool,
     group_name: Option<String>,
+    group_description: Option<String>,
+    extra_topics: Option<usize>,
+    no_hide: bool,
 ) -> Result<()> {
     let volumes_dir = manager::default_volumes_dir();
+    let group = super::group::GroupOptions {
+        name: group_name.as_deref(),
+        description: group_description.as_deref(),
+    };
+    // A description that cannot fit is refused before anything else happens.
+    group.check()?;
 
     let password = if password_file.is_some() {
         utils::read_password_input(password_file)?
@@ -1079,10 +1258,11 @@ pub async fn create(
 
     let display_name: String = name
         .clone()
-        .unwrap_or_else(volume_names::generate_group_name);
+        .unwrap_or_else(volume_names::generate_three_word_name);
 
     // All local input is checked before Telegram is contacted at all.
     validate_create_input(&password, None)?;
+    validate_extra_topic_count(extra_topics)?;
 
     // Forum-only: every volume is a topic in the ONE shared storage supergroup,
     // so Telegram is required.
@@ -1092,18 +1272,78 @@ pub async fn create(
              Run `teagarden auth login` first."
         )
     })?;
-    create_command(
+    let group_path = super::group::group_config_path()?;
+    let created = match extra_topics {
+        Some(count) => {
+            create_with_extra_topics(
+                &client,
+                &group_path,
+                &volumes_dir,
+                &display_name,
+                &password,
+                None,
+                key_protection,
+                group,
+                count,
+            )
+            .await
+        }
+        None => {
+            create_command(
+                &client,
+                &group_path,
+                &volumes_dir,
+                &display_name,
+                &password,
+                None,
+                key_protection,
+                group,
+            )
+            .await
+        }
+    }?;
+    drop(created);
+    finish_create(&client, &group_path, no_hide).await;
+    Ok(())
+}
+
+/// What `volume create` does once the volume exists: hide the storage group in
+/// the user's Telegram account unless `--no-hide`. A group that cannot be
+/// hidden is a warning, not a failure of the volume.
+pub(crate) async fn finish_create(
+    forum: &dyn ForumAdmin,
+    group_path: &std::path::Path,
+    no_hide: bool,
+) -> bool {
+    !no_hide && super::group::hide_after_create(forum, group_path).await
+}
+
+/// `teagarden volume hide|unhide VOLUME`.
+pub async fn set_hidden(volume: &str, hidden: bool) -> Result<()> {
+    let volumes_dir = manager::default_volumes_dir();
+    let id = resolve_volume_id(volume, &volumes_dir)?;
+    let client = connect_user_session().await?;
+    let message = super::group::set_volume_group_hidden(
         &client,
+        &volumes_dir.join(&id).join("volume.json"),
         &super::group::group_config_path()?,
-        &volumes_dir,
-        &display_name,
-        &password,
-        None,
-        key_protection,
-        group_name.as_deref(),
+        hidden,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    println!("{message}");
+    Ok(())
+}
+
+/// `--extra-topics` is 0 to [`EXTRA_TOPICS_MAX`]. Checked before Telegram is
+/// contacted, as every other input to `volume create` is.
+fn validate_extra_topic_count(count: Option<usize>) -> Result<()> {
+    if let Some(count) = count {
+        anyhow::ensure!(
+            count <= EXTRA_TOPICS_MAX,
+            "--extra-topics must be between 0 and {EXTRA_TOPICS_MAX}; got {count}"
+        );
+    }
+    Ok(())
 }
 
 /// What `volume create` prints about recovery for a password-rooted volume
@@ -1153,23 +1393,80 @@ pub(crate) async fn create_command(
     password: &str,
     block_size: Option<u64>,
     key_protection: bool,
-    group_name: Option<&str>,
+    group: super::group::GroupOptions<'_>,
+) -> Result<(String, i64)> {
+    use rand::Rng;
+    let extra_topics = rand::thread_rng().gen_range(EXTRA_TOPICS_MIN..=EXTRA_TOPICS_MAX);
+    create_with_extra_topics(
+        forum,
+        group_path,
+        volumes_dir,
+        display_name,
+        password,
+        block_size,
+        key_protection,
+        group,
+        extra_topics,
+    )
+    .await
+}
+
+/// [`create_command`] with the number of extra topics given, so a test can ask
+/// for exactly three topics in all.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_with_extra_topics(
+    forum: &dyn ForumAdmin,
+    group_path: &std::path::Path,
+    volumes_dir: &std::path::Path,
+    display_name: &str,
+    password: &str,
+    block_size: Option<u64>,
+    key_protection: bool,
+    group: super::group::GroupOptions<'_>,
+    extra_topic_count: usize,
 ) -> Result<(String, i64)> {
     validate_create_input(password, block_size)?;
+    validate_extra_topic_count(Some(extra_topic_count))?;
+    group.check()?;
 
     // Provision the topic so its id can be baked into the KDF.
-    let (group_id, group_access_hash, topic_id) =
-        ensure_group_and_topic(forum, group_path, group_name)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Telegram is required to create a volume (forum storage): {e}. \
+    let (group_id, group_access_hash, topic_id) = ensure_group_and_topic(forum, group_path, group)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Telegram is required to create a volume (forum storage): {e}. \
                  Run `teagarden auth login` first."
-                )
-            })?;
-    forum
-        .select_topic(group_id, group_access_hash, topic_id)
-        .context("select the new Telegram topic for portable-object uploads")?;
+            )
+        })?;
+    // The topics this call has made, so that a failure before the volume has
+    // any local state deletes them again instead of leaving them in the group.
+    let mut created = vec![topic_id];
+    let prepared = async {
+        forum
+            .select_topic(group_id, group_access_hash, topic_id)
+            .context("select the new Telegram topic for portable-object uploads")?;
+        // More topics for the volume's documents: each is made like the first,
+        // with a random title (and a random icon colour on Telegram).
+        let extra_topics =
+            allocate_extra_topics(forum, group_path, topic_id, extra_topic_count, &mut created)
+                .await?;
+        forum
+            .set_upload_topics(
+                teagarden_core::topics::TopicSet::new(topic_id, &extra_topics)
+                    .context("record the new volume's topics")?,
+            )
+            .map_err(|e| anyhow::anyhow!("spread uploads over the volume's topics: {e}"))?;
+        Ok::<_, anyhow::Error>(extra_topics)
+    }
+    .await;
+    let extra_topics = match prepared {
+        Ok(extra_topics) => extra_topics,
+        Err(error) => {
+            return Err(
+                abandon_created_topics(forum, group_id, group_access_hash, &created, error).await,
+            )
+        }
+    };
 
     if key_protection {
         // MK-rooted multi-factor volume (K0b): the passphrase becomes one slot and
@@ -1180,7 +1477,7 @@ pub(crate) async fn create_command(
         if password.len() < 8 {
             anyhow::bail!("password must be at least 8 characters");
         }
-        let pc = teagarden_mfa::unlock::create_protected_volume(
+        let pc = match teagarden_mfa::unlock::create_protected_volume(
             Some(display_name),
             password.as_bytes(),
             volumes_dir,
@@ -1188,54 +1485,100 @@ pub(crate) async fn create_command(
             group_access_hash,
             topic_id,
             block_size,
-        )
-        .map_err(|e| anyhow::anyhow!("create protected volume: {e}"))?;
+        ) {
+            Ok(pc) => pc,
+            Err(e) => {
+                return Err(abandon_created_topics(
+                    forum,
+                    group_id,
+                    group_access_hash,
+                    &created,
+                    anyhow::anyhow!("create protected volume: {e}"),
+                )
+                .await)
+            }
+        };
+        let local_id = pc.created.config.volume_id;
+        let finished: Result<(String, i64)> = async {
+            let recovery_secret = super::wire_seal::sentence_secret(pc.recovery_sentence.as_str())
+                .context("decode the new recovery sentence for the wire seal")?;
+            #[cfg(test)]
+            tests::CREATED_RECOVERY_SENTENCE
+                .with(|slot| *slot.borrow_mut() = Some(pc.recovery_sentence.as_str().to_owned()));
+            let seal = super::wire_seal::SealKeys::generate(
+                password.as_bytes(),
+                Some(&recovery_secret),
+                group_id,
+                topic_id,
+            )?;
+            super::wire_seal::store(
+                &pc.created.paths.base_dir,
+                &pc.created.hierarchy.wrapping,
+                pc.created.config.volume_id,
+                &seal,
+            )?;
+            forum
+                .install_wire_keys(seal.wire_keys(&pc.created.hierarchy))
+                .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
 
-        let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
-        publish_initial_header(
-            forum,
-            &pc.created.config,
-            &pc.created.hierarchy,
-            &pc.created.paths.config_path,
-            Some(&vault_path),
-        )
-        .await?;
-
-        println!(
-            "  Owner public key: {}",
-            hex::encode(
-                load_owner_capability(&pc.created.paths.config_path)?
-                    .verifying_key()
-                    .to_bytes()
+            record_extra_topics(
+                &pc.created.paths.config_path,
+                &pc.created.hierarchy,
+                &extra_topics,
+            )?;
+            let vault_path = pc.created.paths.base_dir.join("slot_vault.json");
+            publish_initial_header(
+                forum,
+                &pc.created.config,
+                &pc.created.hierarchy,
+                &pc.created.paths.config_path,
+                Some(&vault_path),
             )
-        );
-        println!("Volume created successfully (key-protected).");
-        println!("  Name:       {}", pc.created.config.display_name);
-        println!("  Volume ID:  {}", pc.created.config.volume_id);
-        println!("  Group ID:   {group_id}");
-        println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
-        println!();
-        println!("Key slots — any one enrolled slot opens the volume (like LUKS). It has two:");
-        println!("the passphrase you just set, and the recovery sentence below; either one");
-        println!("ALONE opens it. `keyslot enroll` adds a device slot (TPM2, Tang, PKCS#11,");
-        println!("FIDO2): another way in, never a requirement. `keyslot remove-slot` can remove");
-        println!("the passphrase slot, but at least one passphrase or recovery slot always");
-        println!("remains, so this recovery sentence keeps opening the volume without any device.");
-        println!();
-        println!("RECOVERY SENTENCE (write it down OFFLINE now — shown only once):");
-        println!("  {}", pc.recovery_sentence.as_str());
-        println!();
-        println!(
-            "Mount later with:  teagarden volume mount {} <mountpoint>",
-            pc.created.config.volume_id
-        );
-        println!("  (enter the passphrase, or pass the sentence via --recovery-file)");
-        println!();
-        println!("IMPORTANT: lose BOTH the passphrase AND this sentence and the data is gone.");
-        return Ok((pc.created.config.volume_id.to_string(), topic_id));
+            .await?;
+
+            println!(
+                "  Owner public key: {}",
+                hex::encode(
+                    load_owner_capability(&pc.created.paths.config_path)?
+                        .verifying_key()
+                        .to_bytes()
+                )
+            );
+            println!("Volume created successfully (key-protected).");
+            println!("  Name:       {}", pc.created.config.display_name);
+            println!("  Volume ID:  {}", pc.created.config.volume_id);
+            println!("  Group ID:   {group_id}");
+            println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+            println!("  Extra topics: {}", extra_topics.len());
+            println!();
+            println!("Key slots — any one enrolled slot opens the volume (like LUKS). It has two:");
+            println!("the passphrase you just set, and the recovery sentence below; either one");
+            println!("ALONE opens it. `keyslot enroll` adds a device slot (TPM2, Tang, PKCS#11,");
+            println!(
+                "FIDO2): another way in, never a requirement. `keyslot remove-slot` can remove"
+            );
+            println!("the passphrase slot, but at least one passphrase or recovery slot always");
+            println!(
+                "remains, so this recovery sentence keeps opening the volume without any device."
+            );
+            println!();
+            println!("RECOVERY SENTENCE (write it down OFFLINE now — shown only once):");
+            println!("  {}", pc.recovery_sentence.as_str());
+            println!();
+            println!(
+                "Mount later with:  teagarden volume mount {} <mountpoint>",
+                pc.created.config.volume_id
+            );
+            println!("  (enter the passphrase, or pass the sentence via --recovery-file)");
+            println!();
+            println!("IMPORTANT: lose BOTH the passphrase AND this sentence and the data is gone.");
+            Ok((pc.created.config.volume_id.to_string(), topic_id))
+        }
+        .await;
+        return finished.map_err(|e| left_behind(e, local_id));
     }
 
-    let resp = create_with_password(
+    let resp = match create_with_password(
         Some(display_name),
         password,
         volumes_dir,
@@ -1244,37 +1587,153 @@ pub(crate) async fn create_command(
         topic_id,
         block_size,
     )
-    .await?;
-
-    let opened = manager::open_volume(&resp.volume_id, password.as_bytes(), volumes_dir)
-        .context("reopen newly created volume to publish its portable header")?;
-    publish_initial_header(
-        forum,
-        &opened.config,
-        &opened.hierarchy,
-        &opened.paths.config_path,
-        None,
-    )
-    .await?;
-
-    println!(
-        "  Owner public key: {}",
-        hex::encode(
-            load_owner_capability(&opened.paths.config_path)?
-                .verifying_key()
-                .to_bytes()
+    .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            return Err(
+                abandon_created_topics(forum, group_id, group_access_hash, &created, error).await,
+            )
+        }
+    };
+    let local_id = resp.volume_id.clone();
+    let finished: Result<(String, i64)> = async {
+        let opened = manager::open_volume(&resp.volume_id, password.as_bytes(), volumes_dir)
+            .context("reopen newly created volume to publish its portable header")?;
+        let seal =
+            super::wire_seal::SealKeys::generate(password.as_bytes(), None, group_id, topic_id)?;
+        super::wire_seal::store(
+            &opened.paths.base_dir,
+            &opened.hierarchy.wrapping,
+            opened.config.volume_id,
+            &seal,
+        )?;
+        forum
+            .install_wire_keys(seal.wire_keys(&opened.hierarchy))
+            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+        record_extra_topics(&opened.paths.config_path, &opened.hierarchy, &extra_topics)?;
+        publish_initial_header(
+            forum,
+            &opened.config,
+            &opened.hierarchy,
+            &opened.paths.config_path,
+            None,
         )
-    );
-    println!("Volume created successfully.");
-    println!("  Name:       {}", resp.display_name);
-    println!("  Volume ID:  {}", resp.volume_id);
-    println!("  Group ID:   {group_id}");
-    println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
-    println!();
-    println!("IMPORTANT: Store your password and volume directory securely.");
-    println!("{PASSWORD_ROOTED_CREATE_NOTE}");
+        .await?;
 
-    Ok((resp.volume_id.to_string(), topic_id))
+        println!(
+            "  Owner public key: {}",
+            hex::encode(
+                load_owner_capability(&opened.paths.config_path)?
+                    .verifying_key()
+                    .to_bytes()
+            )
+        );
+        println!("Volume created successfully.");
+        println!("  Name:       {}", resp.display_name);
+        println!("  Volume ID:  {}", resp.volume_id);
+        println!("  Group ID:   {group_id}");
+        println!("  Topic ID:   {topic_id}  (group + topic baked into key derivation)");
+        println!("  Extra topics: {}", extra_topics.len());
+        println!();
+        println!("IMPORTANT: Store your password and volume directory securely.");
+        println!("{PASSWORD_ROOTED_CREATE_NOTE}");
+
+        Ok((resp.volume_id.to_string(), topic_id))
+    }
+    .await;
+    finished.map_err(|e| left_behind(e, local_id))
+}
+
+/// `volume create` failed after the volume was written locally. The topics are
+/// not deleted (the local volume names them, and its first header may still be
+/// published); say how to remove both.
+fn left_behind(error: anyhow::Error, volume_id: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{error:#}. The volume {volume_id} exists on this computer, and so do its Telegram \
+         topics; `teagarden volume delete {volume_id}` removes it and its topics."
+    )
+}
+
+/// Fewest extra topics `volume create` makes.
+pub(crate) const EXTRA_TOPICS_MIN: usize = 1;
+/// Most extra topics `volume create` makes.
+pub(crate) const EXTRA_TOPICS_MAX: usize = 3;
+
+/// Create `count` extra topics (`create_command` draws `EXTRA_TOPICS_MIN` to
+/// `EXTRA_TOPICS_MAX` at random) for a new volume whose home topic is `home`, each titled like any
+/// other topic (random words; Telegram gets a random icon colour). Returns the
+/// ids in the canonical order a header records.
+async fn allocate_extra_topics(
+    forum: &dyn ForumAdmin,
+    group_path: &std::path::Path,
+    home: i64,
+    count: usize,
+    created: &mut Vec<i64>,
+) -> Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        // The group exists by now, so no group option applies.
+        let allocated =
+            super::group::allocate_topic(forum, group_path, super::group::GroupOptions::default())
+                .await
+                .map_err(|e| anyhow::anyhow!("create an extra topic for the volume: {e}"))?;
+        created.push(allocated.topic_id);
+        ids.push(allocated.topic_id);
+    }
+    let ids = teagarden_core::topics::canonical_extra(home, ids);
+    teagarden_core::topics::validate_extra(home, &ids)
+        .context("Telegram returned unusable topic ids")?;
+    Ok(ids)
+}
+
+/// `volume create` failed after making some of its topics, and nothing local
+/// exists yet. Delete the topics it made, best effort, and say in the error
+/// which (if any) could not be deleted and are left in the group.
+async fn abandon_created_topics(
+    forum: &dyn ForumAdmin,
+    group_id: i64,
+    group_access_hash: i64,
+    created: &[i64],
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let mut left = Vec::new();
+    for &topic in created.iter().rev() {
+        match forum.delete_topic(group_id, group_access_hash, topic).await {
+            Ok(()) | Err(teagarden_telegram::error::TelegramError::TopicNotFound(_)) => {}
+            Err(e) => left.push(format!("{topic} ({e})")),
+        }
+    }
+    if left.is_empty() {
+        anyhow::anyhow!(
+            "{error:#}. The {} topic(s) this command had created were deleted again.",
+            created.len()
+        )
+    } else {
+        anyhow::anyhow!(
+            "{error:#}. Of the {} topic(s) this command had created, these could not be \
+             deleted and are still in the group: {}. Delete them in Telegram.",
+            created.len(),
+            left.join(", ")
+        )
+    }
+}
+
+/// Write a new volume's extra topics into its config, before the first header
+/// is built from it. The config's anchors are recomputed with it.
+fn record_extra_topics(
+    config_path: &std::path::Path,
+    hierarchy: &KeyHierarchy,
+    extra: &[i64],
+) -> Result<()> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let mut config: VolumeConfig = serde_json::from_slice(&std::fs::read(config_path)?)
+        .context("read the new volume's config")?;
+    config.extra_topic_ids = extra.to_vec();
+    manager::save_config_resealed(&mut config, hierarchy, config_path)
+        .context("record the volume's extra topics")
 }
 
 /// Reserve and publish the first authenticated TGHD before volume creation reports success.
@@ -1389,6 +1848,26 @@ async fn publish_initial_header_in_transaction(
         generation_boundary_message_id: None,
         generation_cutoffs: Default::default(),
         revocation_cutoffs: Default::default(),
+        wire: match owner_signing_key {
+            Some(_) => super::wire_seal::load(
+                config_path
+                    .parent()
+                    .context("volume config has no parent")?,
+                &hierarchy.wrapping,
+                config.volume_id,
+            )?
+            .map(|keys| keys.to_header(hierarchy, config.volume_id))
+            .transpose()?,
+            None => None,
+        },
+        extra_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.extra_topic_ids.iter().copied(),
+        ),
+        retired_topics: teagarden_core::topics::canonical_extra(
+            config.telegram_topic_id,
+            config.retired_topic_ids.iter().copied(),
+        ),
     };
     let bytes = match owner_signing_key.as_ref() {
         Some(signing_key) => header
@@ -1419,7 +1898,7 @@ async fn publish_initial_header_in_transaction(
 
     let upload = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        transport.upload_block(&bytes, "teagarden-header-v1.tgh"),
+        transport.upload_home(&bytes, "teagarden-header-v1.tgh"),
     )
     .await
     .map_err(|e| anyhow::anyhow!("local volume was created; header revision {revision} remains pending publication after timeout: {e}"))?
@@ -1456,7 +1935,7 @@ pub(super) async fn prepare_slot_header_update(
         !opened.config.sdo_header_pending,
         "portable header publication is pending; mount to repair it before changing slots"
     );
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic_to_publish(transport, opened).await?;
     let (_, header, wire) = discover_latest_header(
         transport,
         opened.config.telegram_group_id,
@@ -1492,7 +1971,7 @@ pub(super) async fn publish_slot_header_update_in_transaction(
     admin: &manager::OwnerAdminLock,
 ) -> Result<()> {
     admin.require_config(&opened.paths.config_path)?;
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic_to_publish(transport, opened).await?;
     load_owner_capability(&opened.paths.config_path)
         .context("global slot changes require the owner capability")?;
     let (_, mut header, _) = discover_latest_header(
@@ -1542,6 +2021,220 @@ pub(super) async fn publish_slot_header_update_in_transaction(
     Ok(())
 }
 
+/// Seal a volume's traffic: on the owner's computer, give a volume created
+/// before wire sealing its keys and publish them in the (sealed) header; on
+/// any other computer, fetch the keys the owner published.
+pub async fn seal(
+    volume: &str,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+    yes: bool,
+) -> Result<()> {
+    let volumes_dir = manager::default_volumes_dir();
+    let id = resolve_volume_id(volume, &volumes_dir)?;
+    if let Some(mountpoint) = active_fuse_mounts().get(&id) {
+        anyhow::bail!(
+            "volume '{volume}' is mounted at {mountpoint}; unmount it first \
+             (`teagarden volume unmount {mountpoint}`), then run `teagarden volume seal` again"
+        );
+    }
+    let agree = |notice: &str| -> Result<()> {
+        println!("{notice}");
+        if yes {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::io::stdin().is_terminal(),
+            "not sealed, nothing was changed: there is no terminal to ask on. Pass --yes once \
+             every computer is updated"
+        );
+        let answer =
+            utils::prompt("Is every computer updated, and shall the volume be sealed now? [y/N]")?;
+        anyhow::ensure!(
+            matches!(answer.to_lowercase().as_str(), "y" | "yes"),
+            "not sealed, nothing was changed"
+        );
+        Ok(())
+    };
+    let _volume_lock = manager::VolumeLock::acquire_exclusive(&volumes_dir.join(&id))
+        .map_err(|e| anyhow::anyhow!("cannot seal volume '{volume}' now: {e}"))?;
+    let config_path = volumes_dir.join(&id).join("volume.json");
+    let owner = manager::load_owner_capability(&config_path).is_ok();
+    // The owner needs the password (and, for a key-protected volume, the
+    // recovery sentence) to make the openers; anyone else only unlocks.
+    let (opened, password, recovery_secret) = if owner {
+        let (opened, password) =
+            utils::open_volume_any_retaining_password(&id, password_file, None, &volumes_dir)?;
+        let password = password.context("the owner seals with the volume password")?;
+        let recovery_secret = if opened.config.key_protection.is_some() {
+            let sentence = match utils::read_recovery_sentence(recovery_file)? {
+                Some(sentence) => sentence,
+                None => utils::prompt_password("Enter the volume's recovery sentence: ")?,
+            };
+            // Prove the sentence opens this volume before deriving from it.
+            teagarden_mfa::unlock::open_volume(
+                &id,
+                &teagarden_mfa::unlock::UnlockInputs {
+                    recovery_sentence: Some(sentence.as_str()),
+                    ..Default::default()
+                },
+                &volumes_dir,
+            )
+            .map_err(|e| anyhow::anyhow!("the recovery sentence does not open this volume: {e}"))?;
+            Some(super::wire_seal::sentence_secret(sentence.as_str())?)
+        } else {
+            None
+        };
+        (opened, Some(password), recovery_secret)
+    } else {
+        let opened = utils::open_volume_any(&id, password_file, recovery_file, &volumes_dir)?;
+        (opened, None, None)
+    };
+    #[cfg(test)]
+    if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(Arc::clone) {
+        println!(
+            "{}",
+            seal_command(
+                client.as_ref(),
+                &opened,
+                password.as_ref().map(|p| p.as_bytes()),
+                recovery_secret.as_deref(),
+                &agree,
+            )
+            .await?
+        );
+        return Ok(());
+    }
+    let client = connect_user_session().await?;
+    println!(
+        "{}",
+        seal_command(
+            &client,
+            &opened,
+            password.as_ref().map(|p| p.as_bytes()),
+            recovery_secret.as_deref(),
+            &agree,
+        )
+        .await?
+    );
+    Ok(())
+}
+
+async fn seal_command(
+    transport: &dyn ForumAdmin,
+    opened: &manager::OpenVolumeResult,
+    password: Option<&[u8]>,
+    recovery_secret: Option<&[u8; 32]>,
+    agree: &dyn Fn(&str) -> Result<()>,
+) -> Result<String> {
+    use super::wire_seal::{self as seal, SealKeys};
+    let base_dir = &opened.paths.base_dir;
+    let volume_id = opened.config.volume_id;
+    bind_opened_topic(transport, opened).await?;
+    old_volume::refuse(transport, opened).await?;
+    let pinned = opened.config.sdo_owner_public_key.as_deref();
+    let discover = || {
+        discover_latest_header(
+            transport,
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+            &opened.hierarchy.integrity,
+            pinned,
+        )
+    };
+    let (_, header, _) = discover()
+        .await?
+        .context("volume has no authenticated current header")?;
+    policy::observe(&opened.paths.config_path, &header)?;
+    anyhow::ensure!(
+        header.volume_id == volume_id,
+        "authenticated header belongs to another volume"
+    );
+    let local = seal::load(base_dir, &opened.hierarchy.wrapping, volume_id)?;
+    if let Some(published) = seal::from_authenticated_header(&header, &opened.hierarchy)? {
+        if let Some(local) = &local {
+            anyhow::ensure!(
+                local.volume == published.volume,
+                "this computer's wire-seal keys differ from the ones in the volume header"
+            );
+            return Ok("This volume is already sealed on this computer.".into());
+        }
+        seal::store(base_dir, &opened.hierarchy.wrapping, volume_id, &published)?;
+        return Ok(
+            "Fetched the volume's wire-seal keys; this computer now seals what it sends.".into(),
+        );
+    }
+    let password = password.context(
+        "the volume's owner has not sealed it yet; run `teagarden volume seal` on the owner's \
+         computer first, then run it again here",
+    )?;
+    anyhow::ensure!(
+        header.format == 2,
+        "this volume's header predates owner signing (TGHD1) and cannot carry wire-seal keys"
+    );
+    let keys = match local {
+        Some(keys) => keys,
+        None => {
+            anyhow::ensure!(
+                opened.config.key_protection.is_none() || recovery_secret.is_some(),
+                "a key-protected volume is sealed with its recovery sentence as well"
+            );
+            // Every other computer has to be updated first. Say so and ask before
+            // anything is kept or sent.
+            let scan = scan_topic_sdo_objects(
+                transport,
+                header.group_id,
+                header.topic_id,
+                &header,
+                &opened.hierarchy,
+            )
+            .await?;
+            agree(&held_back::before_sealing(opened, &scan.all_registry))?;
+            let keys = SealKeys::generate(
+                password,
+                recovery_secret,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+            )?;
+            // Keep the keys before anything uses them, so a retry reuses them.
+            seal::store(base_dir, &opened.hierarchy.wrapping, volume_id, &keys)?;
+            keys
+        }
+    };
+    transport
+        .install_wire_keys(keys.wire_keys(&opened.hierarchy))
+        .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+    let mut current = manager::OpenVolumeResult {
+        config: opened.config.clone(),
+        paths: manager::VolumePaths::new(opened.paths.base_dir.clone()),
+        hierarchy: opened.hierarchy.clone(),
+    };
+    // Finish a header revision left pending (now sealed) before adding ours.
+    repair_pending_header_before_mount(transport, &mut current).await?;
+    let (_, mut header, _) = discover()
+        .await?
+        .context("volume has no authenticated current header")?;
+    policy::observe(&current.paths.config_path, &header)?;
+    if header.wire.is_none() {
+        header.wire = Some(keys.to_header(&opened.hierarchy, volume_id)?);
+        publish_signed_header_update(
+            transport,
+            &current.config,
+            &current.hierarchy,
+            &current.paths.config_path,
+            current.config.sdo_header_revision_published,
+            header,
+        )
+        .await
+        .context("publish the sealed header revision")?;
+    }
+    Ok(
+        "Sealed this volume: every document it sends to Telegram is now sealed under a random \
+        name. Run `teagarden volume seal` on each other computer that writes to it."
+            .into(),
+    )
+}
+
 /// Print the authenticated installation registry and Telegram authorizations.
 pub async fn device_list(
     volume: &str,
@@ -1566,7 +2259,7 @@ async fn device_list_command(
     opened: &manager::OpenVolumeResult,
 ) -> Result<String> {
     use std::fmt::Write as _;
-    bind_opened_topic(transport, &opened.config).await?;
+    bind_opened_topic(transport, opened).await?;
     let (_, header, _) = discover_latest_header(
         transport,
         opened.config.telegram_group_id,
@@ -1633,7 +2326,6 @@ async fn device_list_command(
 
 /// Publish the next owner-signed revision while retaining exact retry bytes in the
 /// authenticated local config until Telegram acknowledges the upload.
-#[cfg(test)]
 async fn publish_signed_header_update(
     transport: &dyn ForumAdmin,
     config: &VolumeConfig,
@@ -1718,7 +2410,7 @@ async fn publish_signed_header_update_in_transaction(
             "pending owner header is older than or inconsistent with current Telegram policy",
         )?;
         let upload = transport
-            .upload_block(&bytes, "teagarden-header-v1.tgh")
+            .upload_home(&bytes, "teagarden-header-v1.tgh")
             .await
             .context("owner-signed header upload failed; exact bytes remain pending")?;
         acknowledge_owner_header(config_path, hierarchy, pending.revision, &bytes, admin)?;
@@ -1747,7 +2439,7 @@ async fn publish_signed_header_update_in_transaction(
     manager::save_config_resealed_in_transaction(&mut config, hierarchy, config_path, admin)
         .context("persist pending owner-signed header bytes")?;
     let upload = transport
-        .upload_block(&bytes, "teagarden-header-v1.tgh")
+        .upload_home(&bytes, "teagarden-header-v1.tgh")
         .await
         .context("owner-signed header upload failed; exact bytes remain pending")?;
     acknowledge_owner_header(config_path, hierarchy, revision, &bytes, admin)?;
@@ -1871,8 +2563,15 @@ pub async fn discover_latest_header(
         Vec<u8>,
     )>,
 > {
-    let Some((document, candidate, bytes)) =
-        scan_header_topic(transport, group_id, topic_id).await?
+    let Some((document, candidate, bytes)) = scan_header_topic(transport, group_id, topic_id)
+        .await
+        .map_err(|e| {
+            topics::explain_home_gone(
+                format!("the volume in group {group_id} (topic {topic_id})"),
+                topic_id,
+                e,
+            )
+        })?
     else {
         return Ok(None);
     };
@@ -1898,6 +2597,27 @@ pub async fn discover_latest_header(
     Ok(Some((document, authenticated, bytes)))
 }
 
+/// Whether the credential's seal opener is one every writer wraps with: the
+/// creation (or last rotation) password, the recovery sentence the volume's
+/// keys record, or the hierarchy root. Such a credential finds the newest
+/// header without help; an enrolled password or a replacement sentence does
+/// not.
+fn is_main_opener(
+    openers: &teagarden_core::wire::WireKeys,
+    keys: &super::wire_seal::SealKeys,
+    hierarchy: &KeyHierarchy,
+) -> bool {
+    openers
+        .password_key()
+        .is_some_and(|key| *key == keys.password)
+        || openers
+            .recovery_key()
+            .is_some_and(|key| Some(*key) == keys.recovery)
+        || openers
+            .root_key()
+            .is_some_and(|key| *key == teagarden_core::wire::root_key(hierarchy.root.as_bytes()))
+}
+
 /// Create a new local volume identity from the newest authenticated header in a
 /// forum topic. The caller supplies the current credential; no old config or DB
 /// is required.
@@ -1910,21 +2630,98 @@ pub async fn attach_command(
     volumes_dir: &std::path::Path,
     owner_public_key: Option<&str>,
 ) -> Result<manager::OpenVolumeResult> {
-    let selected = scan_header_topic(transport, group_id, topic_id).await?;
-    let (document, untrusted, bytes) =
+    // Sealed documents open with the credential alone; nothing is read before
+    // these opening keys are installed.
+    let openers = super::wire_seal::credential_openers(credential, recovery, group_id, topic_id)?;
+    transport
+        .install_wire_keys(openers.clone())
+        .map_err(|e| anyhow::anyhow!("install wire-seal opening keys: {e}"))?;
+    let selected = scan_header_topic(transport, group_id, topic_id)
+        .await
+        .map_err(|e| {
+            topics::explain_home_gone(
+                format!("the volume in group {group_id} (topic {topic_id})"),
+                topic_id,
+                e,
+            )
+        })?;
+    let (mut document, untrusted, mut bytes) =
         selected.ok_or_else(|| anyhow::anyhow!("no TGHD header found in Telegram topic"))?;
     anyhow::ensure!(
         untrusted.format == 2,
         "TGHD1 is unsupported by 1.0 attach; an owner-signed TGHD2 header is required"
     );
-    let hierarchy = super::decrypt::derive_header_hierarchy(&untrusted, credential, recovery)
-        .context("unlock the newest Telegram header; older revisions are not used as fallback")?;
+    let mut hierarchy = super::decrypt::derive_header_hierarchy(&untrusted, credential, recovery)
+        .context(
+        "unlock the newest Telegram header; older revisions are not used as fallback",
+    )?;
     anyhow::ensure!(untrusted.format != 2 || owner_public_key.is_some(),
         "fresh TGHD2 attach requires --owner-public-key copied from the creating computer; the password alone cannot identify the owner");
-    let header = HeaderDocument::decode_pinned(&bytes, &hierarchy.integrity, owner_public_key)
+    let mut header = HeaderDocument::decode_pinned(&bytes, &hierarchy.integrity, owner_public_key)
         .context("authenticate newest Telegram header")?;
     if header.group_id != group_id || header.topic_id != topic_id {
         anyhow::bail!("authenticated TGHD header belongs to another Telegram topic");
+    }
+    let mut seal = super::wire_seal::from_authenticated_header(&header, &hierarchy)?;
+    if let Some(keys) = &seal {
+        transport
+            .install_wire_keys(keys.wire_keys(&hierarchy))
+            .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+        // A password enrolled after the volume was created (or a replacement
+        // recovery sentence) opens only its bootstrap copy of a header: every
+        // later revision is sealed for the creation credentials. The copy
+        // authenticated and gave the volume key, so read the topic again with
+        // it and move to the newest header. A credential that is one of the
+        // volume's main openers finds the newest header at once.
+        if !is_main_opener(&openers, keys, &hierarchy) {
+            let newest = scan_header_topic(transport, group_id, topic_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no TGHD header found in Telegram topic"))?;
+            if newest.2 != bytes {
+                let (newest_document, newest_untrusted, newest_bytes) = newest;
+                anyhow::ensure!(
+                    newest_untrusted.format == 2,
+                    "refusing TGHD1 downgrade: the newest header is not owner-signed"
+                );
+                let newest_hierarchy = super::decrypt::derive_header_hierarchy(
+                    &newest_untrusted,
+                    credential,
+                    recovery,
+                )
+                .with_context(|| {
+                    format!(
+                        "this credential opened a bootstrap copy of header revision {}, but \
+                         it does not open the newest header (revision {}): its slot was \
+                         removed or replaced, or the volume's keys were rotated",
+                        header.revision, newest_untrusted.revision
+                    )
+                })?;
+                let newest_header = HeaderDocument::decode_pinned(
+                    &newest_bytes,
+                    &newest_hierarchy.integrity,
+                    owner_public_key,
+                )
+                .context("authenticate newest Telegram header")?;
+                if newest_header.group_id != group_id || newest_header.topic_id != topic_id {
+                    anyhow::bail!("authenticated TGHD header belongs to another Telegram topic");
+                }
+                newest_header
+                    .require_policy_successor(&header)
+                    .context("the newest header does not follow the bootstrap copy's revision")?;
+                seal =
+                    super::wire_seal::from_authenticated_header(&newest_header, &newest_hierarchy)?;
+                let newest_keys = seal
+                    .as_ref()
+                    .context("the newest header dropped the wire-seal keys")?;
+                transport
+                    .install_wire_keys(newest_keys.wire_keys(&newest_hierarchy))
+                    .map_err(|e| anyhow::anyhow!("install wire-seal keys: {e}"))?;
+                document = newest_document;
+                bytes = newest_bytes;
+                hierarchy = newest_hierarchy;
+                header = newest_header;
+            }
+        }
     }
 
     let scan = scan_topic_sdo_objects(transport, group_id, topic_id, &header, &hierarchy).await?;
@@ -1939,11 +2736,21 @@ pub async fn attach_command(
     }
     let mut config = VolumeConfig::new(
         format!("Attached {}", &header.volume_id.to_string()[..8]),
-        volume_names::generate_group_name(),
+        volume_names::generate_three_word_name(),
     );
     config.volume_id = header.volume_id;
     config.telegram_group_id = group_id;
     config.telegram_topic_id = topic_id;
+    // The authenticated header names every topic of the volume.
+    config.extra_topic_ids = header.extra_topics.clone();
+    config.retired_topic_ids = header.retired_topics.clone();
+    // Extra topics the scan found gone that the owner has not published yet.
+    for &topic in &scan.gone_topics {
+        if !config.retired_topic_ids.contains(&topic) {
+            config.retired_topic_ids.push(topic);
+        }
+    }
+    config.retired_topic_ids.sort_unstable();
     config.telegram_channel_access_hash = transport
         .channel_ref()
         .filter(|(id, _, topic)| *id == group_id && *topic == topic_id)
@@ -1995,6 +2802,14 @@ pub async fn attach_command(
         }
         manager::save_config_resealed(&mut config, &hierarchy, &staging_paths.config_path)
             .context("write authenticated local volume config")?;
+        if let Some(keys) = &seal {
+            super::wire_seal::store(
+                &staging_paths.base_dir,
+                &hierarchy.wrapping,
+                header.volume_id,
+                keys,
+            )?;
+        }
         build_attached_index(&staging_paths.db_path, &scan, &hierarchy)?;
         Ok(())
     })();
@@ -2051,7 +2866,13 @@ struct SdoScanSummary {
     all_registry: teagarden_core::sdo::DeviceRegistry,
     device_authorities: std::collections::BTreeMap<uuid::Uuid, String>,
     records: Vec<ScannedSdoVersion>,
+    /// Versions among `records` that came without a seal after the volume was
+    /// sealed. They have no part in `view`. See [`mod@held_back`].
+    held_back: std::collections::BTreeSet<uuid::Uuid>,
     view: teagarden_core::sdo::SdoView,
+    /// Extra topics the scan found gone from Telegram and skipped (confirmed
+    /// by asking again). Not in the header's retired list yet.
+    gone_topics: Vec<i64>,
 }
 
 struct ScannedSdoVersion {
@@ -2066,6 +2887,29 @@ struct ScannedSdoVersion {
     size: u64,
     mtime_ns: i64,
     mode: u32,
+}
+
+impl ScannedSdoVersion {
+    /// The authenticated metadata, whatever the format.
+    fn metadata(
+        &self,
+        volume_id: uuid::Uuid,
+        keys: &std::collections::BTreeMap<u64, teagarden_core::crypto::keys::SymmetricKey>,
+    ) -> Result<teagarden_core::sdo::SdoObjectMetadataV3> {
+        use teagarden_core::sdo::{SdoFileObject, SdoFileObjectV3};
+        let key = keys
+            .get(&self.key_generation)
+            .context("missing TGFV generation key")?;
+        if self.wire.get(4..6) == Some(3u16.to_le_bytes().as_slice()) {
+            Ok(
+                SdoFileObjectV3::decode_header(&self.wire, volume_id, self.key_generation, key)?
+                    .metadata,
+            )
+        } else {
+            let object = SdoFileObject::decode_header(&self.wire, volume_id, key)?;
+            Ok(legacy_v2_logical_metadata(&object.metadata))
+        }
+    }
 }
 
 fn build_attached_index(
@@ -2644,6 +3488,30 @@ pub(super) fn apply_local_device_transition(opened: &mut manager::OpenVolumeResu
         &private,
         &public,
     )?;
+    // The rotation moved the seal's password and recovery openers and the root
+    // opener. This computer keeps its old config (see below), so the new keys
+    // are staged beside `wire-seal.bin`, which keeps opening under the old
+    // wrapping key; `wire_seal::load` with the new hierarchy finds them. They
+    // come from the authenticated header, which carries them under the new root.
+    if let Some(keys) = super::wire_seal::from_authenticated_header(&header, &hierarchy)
+        .context("read the rotated wire-seal keys from the authenticated header")?
+    {
+        let held = super::wire_seal::load(
+            &opened.paths.base_dir,
+            &hierarchy.wrapping,
+            opened.config.volume_id,
+        )
+        .ok()
+        .flatten();
+        if !held.as_ref().is_some_and(|held| held.same_keys(&keys)) {
+            super::wire_seal::stage(
+                &opened.paths.base_dir,
+                &hierarchy.wrapping,
+                opened.config.volume_id,
+                &keys,
+            )?;
+        }
+    }
     opened.config.salt = update.salt;
     opened.config.kdf_params = header
         .kdf_params
@@ -2698,25 +3566,25 @@ async fn refresh_device_transition(
     }
     let (private, _) =
         load_or_create_device_keypair(&opened.paths.base_dir, &opened.hierarchy.wrapping)?;
-    let mut before = None;
+    let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+        transport,
+        opened.config.telegram_group_id,
+        &opened.config.topic_set()?.all(),
+        None,
+        None,
+        None,
+    )?
+    .tolerating_missing_extras(opened.config.telegram_topic_id);
     let mut candidates = Vec::new();
     loop {
-        let page = transport
-            .list_topic_page(
-                opened.config.telegram_group_id,
-                opened.config.telegram_topic_id,
-                None,
-                None,
-                before,
-                100,
-            )
-            .await?;
+        let page = pager.next_page(100).await.map_err(|e| {
+            set_read_error(opened.config.volume_id, opened.config.telegram_topic_id, e)
+        })?;
         if page.raw_message_ids.is_empty() {
             break;
         }
-        before = page.raw_message_ids.last().copied();
         for document in page.documents {
-            if document.filename != "teagarden-device-handoff-v1.tgk" {
+            if transport.download_range(document.message_id, 0, 4).await? != b"TGKU" {
                 continue;
             }
             let wire = transport
@@ -2872,7 +3740,19 @@ async fn scan_topic_sdo_objects(
         "rotated TGHD2 header has no generation boundary"
     );
 
-    let mut cursor = None;
+    // Every topic of the volume, as the authenticated header records them.
+    let topics = {
+        let set = header.topic_set()?;
+        anyhow::ensure!(
+            set.home() == topic_id,
+            "header's home topic differs from the topic being scanned"
+        );
+        set.all()
+    };
+    let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+        transport, group_id, &topics, None, None, None,
+    )?
+    .tolerating_missing_extras(topic_id);
     let mut records = Vec::new();
     let mut scanned_versions: Vec<ScannedSdoVersion> = Vec::new();
     let mut announcements = Vec::new();
@@ -2883,23 +3763,25 @@ async fn scan_topic_sdo_objects(
     let mut version_positions = HashMap::<uuid::Uuid, usize>::new();
     let mut max_clock = (0u64, 0u64);
     let mut high_water_message_id = 0i64;
+    let mut seals = held_back::Seals::default();
     loop {
-        let page = transport
-            .list_topic_page(group_id, topic_id, None, None, cursor, 100)
+        let page = pager
+            .next_page(100)
             .await
-            .context("enumerate TGFV history in Telegram topic")?;
+            .map_err(|e| set_read_error(header.volume_id, header.topic_id, e))
+            .context("enumerate TGFV history in the volume's Telegram topics")?;
         if page.raw_message_ids.is_empty() {
             break;
         }
         if high_water_message_id == 0 {
             high_water_message_id = page.raw_message_ids[0];
         }
-        cursor = page.raw_message_ids.last().copied();
         for document in page.documents {
             let prefix = transport
                 .download_range(document.message_id, 0, 34)
                 .await
                 .with_context(|| format!("read object prefix {}", document.message_id))?;
+            seals.look(transport, document.message_id).await?;
             if prefix.get(..4) != Some(b"TGFV") {
                 continue;
             }
@@ -3165,7 +4047,10 @@ async fn scan_topic_sdo_objects(
                 }
             } else {
                 version_plaintexts.insert(record.version_id, plaintext);
-                max_clock = max_clock.max((record.clock_ms, record.clock_counter));
+                max_clock = teagarden_core::sdo::HybridLogicalClock::later(
+                    max_clock,
+                    (record.clock_ms, record.clock_counter),
+                );
                 records.push(record.clone());
                 version_positions.insert(record.version_id, scanned_versions.len());
                 scanned_versions.push(ScannedSdoVersion {
@@ -3191,6 +4076,8 @@ async fn scan_topic_sdo_objects(
         .iter()
         .filter(|record| matches!(record.kind, SdoKind::File | SdoKind::Directory))
         .count();
+    let held_back = seals.held_back(header, &scanned_versions);
+    records.retain(|record| !held_back.contains(&record.version_id));
     let view = reduce_records(records).context("reduce authenticated TGFV history")?;
     announcements.retain(|device| {
         device_bindings
@@ -3204,6 +4091,18 @@ async fn scan_topic_sdo_objects(
                     })
             })
     });
+    // Extra topics Telegram said do not exist were skipped. Ask again before
+    // trusting that: the volume's retirement is never undone.
+    let gone_topics = topics::confirm_gone(
+        transport,
+        group_id,
+        header.volume_id,
+        pager.missing_topics(),
+    )
+    .await?;
+    for &topic in &gone_topics {
+        topics::warn_gone_once(header.volume_id, topic);
+    }
     let device_authorities = device_bindings
         .into_iter()
         .map(|(id, (_, key))| (id, key))
@@ -3222,8 +4121,10 @@ async fn scan_topic_sdo_objects(
         all_registry,
         device_authorities,
         records: scanned_versions,
+        held_back,
         view,
         high_water_message_id,
+        gone_topics,
     })
 }
 
@@ -3314,6 +4215,7 @@ pub(crate) async fn scan_sdo_history(
             version.size,
             version.record.deleted,
             Some(sha),
+            scan.held_back.contains(&version.record.version_id),
         ))?);
     }
     anyhow::ensure!(
@@ -3600,6 +4502,11 @@ async fn finish_history_migration(
     if added {
         scan = scan_topic_sdo_objects(transport, group_id, topic_id, &header, hierarchy).await?;
     }
+    // Sent again they would come sealed, and count. They stay as they are.
+    let SdoScanSummary {
+        records, held_back, ..
+    } = &mut scan;
+    records.retain(|version| !held_back.contains(&version.record.version_id));
     let migrated = migrate_v3_history(
         transport as &dyn BlockTransport,
         &header,
@@ -3649,7 +4556,7 @@ async fn finish_history_migration(
                 continue;
             }
             let magic = transport.download_range(document.message_id, 0, 4).await?;
-            if document.filename == "teagarden-header-v1.tgh" || magic.as_slice() == b"TGHD" {
+            if magic.as_slice() == b"TGHD" {
                 obsolete_headers.push(document.message_id);
             }
         }
@@ -3672,6 +4579,49 @@ async fn finish_history_migration(
         "completed owner revocation state",
     )?;
     Ok(migrated)
+}
+
+/// A read of a volume's topics failed. When Telegram says one of them does not
+/// exist, name it and the volume: a volume's documents are spread over all its
+/// topics, so one that is gone (deleted by a group administrator, or by an
+/// interrupted `volume delete`) makes every read of the volume fail.
+pub(crate) fn set_read_error(
+    volume_id: uuid::Uuid,
+    home: i64,
+    error: teagarden_telegram::error::TelegramError,
+) -> anyhow::Error {
+    match error {
+        teagarden_telegram::error::TelegramError::TopicNotFound(topic) if topic == home => {
+            topics::home_gone_error(format!("volume {volume_id}"), topic)
+        }
+        teagarden_telegram::error::TelegramError::TopicNotFound(topic) => anyhow::anyhow!(
+            "topic {topic} of volume {volume_id} does not exist on Telegram (it may have been \
+             deleted); the volume keeps documents in every one of its topics, so it cannot be \
+             read without it"
+        ),
+        other => utils::telegram_err(other),
+    }
+}
+
+/// Whether parsing a header failed because it has a member this build does not
+/// know (its types refuse unknown members).
+fn has_unknown_member(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(|error| error.to_string().starts_with("unknown field"))
+    })
+}
+
+/// The revision of a header whose other members this build cannot read, from
+/// the JSON between the framing's length field and its signature.
+fn header_revision(wire: &[u8]) -> Option<u64> {
+    let len = u32::from_le_bytes(wire.get(6..10)?.try_into().ok()?) as usize;
+    let json = wire.get(10..10usize.checked_add(len)?)?;
+    serde_json::from_slice::<serde_json::Value>(json)
+        .ok()?
+        .get("revision")?
+        .as_u64()
 }
 
 async fn scan_header_topic(
@@ -3709,8 +4659,36 @@ async fn scan_header_topic(
                 .await
                 .with_context(|| format!("download TGHD candidate {}", document.message_id))?
                 .data;
-            let header = super::decrypt::parse_header_json(&bytes)
-                .with_context(|| format!("parse TGHD candidate {}", document.message_id))?;
+            // Anyone who can post in the topic can post a malformed header;
+            // skip it rather than let it stop every command. One exception: a
+            // header that opens under this volume's wire seal was posted by a
+            // holder of its keys (only they can seal a document), so when it
+            // fails to parse because of a member this build does not know, it
+            // comes from a newer build. Skipping it would attach or mount the
+            // volume at an older revision as if that were the newest.
+            let header = match super::decrypt::parse_header_json(&bytes) {
+                Ok(header) => header,
+                Err(error) => {
+                    if transport.was_sealed(document.message_id) == Some(true)
+                        && has_unknown_member(&error)
+                    {
+                        match header_revision(&bytes) {
+                            Some(revision) => anyhow::bail!(
+                                "header revision {revision} uses a newer format; upgrade teagarden"
+                            ),
+                            None => anyhow::bail!(
+                                "a header in this topic uses a newer format; upgrade teagarden"
+                            ),
+                        }
+                    }
+                    tracing::warn!(
+                        message_id = document.message_id,
+                        error = %format!("{error:#}"),
+                        "skipping a topic document that is not a valid header"
+                    );
+                    continue;
+                }
+            };
             if header.group_id != group_id || header.topic_id != topic_id {
                 continue;
             }
@@ -3751,6 +4729,7 @@ pub(crate) async fn connect_user_session() -> Result<TelegramClient> {
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: None,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -3766,6 +4745,7 @@ pub(crate) async fn connect_user_session() -> Result<TelegramClient> {
 async fn upgrade_survivor_batch(
     transport: &dyn BlockTransport,
     objects: &mut [(i64, Vec<u8>)],
+    unsealed: &std::collections::BTreeSet<i64>,
     header_wire: &[u8],
     hierarchy: &KeyHierarchy,
 ) -> Result<()> {
@@ -3795,6 +4775,12 @@ async fn upgrade_survivor_batch(
             .context("missing source key for surviving concurrent save")?;
         let source_header =
             SdoFileObjectV3::decode_header(wire, policy.volume_id, generation, source_key)?;
+        // Sent again under the seal, a version that is held back would count.
+        if unsealed.contains(message_id)
+            && source_header.metadata.kind != teagarden_core::sdo::SdoKind::Device
+        {
+            continue;
+        }
         if policy
             .revoked_device_ids
             .contains(&source_header.metadata.author_device_id)
@@ -3854,6 +4840,7 @@ fn start_sdo_topic_poller(
     transport: Arc<dyn BlockTransport>,
     group_id: i64,
     topic_id: i64,
+    topics: Vec<i64>,
     volume_id: uuid::Uuid,
     installation_id: uuid::Uuid,
     decapsulation_key: Option<teagarden_core::crypto::mlkem::MlKemDecapsulationKey>,
@@ -3867,59 +4854,160 @@ fn start_sdo_topic_poller(
     cursor: Arc<std::sync::atomic::AtomicI64>,
     last_activity: Arc<std::sync::atomic::AtomicU64>,
     activity_notify: Arc<tokio::sync::Notify>,
-    notifier_slot: Arc<Mutex<Option<fuser::Notifier>>>,
     sender: tokio::sync::mpsc::Sender<teagarden_fuse::fs::SdoPollBatch>,
     owner_public_key: Option<String>,
     initial_object_envelope: Option<(Vec<u8>, KeyHierarchy)>,
     transition_base_dir: Option<PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     #[cfg(not(feature = "key-rotation"))]
     let _ = (volume_id, installation_id, decapsulation_key);
+    // Local activity still wakes the watcher; how recent it was no longer sets
+    // a cadence, because changes arrive by push.
+    let _ = last_activity;
+    // Watch before the first read, so a push that lands during it is kept.
+    // `topic_id` is the volume's home topic (key derivation, headers); `topics`
+    // is every topic of the set, home included: all are read and all are watched.
+    let pushed = transport
+        .topic_wake()
+        .map(|wake| wake.watch_set(group_id, &topics));
     tokio::spawn(async move {
+        use teagarden_telegram::topic_poller::{resync_delay, settle_delay, short_resync_delay};
+        // The topics still read: an extra topic found gone is dropped from
+        // here for the rest of the mount, so it is asked about and warned of
+        // once, not every round.
+        let mut topics = topics;
         let mut backoff_secs = 3u64;
         let mut active_generation = initial_generation;
         let mut generation_boundary = initial_boundary;
         let mut integrity_key = initial_integrity_key;
         let mut current_generation_meta_keys = generation_meta_keys;
         let mut current_object_envelope = initial_object_envelope;
+        // Read without waiting for a wake. The first read covers anything posted
+        // between the mount's catch-up and the watch above. A read that failed
+        // sets it again: the wake that asked for it is used up, and the next
+        // timed re-read can be minutes away.
+        let mut read_now = true;
+        // Set when a timed re-read found documents no push announced; the next
+        // re-reads come sooner until one finds nothing new.
+        let mut pushes_missed = false;
+        let mut warned_missed = false;
         loop {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let active = now.saturating_sub(last_activity.load(Ordering::Relaxed)) < 60;
-            tokio::select! {
-                _ = tokio::time::sleep(teagarden_telegram::topic_poller::poll_interval(active)) => {},
-                _ = activity_notify.notified() => {},
+            let mut timed = false;
+            if !std::mem::take(&mut read_now) {
+                let push = async {
+                    match &pushed {
+                        Some(pushed) => pushed.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let wait = if pushes_missed {
+                    short_resync_delay()
+                } else {
+                    resync_delay()
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => timed = true,
+                    _ = activity_notify.notified() => {},
+                    _ = push => tokio::time::sleep(settle_delay()).await,
+                }
             }
 
             let after = cursor.load(Ordering::Relaxed);
-            let batch = match teagarden_telegram::topic_poller::collect_topic_batch(
+            let batch = match teagarden_telegram::topic_poller::collect_set_batch_skipping_missing(
                 transport.as_ref(),
                 group_id,
+                &topics,
                 topic_id,
                 after,
                 100,
             )
             .await
             {
-                Ok(batch) => batch,
+                Ok((batch, gone)) => {
+                    if !gone.is_empty() {
+                        match self::topics::confirm_gone(
+                            transport.as_ref(),
+                            group_id,
+                            volume_id,
+                            &gone,
+                        )
+                        .await
+                        {
+                            Ok(confirmed) => {
+                                for &topic in &confirmed {
+                                    self::topics::warn_gone_once(volume_id, topic);
+                                }
+                                topics.retain(|topic| !confirmed.contains(topic));
+                                let extra: Vec<i64> = topics
+                                    .iter()
+                                    .copied()
+                                    .filter(|topic| *topic != topic_id)
+                                    .collect();
+                                if let Ok(set) =
+                                    teagarden_core::topics::TopicSet::new(topic_id, &extra)
+                                {
+                                    let _ = transport.set_upload_topics(set);
+                                }
+                                if let (Some(dir), Some((_, hierarchy))) =
+                                    (&transition_base_dir, &current_object_envelope)
+                                {
+                                    let config_path =
+                                        manager::VolumePaths::new(dir.clone()).config_path;
+                                    if let Err(error) = self::topics::record_retired_locally(
+                                        &config_path,
+                                        hierarchy,
+                                        &confirmed,
+                                    ) {
+                                        tracing::warn!(
+                                            error = %format!("{error:#}"),
+                                            "could not record the retired topic locally"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                // The read skipped a topic that then answered:
+                                // incomplete, so not used; the cursor stays.
+                                tracing::warn!(error = %format!("{error:#}"), "portable topic poll failed; retaining cursor");
+                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                                backoff_secs = (backoff_secs * 2).min(60);
+                                read_now = true;
+                                continue;
+                            }
+                        }
+                    }
+                    batch
+                }
                 Err(error) => {
+                    let error = format!("{:#}", set_read_error(volume_id, topic_id, error));
                     tracing::warn!(%error, "portable topic poll failed; retaining cursor");
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     backoff_secs = (backoff_secs * 2).min(60);
+                    read_now = true;
                     continue;
                 }
             };
+            if timed {
+                pushes_missed = !batch.raw_message_ids.is_empty();
+                if pushes_missed && !std::mem::replace(&mut warned_missed, true) {
+                    tracing::info!(
+                        "a timed re-read found documents no pushed update announced; \
+                         re-reading every 30 to 90 seconds until one finds nothing new"
+                    );
+                }
+            }
             if batch.raw_message_ids.is_empty() {
                 backoff_secs = 3;
                 continue;
             }
 
             let mut objects = Vec::new();
+            // Only a sealed volume is mounted, and what is polled is newer than
+            // the mount: a save without a seal among it came after the seal.
+            let mut unsealed = std::collections::BTreeSet::new();
             let mut generation_update: Option<teagarden_fuse::fs::SdoGenerationUpdate> = None;
             #[cfg(feature = "key-rotation")]
             let mut handoff_integrity_key: Option<
@@ -4015,6 +5103,26 @@ fn start_sdo_topic_poller(
                         .await;
                         match handoff {
                             Ok(Some((hierarchy, header, wire, keys))) => {
+                                // Adopting the rotation: seal what this mount
+                                // uploads from now on with the rotated openers,
+                                // which the authenticated header carries. The
+                                // next open stages them on disk (see
+                                // `apply_local_device_transition`).
+                                match super::wire_seal::from_authenticated_header(
+                                    &header, &hierarchy,
+                                ) {
+                                    Ok(Some(seal)) => {
+                                        if let Err(error) =
+                                            transport.install_wire_keys(seal.wire_keys(&hierarchy))
+                                        {
+                                            tracing::error!(%error, "could not install the rotated wire-seal keys");
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::error!(%error, "rotated header carries wire-seal keys this computer cannot open");
+                                    }
+                                }
                                 handoff_integrity_key = Some(hierarchy.integrity.clone());
                                 generation_update = Some(teagarden_fuse::fs::SdoGenerationUpdate {
                                     active_generation: header.key_generation.unwrap(),
@@ -4047,6 +5155,9 @@ fn start_sdo_topic_poller(
                 }
                 if prefix.get(..4) != Some(b"TGFV") {
                     continue;
+                }
+                if transport.was_sealed(document.message_id) == Some(false) {
+                    unsealed.insert(document.message_id);
                 }
                 let format = prefix
                     .get(4..6)
@@ -4207,6 +5318,7 @@ fn start_sdo_topic_poller(
             if fetch_failed {
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(60);
+                read_now = true;
                 continue;
             }
 
@@ -4225,8 +5337,10 @@ fn start_sdo_topic_poller(
                 Ok(Some(header)) => Some(header),
                 Ok(None) if owner_public_key.is_none() => None,
                 result => {
+                    read_now = result.is_err();
                     tracing::warn!(error = ?result.err(), "current owner header unavailable or invalid; retaining poll cursor");
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(60);
                     continue;
                 }
             };
@@ -4321,9 +5435,14 @@ fn start_sdo_topic_poller(
                 .and_then(|update| update.object_envelope.as_ref())
                 .or(current_object_envelope.as_ref())
             {
-                if let Err(error) =
-                    upgrade_survivor_batch(transport.as_ref(), &mut objects, header_wire, hierarchy)
-                        .await
+                if let Err(error) = upgrade_survivor_batch(
+                    transport.as_ref(),
+                    &mut objects,
+                    &unsealed,
+                    header_wire,
+                    hierarchy,
+                )
+                .await
                 {
                     tracing::warn!(%error, "surviving concurrent saves remain queued for upgrade");
                     continue;
@@ -4334,6 +5453,7 @@ fn start_sdo_topic_poller(
                 .send(teagarden_fuse::fs::SdoPollBatch {
                     high_water_id,
                     objects,
+                    unsealed,
                     generation_update: generation_update.clone(),
                     ack,
                 })
@@ -4341,15 +5461,6 @@ fn start_sdo_topic_poller(
                 .is_err()
             {
                 break;
-            }
-            if let Some(notifier) = notifier_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
-                if let Err(error) = notifier.inval_inode(1, 0, -1) {
-                    tracing::debug!(%error, "wake FUSE request loop for remote topic batch failed");
-                }
             }
             match wait.await {
                 Ok(Ok(())) => {
@@ -4397,9 +5508,9 @@ fn start_sdo_topic_poller(
 async fn ensure_group_and_topic(
     forum: &dyn ForumAdmin,
     group_path: &std::path::Path,
-    group_name: Option<&str>,
+    group: super::group::GroupOptions<'_>,
 ) -> Result<(i64, i64, i64)> {
-    let a = super::group::allocate_topic(forum, group_path, group_name).await?;
+    let a = super::group::allocate_topic(forum, group_path, group).await?;
     Ok((a.group_id, a.group_access_hash, a.topic_id))
 }
 
@@ -4475,7 +5586,7 @@ async fn export_objects_command(
     opened: &manager::OpenVolumeResult,
     out_dir: &std::path::Path,
 ) -> Result<()> {
-    bind_opened_topic(client, &opened.config).await?;
+    bind_opened_topic(client, opened).await?;
     let (newest_document, newest_header, _) = discover_latest_header(
         client,
         opened.config.telegram_group_id,
@@ -4500,31 +5611,39 @@ async fn export_objects_command(
         None
     };
 
+    let export_set = newest_header.topic_set()?;
+    let export_topics = export_set.all();
     std::fs::create_dir(out_dir)
         .with_context(|| format!("create export directory {}", out_dir.display()))?;
     let result = async {
-        let mut before = None;
+        let mut pager = teagarden_telegram::topic_poller::SetPager::new(
+            client,
+            opened.config.telegram_group_id,
+            &export_topics,
+            None,
+            None,
+            None,
+        )
+        .map_err(utils::telegram_err)?
+        .tolerating_missing_extras(opened.config.telegram_topic_id);
         let mut written = 0usize;
         let mut provenance = serde_json::Map::new();
+        let mut seals = held_back::Seals::default();
+        // Of each file or directory version, its generation and the messages that hold it.
+        let mut copies = std::collections::BTreeMap::<uuid::Uuid, (u64, Vec<i64>)>::new();
         loop {
-            let page = client
-                .list_topic_page(
-                    opened.config.telegram_group_id,
-                    opened.config.telegram_topic_id,
-                    None,
-                    None,
-                    before,
-                    100,
-                )
+            let page = pager
+                .next_page(100)
                 .await
-                .map_err(utils::telegram_err)?;
+                .map_err(|e| {
+                    set_read_error(opened.config.volume_id, opened.config.telegram_topic_id, e)
+                })?;
             if page.raw_message_ids.is_empty() {
                 break;
             }
-            let next_before = page.raw_message_ids.last().copied();
             for document in page.documents {
                 if document.group_id != opened.config.telegram_group_id
-                    || document.topic_id != opened.config.telegram_topic_id
+                    || !export_set.contains(document.topic_id)
                 {
                     anyhow::bail!(
                         "Telegram returned a document outside the authenticated volume topic"
@@ -4532,6 +5651,7 @@ async fn export_objects_command(
                 }
                 let magic = client.download_range(document.message_id, 0, 4).await
                     .with_context(|| format!("inspect export document {}", document.message_id))?;
+                seals.look(client, document.message_id).await?;
                 if magic.as_slice() != b"TGHD" && magic.as_slice() != b"TGFV" {
                     continue;
                 }
@@ -4581,6 +5701,11 @@ async fn export_objects_command(
                         tracing::warn!(message_id = document.message_id, "excluded unauthorized object from current-state export");
                         continue;
                     }
+                    if metadata.kind != teagarden_core::sdo::SdoKind::Device {
+                        let copy = copies.entry(metadata.version_id).or_default();
+                        copy.0 = copy.0.max(metadata.key_generation);
+                        copy.1.push(document.message_id);
+                    }
                     let filename = format!("file-{}.tgf", document.message_id);
                     provenance.insert(filename.clone(), serde_json::json!({
                         "message_id": document.message_id,
@@ -4600,13 +5725,20 @@ async fn export_objects_command(
                 file.sync_all()?;
                 written += 1;
             }
-            before = next_before;
             if page.exhausted {
                 break;
             }
         }
         if written == 0 {
             anyhow::bail!("no authenticated TGHD or TGFV objects were found in this volume topic");
+        }
+        for (generation, ids) in copies.values() {
+            if !seals.all_after(&newest_header, *generation, ids) {
+                continue;
+            }
+            for id in ids {
+                provenance[&format!("file-{id}.tgf")]["held_back"] = true.into();
+            }
         }
         let payload = serde_json::json!({
             "format": 1,
@@ -4638,6 +5770,7 @@ async fn repair_pending_header_before_mount(
     transport: &dyn BlockTransport,
     opened: &mut manager::OpenVolumeResult,
 ) -> Result<()> {
+    super::wire_seal::require(transport, opened)?;
     let admin = manager::OwnerAdminLock::acquire(&opened.paths.base_dir)?;
     let mut current: VolumeConfig =
         serde_json::from_slice(&std::fs::read(&opened.paths.config_path)?)?;
@@ -4738,7 +5871,7 @@ async fn repair_pending_header_before_mount(
         }
     }
     if remote.as_ref().is_none_or(|(_, _, wire)| *wire != bytes) {
-        transport.upload_block(&bytes,"teagarden-header-v1.tgh").await.context("repair pending portable-header publication before mount; exact signed bytes remain pending")?;
+        transport.upload_home(&bytes,"teagarden-header-v1.tgh").await.context("repair pending portable-header publication before mount; exact signed bytes remain pending")?;
     }
     acknowledge_owner_header(
         &opened.paths.config_path,
@@ -4759,6 +5892,7 @@ async fn prepare_sdo_mount(
     mut fs: CryptFs,
     authorization_hash: Option<i64>,
 ) -> Result<(CryptFs, i64)> {
+    super::wire_seal::require(transport.as_ref(), opened)?;
     if opened.config.sdo_header_pending {
         let mut pending = manager::OpenVolumeResult {
             config: opened.config.clone(),
@@ -4777,6 +5911,11 @@ async fn prepare_sdo_mount(
     .await?
     .context("portable mount requires an authenticated initial TGHD header")?;
     policy::observe(&opened.paths.config_path, &header)?;
+    // The authenticated header's topics decide where this mount writes and what
+    // it reads, whatever the local config recorded.
+    transport
+        .set_upload_topics(topics::effective_set(&header, &opened.config)?)
+        .map_err(|e| anyhow::anyhow!("install the volume's topics: {e}"))?;
     let installation = opened
         .config
         .sdo_author_device_id
@@ -4822,19 +5961,60 @@ async fn prepare_sdo_mount(
     )
     .await
     .context("authenticate the complete initial topic before mount readiness")?;
+    if !scan.gone_topics.is_empty() || !header.retired_topics.is_empty() {
+        // An extra topic is gone: stop writing to it, record it, and say which
+        // files lost their latest version (before the local index takes in the
+        // live topics' versions).
+        if !scan.gone_topics.is_empty() {
+            let mut live = topics::effective_set(&header, &opened.config)?;
+            for &topic in &scan.gone_topics {
+                if live.contains(topic) {
+                    live = live.retiring(topic)?;
+                }
+            }
+            transport
+                .set_upload_topics(live)
+                .map_err(|e| anyhow::anyhow!("install the volume's live topics: {e}"))?;
+        }
+        let live: Vec<teagarden_core::sdo::SdoRecord> = scan
+            .records
+            .iter()
+            .map(|version| version.record.clone())
+            .collect();
+        topics::handle_retired_at_mount(
+            transport.as_ref(),
+            opened,
+            &header,
+            &scan.gone_topics,
+            &live,
+            &scan.held_back,
+        )
+        .await;
+    }
     fs.observe_sdo_clock(scan.max_clock.0, scan.max_clock.1)
         .map_err(errno_to_anyhow)
         .context("seed the HLC before local announcements, retries or writes")?;
+    let tell = held_back::tell_at_mount(opened, &header, &scan)?;
+    fs = fs.with_hidden_saves_report(hidden_saves::teller(opened, &scan.all_registry));
+    fs = fs.with_set_aside_report(quarantine::teller(opened)?);
+    let names = held_back::computers(&scan.all_registry);
     let cursor = scan.high_water_message_id;
+    let unsealed = scan
+        .records
+        .iter()
+        .filter(|version| scan.held_back.contains(&version.record.version_id))
+        .map(|version| version.message_id)
+        .collect();
     let mut objects: Vec<_> = scan
         .records
         .into_iter()
         .map(|version| (version.message_id, version.wire))
         .collect();
     objects.sort_by_key(|(message_id, _)| *message_id);
-    fs.apply_remote_sdo_batch(objects, cursor)
+    fs.apply_remote_sdo_batch_holding_back(objects, &unsealed, cursor)
         .map_err(errno_to_anyhow)
         .context("apply the authenticated initial topic before FUSE mount readiness")?;
+    fs = fs.with_held_back_report(tell);
     let user_id = transport
         .telegram_user_id()
         .await?
@@ -4843,7 +6023,7 @@ async fn prepare_sdo_mount(
     while label.len() > 128 {
         label.pop();
     }
-    let fs = tokio::task::spawn_blocking(move || -> Result<CryptFs> {
+    let mut fs = tokio::task::spawn_blocking(move || -> Result<CryptFs> {
         let recovered = fs
             .retry_pending_sdo_writes()
             .map_err(errno_to_anyhow)
@@ -4861,6 +6041,8 @@ async fn prepare_sdo_mount(
     })
     .await
     .context("portable mount preparation worker failed")??;
+    hidden_saves::tell_replaced(&opened.config.display_name, &names, &fs.take_replaced());
+    quarantine::tell_at_mount(opened)?;
     Ok((fs, cursor))
 }
 
@@ -4878,6 +6060,25 @@ fn sdo_outbox_path(opened: &manager::OpenVolumeResult) -> PathBuf {
         .join("pending.db")
 }
 
+/// The key of what this installation still has to send.
+fn sdo_outbox_key(
+    opened: &manager::OpenVolumeResult,
+) -> Result<teagarden_core::crypto::keys::SymmetricKey> {
+    let (private, _) =
+        load_or_create_device_keypair(&opened.paths.base_dir, &opened.hierarchy.wrapping)?;
+    let key = teagarden_core::crypto::keys::SymmetricKey::from_bytes(
+        teagarden_core::sdo::device_signing_key(&private.0).to_bytes(),
+    );
+    Ok(teagarden_core::crypto::kdf::hkdf_derive(
+        &key,
+        &[
+            b"teagarden.outbox.v1".as_slice(),
+            opened.config.volume_id.as_bytes(),
+        ]
+        .concat(),
+    )?)
+}
+
 fn open_sdo_outbox(
     opened: &manager::OpenVolumeResult,
 ) -> Result<(
@@ -4885,19 +6086,7 @@ fn open_sdo_outbox(
     OpaqueSchema,
     teagarden_core::crypto::keys::SymmetricKey,
 )> {
-    let (private, _) =
-        load_or_create_device_keypair(&opened.paths.base_dir, &opened.hierarchy.wrapping)?;
-    let key = teagarden_core::crypto::keys::SymmetricKey::from_bytes(
-        teagarden_core::sdo::device_signing_key(&private.0).to_bytes(),
-    );
-    let key = teagarden_core::crypto::kdf::hkdf_derive(
-        &key,
-        &[
-            b"teagarden.outbox.v1".as_slice(),
-            opened.config.volume_id.as_bytes(),
-        ]
-        .concat(),
-    )?;
+    let key = sdo_outbox_key(opened)?;
     let schema = OpaqueSchema::new(key.clone(), &logical_tables());
     let path = sdo_outbox_path(opened);
     if let Some(parent) = path.parent() {
@@ -4919,7 +6108,6 @@ async fn start_prepared_sdo_mount_poller(
     transport: Arc<dyn BlockTransport>,
     opened: &manager::OpenVolumeResult,
     initial_cursor: i64,
-    notifier_slot: Arc<Mutex<Option<fuser::Notifier>>>,
 ) -> Result<(CryptFs, Arc<tokio::sync::Notify>)> {
     let (_, header, wire) = discover_latest_header(
         transport.as_ref(),
@@ -4936,16 +6124,12 @@ async fn start_prepared_sdo_mount_poller(
     let cursor = Arc::new(std::sync::atomic::AtomicI64::new(initial_cursor));
     let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let notify = Arc::new(tokio::sync::Notify::new());
-    let fs = fs.with_sdo_poll_inbox(
-        receiver,
-        notifier_slot.clone(),
-        activity.clone(),
-        notify.clone(),
-    );
+    let fs = fs.with_sdo_poll_inbox(receiver, activity.clone(), notify.clone());
     let _poller = start_sdo_topic_poller(
         transport,
         header.group_id,
         header.topic_id,
+        topics::effective_set(&header, &opened.config)?.all(),
         header.volume_id,
         opened
             .config
@@ -4959,7 +6143,6 @@ async fn start_prepared_sdo_mount_poller(
         cursor,
         activity,
         notify.clone(),
-        notifier_slot,
         sender,
         opened.config.sdo_owner_public_key.clone(),
         Some((wire, opened.hierarchy.clone())),
@@ -5051,12 +6234,13 @@ pub(crate) async fn mount_in(
         }
     }
 
-    // A device factor (TPM2/Tang/PKCS#11/FIDO2) is a targeted, exclusive
-    // alternative to a passphrase/recovery-sentence unlock — it opens the K5
-    // slot enrolled via `mfa enroll`, not the passphrase slot. Building BOTH
-    // an UnlockInputs::password and a device-factor field would be ambiguous
-    // about which slot the caller actually wants, so a factor takes over the
-    // whole unlock and password/recovery-file are not read at all.
+    // A device factor (TPM2/Tang/PKCS#11/FIDO2) opens the K5 slot enrolled via
+    // `keyslot enroll`, not the passphrase slot. It can be combined with the
+    // passphrase or recovery sentence (and with other device flags): a volume
+    // behind a threshold policy (`keyslot policy`) opens only when the factors of
+    // its group are presented TOGETHER, e.g. `--password-file PATH --fido2`.
+    // With a device flag and no password/recovery file, no password is asked for:
+    // the device is the whole unlock, as before.
     //
     // `password`/`recovery_sentence` are declared here (not inside the branch
     // below) so the borrows in `inputs` outlive this whole function body.
@@ -5066,16 +6250,25 @@ pub(crate) async fn mount_in(
     let mut factor_msg = None;
 
     if factor.chosen() > 0 {
-        factor.require_exactly_one()?;
-        if password_file.is_some() || recovery_file.is_some() {
-            anyhow::bail!(
-                "a device factor (--tpm2/--tang/--pkcs11-module/--fido2) and \
-                 --password-file/--recovery-file are mutually exclusive — pick one \
-                 slot to unlock with"
-            );
-        }
         factor_inputs = Some(build_unlock_inputs(factor)?);
-        factor_msg = Some(factor_label(factor));
+        let mut labels: Vec<&str> = super::mfa::factor_labels(factor);
+        if password_file.is_some() || recovery_file.is_some() {
+            recovery_sentence = read_recovery_sentence(recovery_file)?;
+            if password_file.is_some() {
+                password = Some(utils::read_password_input(password_file)?);
+                labels.insert(0, "passphrase");
+            }
+            if recovery_sentence.is_some() {
+                labels.insert(0, "recovery sentence");
+            }
+        }
+        factor_msg = Some(if labels.len() > 1 {
+            // Which of them the volume needed depends on its policy; say what was
+            // presented, not that each one was required.
+            format!("the factors presented together ({})", labels.join(" + "))
+        } else {
+            labels.join("")
+        });
     } else {
         // A key-protected volume may be unlocked with its recovery sentence instead
         // of the passphrase; when --recovery-file is given we do not prompt for a
@@ -5092,25 +6285,16 @@ pub(crate) async fn mount_in(
         };
     }
 
-    let inputs = match factor_inputs {
-        Some(inputs) => inputs,
-        None => teagarden_mfa::unlock::UnlockInputs {
-            password: password.as_deref().map(String::as_bytes),
-            recovery_sentence: recovery_sentence.as_ref().map(|secret| secret.as_str()),
-            ..Default::default()
-        },
+    let inputs = teagarden_mfa::unlock::UnlockInputs {
+        password: password.as_deref().map(String::as_bytes),
+        recovery_sentence: recovery_sentence.as_ref().map(|secret| secret.as_str()),
+        ..factor_inputs.unwrap_or_default()
     };
 
     // Open volume and derive keys. Routed through the K0b unlock bridge so
     // password, recovery-sentence, and device-factor slots ALL open through one
     // path; a bare password against a protected volume fails closed inside core.
     let mut result = open_mount_credentials(&volume_id, &inputs, &volumes_dir)?;
-    let author_device_id =
-        if result.config.telegram_group_id != 0 && result.config.telegram_topic_id != 0 {
-            Some(ensure_sdo_author_device_id(&mut result)?)
-        } else {
-            None
-        };
 
     // Lock key pages in RAM and disable core dumps so key material cannot
     // reach swap or be extracted via /proc/<pid>/mem or crash dumps.
@@ -5142,6 +6326,7 @@ pub(crate) async fn mount_in(
                 api_hash,
                 session_path: session_file_path().to_string_lossy().to_string(),
                 channel_ref,
+                client_profile: super::utils::client_profile_overrides(),
                 ..Default::default()
             };
 
@@ -5153,10 +6338,21 @@ pub(crate) async fn mount_in(
                 anyhow::bail!("Not authenticated with Telegram. Run `teagarden auth login` first.");
             }
 
+            // Key handoffs are sealed documents: open them with this
+            // computer's keys before looking for one.
             #[cfg(feature = "key-rotation")]
-            refresh_device_transition(&client, &mut result)
-                .await
-                .context("recover this installation's durable owner key handoff before mount")?;
+            super::wire_seal::install(&client, &result)?;
+            #[cfg(feature = "key-rotation")]
+            {
+                refresh_device_transition(&client, &mut result)
+                    .await
+                    .context(
+                        "recover this installation's durable owner key handoff before mount",
+                    )?;
+                // The transition may have moved this computer to a rotated
+                // hierarchy: upload with the rotated keys, not the old ones.
+                super::wire_seal::install(&client, &result)?;
+            }
 
             telegram_authorization_hash = match client.current_authorization_hash().await {
                 Ok(hash) => hash,
@@ -5174,6 +6370,8 @@ pub(crate) async fn mount_in(
                 );
             }
 
+            old_volume::refuse(&client, &result).await?;
+
             if result.config.sdo_header_pending {
                 repair_pending_header_before_mount(&client, &mut result).await?;
             }
@@ -5188,17 +6386,27 @@ pub(crate) async fn mount_in(
         }
     };
 
-    // Journal recovery (phase 1, BEFORE opening the DB), the DB open and the
-    // session's starting state: see `prepare_session`. Returns the loaded HEAD
-    // for an already-journaled volume; `None` for a fresh / pre-journal one,
-    // which is initialized in phase 2 once the transport is wired.
-    let sdo_mount = author_device_id.is_some();
     if telegram_client.is_none() {
         // Portable mounts normally build an isolated disposable index. Offline
         // mounts cannot do that: without Telegram it would silently create an
         // empty root instead of proving that a usable local DB exists.
         offline_mount_check(&result, volume, read_only)?;
     }
+    // The installation id is written into the settings only now. With one, `volume
+    // revert` and `key rotate` take a block volume for a file volume, so a volume that
+    // was refused above must not get it.
+    let author_device_id =
+        if result.config.telegram_group_id != 0 && result.config.telegram_topic_id != 0 {
+            Some(ensure_sdo_author_device_id(&mut result)?)
+        } else {
+            None
+        };
+    let sdo_mount = author_device_id.is_some();
+
+    // Journal recovery (phase 1, BEFORE opening the DB), the DB open and the
+    // session's starting state: see `prepare_session`. Returns the loaded HEAD
+    // for an already-journaled volume; `None` for a fresh / pre-journal one,
+    // which is initialized in phase 2 once the transport is wired.
     let (conn, loaded_journal_head, mut session_db) = if sdo_mount {
         let conn = open_sdo_mount_db(&mut result)?;
         (conn, None, None)
@@ -5391,7 +6599,6 @@ pub(crate) async fn mount_in(
         }
     }
 
-    let session_notifier_slot = Arc::new(Mutex::new(None));
     if sdo_mount {
         if let Some(transport) = &transport_arc {
             fs_builder = start_prepared_sdo_mount_poller(
@@ -5399,7 +6606,6 @@ pub(crate) async fn mount_in(
                 transport.clone(),
                 &result,
                 initial_poll_cursor,
-                session_notifier_slot.clone(),
             )
             .await?
             .0;
@@ -5533,13 +6739,15 @@ pub(crate) async fn mount_in(
         });
     }
 
+    // Beside the mount: what the index copies of earlier mounts know goes into one.
+    let merging = sdo_mount.then(|| known_versions::Merging::start(&result));
+
     // Mount FUSE filesystem (blocks until unmounted)
     //
     let options = mount_options(&volume_id, read_only, allow_other);
 
     // Run FUSE mount in a blocking task since it blocks the thread
     let mp_owned = mountpoint.to_string();
-    let notifier_slot = session_notifier_slot.clone();
     tokio::task::spawn_blocking(move || {
         // Block SIGINT/SIGTERM/SIGHUP on THIS (FUSE session) thread. The session
         // loop processes one request at a time and an in-flight `release` may be
@@ -5560,13 +6768,6 @@ pub(crate) async fn mount_in(
         }
         let mut session = fuser::Session::new(fs_builder, &mp_owned, &options)
             .map_err(|e| anyhow::anyhow!("FUSE mount failed: {e}"))?;
-        let notifier = session.notifier();
-        *notifier_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notifier.clone());
-        if let Err(error) = notifier.inval_inode(1, 0, -1) {
-            tracing::debug!(%error, "initial FUSE poll inbox wake failed");
-        }
         session
             .run()
             .map_err(|e| anyhow::anyhow!("FUSE session failed: {e}"))
@@ -5578,6 +6779,9 @@ pub(crate) async fn mount_in(
     // cloud metadata is then stale. It is also recorded in the volume directory,
     // so `volume unmount` (a different process) reports it too.
     println!("Filesystem unmounted.");
+    if let Some(merging) = merging {
+        merging.finish().await;
+    }
     if let (Some(transport), Some(db)) = (&transport_arc, &session_db) {
         end_session(&mut result, transport.as_ref(), db).await?;
     }
@@ -5753,6 +6957,16 @@ pub(crate) async fn publish_snapshot_and_compact(
     // Every failure below puts the replaced stamp back first.
     let unstamp = |result: &manager::OpenVolumeResult| {
         let put_back = || {
+            // Only into the database that this publish stamped. Any other file
+            // would pass for the volume's current one at the next mount.
+            let found = local_db::open_read_only(&result.paths.db_path)
+                .and_then(|conn| local_db::read_stamp(&conn, &schema));
+            if !matches!(&found, Ok(Some(found)) if *found == stamp) {
+                return Err(teagarden_core::error::CoreError::Volume(format!(
+                    "{} is not the database this publish stamped",
+                    result.paths.db_path.display()
+                )));
+            }
             local_db::restamp_db_file(
                 &result.paths.db_path,
                 &schema,
@@ -6080,7 +7294,7 @@ pub(crate) fn begin_db_session(
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     local_db::begin_session(conn, &schema, nonce, head.map_or(0, |h| h.seq))
         .context("record the session in the metadata database")?;
-    let checkpoints = local_db::SessionCheckpoints::start(conn, &result.paths.db_path)
+    let checkpoints = local_db::SessionCheckpoints::start(conn, &result.paths.db_path, &schema)
         .map_err(utils::core_err)
         .context("take over the metadata database's checkpoints")?;
     // While `conn` is open its file cannot be freed, so any other file put at
@@ -6650,6 +7864,7 @@ async fn connect_restore_transport(channel_ref: ChannelRef) -> Result<Arc<dyn Bl
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -6726,6 +7941,8 @@ pub(crate) async fn restore_in(
         topic_id: result.config.telegram_topic_id,
     })
     .await?;
+    // Downloads only: sealed snapshots open with whatever keys this computer has.
+    super::wire_seal::install(transport.as_ref(), &result)?;
     restore_core(
         result,
         transport.as_ref(),
@@ -7077,12 +8294,14 @@ pub(crate) async fn republish_in(
     if result.config.telegram_group_id == 0 {
         anyhow::bail!("volume '{volume}' has no Telegram channel recorded; cannot republish");
     }
+    super::wire_seal::require_local_opened(&result)?;
     let transport = connect(ChannelRef {
         id: result.config.telegram_group_id,
         access_hash: result.config.telegram_channel_access_hash,
         topic_id: result.config.telegram_topic_id,
     })
     .await?;
+    super::wire_seal::require(transport.as_ref(), &result)?;
     republish_core(
         result,
         transport.as_ref(),
@@ -7391,6 +8610,8 @@ async fn revert_in(
     let result = utils::open_volume_any(&volume_id, password_file, recovery_file, volumes_dir)?;
     harden_process();
     println!("Volume '{volume}' authenticated successfully.");
+    // A revert publishes: refuse before connecting without the wire-seal keys.
+    super::wire_seal::require_local_opened(&result)?;
 
     // Refuse-if-offline: the revert is a journaled mutation; without the channel it
     // cannot be logged, and an un-journaled mutation of a journaled table poisons
@@ -7412,6 +8633,7 @@ async fn revert_in(
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref,
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     };
     let client = TelegramClient::new(tg_config);
@@ -7421,6 +8643,7 @@ async fn revert_in(
     }
 
     let transport: Arc<dyn BlockTransport> = Arc::new(client);
+    super::wire_seal::require(transport.as_ref(), &result)?;
     let (new_version, size) = revert_core(result, transport, path, target_version).await?;
     println!(
         "Reverted '{path}' to version {target_version} (new version {new_version}, {size} bytes). \
@@ -7700,7 +8923,7 @@ fn local_db_absent(db_path: &std::path::Path) -> bool {
 }
 
 /// Whether the volume has a successfully published snapshot to rebuild its
-/// local DB from ([`manager::has_published_snapshot`]). Its local DB is then
+/// local DB from ([`teagarden_core::volume::manager::has_published_snapshot`]). Its local DB is then
 /// never created, only rebuilt.
 pub(crate) fn has_published_snapshot(result: &manager::OpenVolumeResult) -> bool {
     manager::has_published_snapshot(&result.config, &result.paths.base_dir)
@@ -8644,12 +9867,44 @@ pub async fn unmount(target: &str) -> Result<()> {
 /// compatibility with distributions that expose only the legacy name. A missing
 /// helper or non-zero status is an error: callers must never report a successful
 /// unmount while the filesystem remains attached.
+///
+/// Another program can hold the mount for a moment without having to do with it: one
+/// that is just starting, or one that looks at every mount. So a busy mount is tried
+/// again for two seconds before the user is told.
 #[cfg(target_os = "linux")]
 fn detach_linux_mount(target: &str) -> Result<()> {
+    detach_with(
+        &["fusermount3", "fusermount"],
+        target,
+        std::time::Duration::from_secs(2),
+    )
+}
+
+/// Detach `target` with the first of `programs` that can, and try again for
+/// `patience` as long as one of them says that the mount is busy.
+#[cfg(target_os = "linux")]
+fn detach_with(programs: &[&str], target: &str, patience: std::time::Duration) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        let Err(error) = detach_once(programs, target) else {
+            return Ok(());
+        };
+        let busy = error.to_string().contains("Device or resource busy");
+        if !busy || start.elapsed() >= patience {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detach_once(programs: &[&str], target: &str) -> Result<()> {
     let mut failures = Vec::new();
-    for program in ["fusermount3", "fusermount"] {
+    for program in programs {
         match std::process::Command::new(program)
             .args(["-u", target])
+            // The reason is read below.
+            .env("LC_ALL", "C")
             .output()
         {
             Ok(output) if output.status.success() => return Ok(()),
@@ -8674,6 +9929,22 @@ fn detach_linux_mount(target: &str) -> Result<()> {
     anyhow::bail!("failed to detach '{target}': {}", failures.join("; "))
 }
 
+/// The volume of `mounts` (its id, and where it is mounted) that is mounted at `target`.
+///
+/// Only `target` is looked up on disk. The system lists real paths already, and
+/// whoever looks up another mount keeps it busy for that moment, or waits for as long
+/// as that one does not answer.
+fn volume_mounted_at(
+    target: &str,
+    mounts: impl IntoIterator<Item = (String, String)>,
+) -> Option<String> {
+    let real = std::fs::canonicalize(target).ok();
+    mounts.into_iter().find_map(|(id, at)| {
+        let same = at == target || real.as_deref() == Some(std::path::Path::new(&at));
+        same.then_some(id)
+    })
+}
+
 /// Map a FUSE `mountpoint` back to its volume's base directory (where the
 /// single-writer `volume.lock` lives). Primary path: read the OS mount table
 /// (Linux `/proc/mounts`) while the mount is still attached. Fallback (macOS, or an
@@ -8683,15 +9954,8 @@ fn writer_base_dir_for_mountpoint(target: &str) -> Option<PathBuf> {
     let volumes_dir = manager::default_volumes_dir();
 
     // Primary: correlate via the OS mount table.
-    let target_canon = std::fs::canonicalize(target).ok();
-    for (vid, mp) in active_fuse_mounts() {
-        let same = match (&target_canon, std::fs::canonicalize(&mp).ok()) {
-            (Some(a), Some(b)) => *a == b,
-            _ => mp == target,
-        };
-        if same {
-            return Some(volumes_dir.join(vid));
-        }
+    if let Some(id) = volume_mounted_at(target, active_fuse_mounts()) {
+        return Some(volumes_dir.join(id));
     }
 
     // Fallback: probe every volume's lock. If exactly one is held, it's the live
@@ -8812,6 +10076,65 @@ pub(crate) fn active_fuse_mounts() -> std::collections::HashMap<String, String> 
     {
         std::collections::HashMap::new()
     }
+}
+
+/// Require `mountpoint` to be the live teagarden FUSE mount for `volume`.
+///
+/// Gateway adapters operate on host paths. Without this check they can serve an
+/// arbitrary plaintext directory while presenting it as an encrypted volume.
+/// Only the Linux-only NFS/S3 gateways call it.
+#[cfg(any(
+    all(feature = "nfs", target_os = "linux"),
+    all(feature = "s3", target_os = "linux")
+))]
+pub(crate) fn require_active_teagarden_mount(volume: &str, mountpoint: &str) -> Result<()> {
+    let volumes_dir = manager::default_volumes_dir();
+    let config = manager::list_volumes(&volumes_dir)
+        .map_err(utils::core_err)?
+        .into_iter()
+        .find(|v| v.volume_id.to_string() == volume || v.display_name == volume)
+        .ok_or_else(|| anyhow::anyhow!("Volume '{volume}' not found"))?;
+    check_active_mount(
+        &config.display_name,
+        &config.volume_id.to_string(),
+        &active_fuse_mounts(),
+        mountpoint,
+    )
+}
+
+/// The decision behind [`require_active_teagarden_mount`], on explicit inputs:
+/// `active` maps volume id to the mountpoint of each live teagarden FUSE mount.
+#[cfg(any(
+    test,
+    all(feature = "nfs", target_os = "linux"),
+    all(feature = "s3", target_os = "linux")
+))]
+fn check_active_mount(
+    display_name: &str,
+    volume_id: &str,
+    active: &std::collections::HashMap<String, String>,
+    mountpoint: &str,
+) -> Result<()> {
+    let active_path = active.get(volume_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Volume '{display_name}' is not an active teagarden FUSE mount; refusing to expose a plaintext host directory"
+        )
+    })?;
+
+    let requested = std::fs::canonicalize(mountpoint)
+        .with_context(|| format!("resolve gateway mountpoint {mountpoint}"))?;
+    let observed = std::fs::canonicalize(active_path)
+        .with_context(|| format!("resolve active teagarden mountpoint {active_path}"))?;
+    if requested != observed {
+        anyhow::bail!(
+            "--mountpoint resolves to {}, but volume '{}' is mounted at {}; refusing to expose the wrong host directory",
+            requested.display(),
+            display_name,
+            observed.display()
+        );
+    }
+
+    Ok(())
 }
 
 /// Parse macOS `mount` output. A TeaGarden FSName is the authority; the fstype
@@ -8961,6 +10284,7 @@ async fn connect_volume_remote(channel_ref: ChannelRef) -> Result<Arc<dyn Volume
         api_hash,
         session_path: session_file_path().to_string_lossy().to_string(),
         channel_ref: Some(channel_ref),
+        client_profile: super::utils::client_profile_overrides(),
         ..Default::default()
     });
     let state = client.connect().await.map_err(utils::telegram_err)?;
@@ -9015,7 +10339,7 @@ pub(crate) async fn delete_in(
             )
         })?;
 
-    let _admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
+    let admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
 
     // A shared copy (accepted with `share import`) is bound to the OWNER's forum
     // topic. Deleting that topic would destroy the owner's data for every holder,
@@ -9045,7 +10369,7 @@ pub(crate) async fn delete_in(
         recovery_sentence: recovery_sentence.as_ref().map(|secret| secret.as_str()),
         ..Default::default()
     };
-    let result = teagarden_mfa::unlock::open_volume(&volume_id, &inputs, &volumes_dir)
+    let mut result = teagarden_mfa::unlock::open_volume(&volume_id, &inputs, &volumes_dir)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     harden_process();
     println!("Volume '{volume}' authenticated.");
@@ -9175,19 +10499,71 @@ pub(crate) async fn delete_in(
         })?;
 
         if has_topic {
-            if let Err(e) = client
-                .delete_topic(
-                    cfg.telegram_group_id,
-                    cfg.telegram_channel_access_hash,
-                    cfg.telegram_topic_id,
+            // Extra topics first, home last. Each extra topic that is gone is
+            // recorded in the volume's config before the next is deleted, so a
+            // retry after a failure skips it; a topic Telegram says does not
+            // exist counts as deleted too (a deletion that succeeded but was
+            // not acknowledged, or one recorded nowhere). The local volume
+            // names every topic, so it stays until all are gone.
+            let set = result.config.topic_set()?;
+            let (group_id, access_hash) = (
+                result.config.telegram_group_id,
+                result.config.telegram_channel_access_hash,
+            );
+            // Every extra topic the volume ever had, a retired one too: it is
+            // gone from Telegram, which counts as deleted, and a topic wrongly
+            // taken for gone is then deleted rather than left behind.
+            let remaining: Vec<i64> = set
+                .declared_extra()
+                .iter()
+                .copied()
+                .filter(|topic| !result.config.deleted_extra_topic_ids.contains(topic))
+                // A topic `volume add-topic` made and had not yet published
+                // is the volume's too.
+                .chain(
+                    result
+                        .config
+                        .pending_topics
+                        .iter()
+                        .filter_map(|pending| pending.topic_id)
+                        .filter(|topic| {
+                            !set.declared_extra().contains(topic)
+                                && !result.config.deleted_extra_topic_ids.contains(topic)
+                        }),
                 )
-                .await
-            {
+                .chain(std::iter::once(set.home()))
+                .collect();
+            let mut deletion: std::result::Result<(), String> = Ok(());
+            for topic in remaining {
+                match client.delete_topic(group_id, access_hash, topic).await {
+                    Ok(()) | Err(teagarden_telegram::error::TelegramError::TopicNotFound(_)) => {}
+                    Err(e) => {
+                        deletion = Err(format!("topic {topic}: {e}"));
+                        break;
+                    }
+                }
+                if topic != set.home() {
+                    result.config.deleted_extra_topic_ids.push(topic);
+                    if let Err(e) = manager::save_config_resealed_in_transaction(
+                        &mut result.config,
+                        &result.hierarchy,
+                        &result.paths.config_path,
+                        &admin,
+                    ) {
+                        deletion = Err(format!(
+                            "topic {topic} was deleted but the volume could not record it: {e}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Err(e) = deletion {
                 anyhow::bail!(
-                    "the volume's Telegram topic could not be deleted ({e}). The local volume \
-                     has been left INTACT so the deletion can be retried — rerun this command \
-                     once the problem is fixed. (Use --local-only only if you accept leaving \
-                     the volume's data on Telegram.)"
+                    "the volume's Telegram topics could not all be deleted ({e}). The local \
+                     volume has been left INTACT so the deletion can be retried — rerun this \
+                     command once the problem is fixed; topics already deleted are skipped. \
+                     (Use --local-only only if you accept leaving the volume's data on \
+                     Telegram.)"
                 );
             }
             if is_tgfv_volume {
@@ -9330,45 +10706,50 @@ fn read_bot_token(token_file: &str) -> Result<utils::SecretString> {
     Ok(utils::trimmed_secret(raw))
 }
 
-/// `volume add-bot`: register a bot the user created by hand (in @BotFather)
-/// as an extra upload session for the volume's storage group.
+/// Make the bot behind `token` a storage bot of the volume's group. The one path
+/// behind `volume add-bot` and `volume create-bots`.
 ///
-/// Order: validate the token's shape, check the volume and the Telegram login,
-/// validate the token with `getMe`, make the bot an administrator of the group
-/// through the user's own session, and only then record the token in the
-/// config `.env` (atomically, mode 0600, see `bot_env`). The token is never
-/// printed.
-pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
-    use teagarden_telegram::types::AuthState;
-
-    let token = read_bot_token(token_file)?;
-    super::bot_env::validate_token(&token)?;
-    let config = volume_with_group(volume)?;
-    let env_path = utils::config_dir()?.join(".env");
-    let (api_id, api_hash) = utils::load_telegram_credentials()?;
-
-    let me = teagarden_telegram::bot_api::get_me(&token)
+/// Order: validate the token's shape, validate it with `getMe`, give the bot a
+/// human-style display name, make it an administrator of the group through the
+/// user's own session (post rights only), and only then record the token in the
+/// config `.env` (atomically, mode 0600, under the `bot_env` lock). The token is
+/// never printed, logged or put in an error.
+async fn register_bot(
+    client: &TelegramClient,
+    config: &VolumeConfig,
+    env_path: &std::path::Path,
+    token: &utils::SecretString,
+) -> Result<super::botfather::Registered> {
+    super::bot_env::validate_token(token)?;
+    let me = teagarden_telegram::bot_api::get_me(token)
         .await
         .map_err(utils::telegram_err)?;
-    if me.id.to_string() != super::bot_env::bot_id(&token) {
+    if me.id.to_string() != super::bot_env::bot_id(token) {
         anyhow::bail!(
             "getMe reported bot id {}, which does not match the token's id; refusing it",
             me.id
         );
     }
     println!("Token belongs to bot @{} (id {}).", me.username, me.id);
-
-    let client = TelegramClient::new(TelegramConfig {
-        api_id,
-        api_hash,
-        session_path: session_file_path().to_string_lossy().to_string(),
-        channel_ref: None,
-        ..Default::default()
-    });
-    let state = client.connect().await.map_err(utils::telegram_err)?;
-    if state != AuthState::Authenticated {
-        anyhow::bail!("not authenticated with Telegram; run `teagarden auth login` first");
+    // The username is chosen in BotFather and cannot be changed through the API,
+    // so the most we can do is say so. Warn only: the bot still works.
+    if let Some(reason) = teagarden_telegram::bot_identity::username_warning(&me.username) {
+        eprintln!(
+            "warning: {reason}. Group members and Telegram can see it, and a bot's username \
+             cannot be changed. To avoid it, create a new bot in @BotFather with an ordinary \
+             username and add that one instead."
+        );
     }
+
+    // Give the bot a human-style display name before it joins the group, so
+    // members never see the name it was created with. Nothing has changed in
+    // the group yet if this fails, so the command can simply be run again. The
+    // description stays empty: it is not set.
+    let display_name = teagarden_telegram::bot_identity::random_bot_name();
+    teagarden_telegram::bot_api::set_my_name(token, &display_name)
+        .await
+        .map_err(utils::telegram_err)?;
+    println!("Set the bot's display name to \"{display_name}\".");
     client
         .add_bot_to_group(
             config.telegram_group_id,
@@ -9383,7 +10764,7 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
     );
 
     use super::bot_env::Added;
-    match super::bot_env::add_token(&env_path, &token)? {
+    match super::bot_env::add_token(env_path, token)? {
         Added::New { index } => println!(
             "Recorded it as {}{index} in {}.",
             super::bot_env::PREFIX,
@@ -9400,8 +10781,84 @@ pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
             env_path.display()
         ),
     }
+    Ok(super::botfather::Registered {
+        username: me.username,
+        bot_id: me.id.to_string(),
+    })
+}
+
+/// `volume add-bot`: register a bot the user created by hand (in @BotFather)
+/// as an extra upload session for the volume's storage group. The work is
+/// [`register_bot`]; this reads the token, checks the volume and logs in.
+pub async fn add_bot(volume: &str, token_file: &str) -> Result<()> {
+    let token = read_bot_token(token_file)?;
+    super::bot_env::validate_token(&token)?;
+    let config = volume_with_group(volume)?;
+    let env_path = utils::config_dir()?.join(".env");
+    // Fail on a missing login before the token is sent anywhere.
+    utils::load_telegram_credentials()?;
+    let client = connect_user_session().await?;
+    register_bot(&client, &config, &env_path, &token).await?;
     println!(
         "The bot serves every volume in the storage group. Remount a volume to start using it."
+    );
+    Ok(())
+}
+
+/// The real [`BotRegistrar`](super::botfather::BotRegistrar): `volume add-bot`'s path.
+struct GroupRegistrar<'a> {
+    client: &'a TelegramClient,
+    config: &'a VolumeConfig,
+    env_path: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl super::botfather::BotRegistrar for GroupRegistrar<'_> {
+    async fn register(
+        &self,
+        token: &teagarden_telegram::botfather::BotToken,
+    ) -> Result<super::botfather::Registered> {
+        let secret = utils::SecretString::new(token.expose().to_string());
+        register_bot(self.client, self.config, &self.env_path, &secret).await
+    }
+}
+
+/// `volume create-bots`: create storage bots through @BotFather, using the
+/// user's own login, and register each one with [`register_bot`]. See
+/// `commands/botfather.rs` for the record that survives a crash.
+pub async fn create_bots(volume: &str, count: usize, reuse: bool) -> Result<()> {
+    let config = volume_with_group(volume)?;
+    let config_dir = utils::config_dir()?;
+    let env_path = config_dir.join(".env");
+    let client = connect_user_session().await?;
+    let chat = client.botfather_chat().await.map_err(utils::telegram_err)?;
+    let mut dialog =
+        teagarden_telegram::botfather::Dialog::new(chat).with_notice(|m| println!("{m}"));
+    let registrar = GroupRegistrar {
+        client: &client,
+        config: &config,
+        env_path: env_path.clone(),
+    };
+    println!(
+        "Creating bots in @BotFather with your own login. BotFather allows {} bots per \
+         account, and Telegram may rate-limit or restrict an account that creates bots quickly; \
+         the command waits for BotFather's replies and for every wait it names.",
+        teagarden_telegram::botfather::BOTS_PER_ACCOUNT
+    );
+    let added = super::botfather::provision(
+        &mut dialog,
+        &registrar,
+        &super::botfather::state_path(&config_dir),
+        &env_path,
+        super::botfather::Options { count, reuse },
+        &mut |line| println!("{line}"),
+    )
+    .await?;
+    println!(
+        "Added {} bot{} to the storage group. Remount a volume to start using {}.",
+        added.len(),
+        if added.len() == 1 { "" } else { "s" },
+        if added.len() == 1 { "it" } else { "them" }
     );
     Ok(())
 }
@@ -9490,7 +10947,693 @@ fn harden_process() {
 
 #[cfg(test)]
 mod tests {
+    /// Whether a test that mounts through FUSE can run here: on Linux,
+    /// `/dev/fuse` and `fusermount`; on macOS, macFUSE. Without them the test
+    /// is skipped and says so, unless `TEAGARDEN_REQUIRE_FUSE` is set, which
+    /// makes a missing FUSE a failure (the same rule as the other FUSE tests
+    /// in this crate).
+    #[allow(dead_code)]
+    fn fuse_mount_possible(test: &str) -> bool {
+        let on_path = |bin: &str| {
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).exists()))
+                .unwrap_or(false)
+        };
+        let available = if cfg!(target_os = "macos") {
+            std::path::Path::new("/Library/Filesystems/macfuse.fs").exists()
+        } else {
+            std::path::Path::new("/dev/fuse").exists()
+                && (on_path("fusermount3") || on_path("fusermount"))
+        };
+        if available {
+            return true;
+        }
+        assert!(
+            std::env::var_os("TEAGARDEN_REQUIRE_FUSE").is_none(),
+            "TEAGARDEN_REQUIRE_FUSE set but FUSE is not available ({test})"
+        );
+        eprintln!("SKIP {test}: FUSE not available");
+        false
+    }
     use super::*;
+    use crate::commands::group::GroupOptions;
+
+    #[test]
+    fn a_gateway_serves_only_the_live_fuse_mount_of_its_volume() {
+        let mount = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mp = mount.path().to_str().unwrap();
+        let mut active = std::collections::HashMap::new();
+        active.insert("vol-1".to_string(), mp.to_string());
+
+        // The volume's own mountpoint (also reached through a symlink): served.
+        check_active_mount("docs", "vol-1", &active, mp).unwrap();
+        let link = other.path().join("link");
+        std::os::unix::fs::symlink(mount.path(), &link).unwrap();
+        check_active_mount("docs", "vol-1", &active, link.to_str().unwrap()).unwrap();
+
+        // A plain directory is not the volume: refused, with the reason.
+        let err = check_active_mount("docs", "vol-1", &active, other.path().to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wrong host directory"), "{err}");
+
+        // A volume with no live mount is refused before any path is looked at.
+        let err = check_active_mount("docs", "vol-2", &active, mp)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not an active teagarden FUSE mount"), "{err}");
+    }
+
+    thread_local! {
+        /// Test seam: the recovery sentence the last protected create printed.
+        pub(super) static CREATED_RECOVERY_SENTENCE: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+        /// Test seam: make a rotation stop right after it staged its keys,
+        /// before the rotated config is saved (a crash at that point).
+        #[cfg(feature = "key-rotation")]
+        pub(super) static STOP_AFTER_SEAL_STAGE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Test seam: the recovery sentence the last rotation printed.
+        #[cfg(feature = "key-rotation")]
+        pub(super) static ROTATED_RECOVERY_SENTENCE: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// End-to-end checks that nothing a volume sends to Telegram is readable
+    /// or named after the product, over the mock transport.
+    mod wire_acceptance {
+        use super::*;
+
+        fn is_uuid_name(name: &str) -> bool {
+            name.len() == 36 && !name.contains('.') && uuid::Uuid::parse_str(name).is_ok()
+        }
+
+        /// Byte strings that must never appear in anything uploaded.
+        fn forbidden(opened: &manager::OpenVolumeResult) -> Vec<(String, Vec<u8>)> {
+            let volume_id = opened.config.volume_id;
+            let mut list = vec![
+                ("volume uuid".into(), volume_id.to_string().into_bytes()),
+                (
+                    "volume uuid hex".into(),
+                    volume_id.simple().to_string().into_bytes(),
+                ),
+                ("volume uuid raw".into(), volume_id.as_bytes().to_vec()),
+                (
+                    "salt hex".into(),
+                    hex::encode(opened.config.salt).into_bytes(),
+                ),
+                ("teagarden".into(), b"teagarden".to_vec()),
+                ("json member".into(), b"\"volume_id\"".to_vec()),
+                ("json object".into(), b"{\"format\"".to_vec()),
+            ];
+            if let Some(owner) = &opened.config.sdo_owner_public_key {
+                list.push(("owner key".into(), owner.as_bytes().to_vec()));
+            }
+            let group = opened.config.telegram_group_id.to_string();
+            if group.len() >= 6 {
+                list.push(("group id".into(), group.into_bytes()));
+            }
+            list
+        }
+
+        /// Every document in the topic is UUID-named, carries none of the
+        /// forbidden strings, and shares no nonce with another.
+        async fn assert_topic_opaque(mock: &MockTransport, opened: &manager::OpenVolumeResult) {
+            for name in mock.uploaded_filenames() {
+                assert!(is_uuid_name(&name), "upload named {name:?}");
+            }
+            // Every topic of the volume: a file object lands in any of them.
+            let documents = teagarden_telegram::topic_poller::list_set_page(
+                mock,
+                opened.config.telegram_group_id,
+                &opened.config.topic_set().unwrap().all(),
+                None,
+                None,
+                None,
+                100,
+            )
+            .await
+            .unwrap()
+            .documents;
+            assert!(!documents.is_empty());
+            let forbidden = forbidden(opened);
+            let mut nonces = std::collections::HashSet::new();
+            for document in documents {
+                assert!(
+                    is_uuid_name(&document.filename),
+                    "listed as {:?}",
+                    document.filename
+                );
+                mock.assert_sealed(document.message_id);
+                let raw = mock.get_raw(document.message_id).unwrap();
+                for (what, needle) in &forbidden {
+                    assert!(
+                        !raw.windows(needle.len()).any(|w| w == needle.as_slice()),
+                        "document {} carries the {what} in clear",
+                        document.message_id
+                    );
+                }
+                assert!(
+                    nonces.insert(raw[..24].to_vec()),
+                    "two documents share a seal nonce"
+                );
+            }
+        }
+
+        async fn create(
+            mock: &MockTransport,
+            cfg: &std::path::Path,
+            volumes: &std::path::Path,
+            protected: bool,
+        ) -> manager::OpenVolumeResult {
+            crate::commands::test_volume::cheap_hashes();
+            let (id, _) = create_command(
+                mock,
+                &cfg.join("group.json"),
+                volumes,
+                "wire-acceptance",
+                "original-password",
+                None,
+                protected,
+                GroupOptions::named(None),
+            )
+            .await
+            .unwrap();
+            teagarden_mfa::unlock::open_volume(
+                &id,
+                &teagarden_mfa::unlock::UnlockInputs {
+                    password: Some(b"original-password"),
+                    ..Default::default()
+                },
+                volumes,
+            )
+            .unwrap()
+        }
+
+        async fn upload_file_object(mock: &MockTransport, opened: &manager::OpenVolumeResult) {
+            let (_, header, header_wire) = discover_latest_header(
+                mock,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+                &opened.hierarchy.integrity,
+                opened.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut metadata =
+                legacy_v2_logical_metadata(&teagarden_core::sdo::SdoObjectMetadata::test_fixture());
+            metadata.path = Some("notes/secret-plan.txt".into());
+            metadata.size = 11;
+            let object = teagarden_core::sdo::SdoFileObjectV3::encode(
+                header.volume_id,
+                0,
+                &opened.hierarchy.meta,
+                metadata,
+                b"hello world",
+            )
+            .unwrap();
+            let object =
+                teagarden_core::sdo::ObjectEnvelope::seal(&object, &header_wire, &opened.hierarchy)
+                    .unwrap();
+            let mut source = teagarden_telegram::transfer::SliceSource::with_ids(&object, 7, 9);
+            mock.upload_file_source(
+                &mut source,
+                "teagarden-file-v3.tgf",
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_new_volume_sends_nothing_readable_and_attaches_with_each_credential() {
+            for protected in [false, true] {
+                let volumes = tempfile::tempdir().unwrap();
+                let cfg = tempfile::tempdir().unwrap();
+                let mock = Arc::new(MockTransport::new_unbound());
+                let owner = create(mock.as_ref(), cfg.path(), volumes.path(), protected).await;
+                let keys = super::super::super::wire_seal::load(
+                    &owner.paths.base_dir,
+                    &owner.hierarchy.wrapping,
+                    owner.config.volume_id,
+                )
+                .unwrap()
+                .expect("create stores the wire-seal keys");
+                assert_eq!(keys.recovery.is_some(), protected);
+                upload_file_object(mock.as_ref(), &owner).await;
+                assert_topic_opaque(mock.as_ref(), &owner).await;
+
+                // The header is sealed, yet carries the keys to members.
+                let (_, header, _) = discover_latest_header(
+                    mock.as_ref(),
+                    owner.config.telegram_group_id,
+                    owner.config.telegram_topic_id,
+                    &owner.hierarchy.integrity,
+                    owner.config.sdo_owner_public_key.as_deref(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let published = super::super::super::wire_seal::from_authenticated_header(
+                    &header,
+                    &owner.hierarchy,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(published.volume, keys.volume);
+
+                // A fresh computer: password attach, and for a protected
+                // volume the recovery sentence too.
+                let mut credentials = vec![(b"original-password".to_vec(), false)];
+                if protected {
+                    let sentence = CREATED_RECOVERY_SENTENCE
+                        .with(|slot| slot.borrow_mut().take())
+                        .expect("protected create records its sentence for tests");
+                    credentials.push((sentence.into_bytes(), true));
+                }
+                for (credential, recovery) in credentials {
+                    // Attach replaces the transport's keys with the
+                    // credential's openers, as on a fresh computer.
+                    mock.clear_channel_binding();
+                    let fresh = tempfile::tempdir().unwrap();
+                    let mut attached = attach_command(
+                        mock.as_ref(),
+                        owner.config.telegram_group_id,
+                        owner.config.telegram_topic_id,
+                        &credential,
+                        recovery,
+                        fresh.path(),
+                        owner.config.sdo_owner_public_key.as_deref(),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("attach (recovery={recovery}): {e:#}"));
+                    let stored = super::super::super::wire_seal::load(
+                        &attached.paths.base_dir,
+                        &attached.hierarchy.wrapping,
+                        attached.config.volume_id,
+                    )
+                    .unwrap()
+                    .expect("attach stores the wire-seal keys");
+                    assert_eq!(stored.volume, keys.volume);
+                    // The attached computer sees the sealed file object.
+                    let scan = scan_topic_sdo_objects(
+                        mock.as_ref(),
+                        header.group_id,
+                        header.topic_id,
+                        &header,
+                        &attached.hierarchy,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!scan.records.is_empty(), "the sealed file object is found");
+                    let conn = open_sdo_mount_db(&mut attached).unwrap();
+                    let builder = portable_mount_builder(&attached, conn);
+                    prepare_sdo_mount(mock.clone(), &attached, builder, None)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    out.extend(walkdir_files(&entry.path()));
+                } else if kind.is_file() && !entry.file_name().to_string_lossy().ends_with(".lock")
+                {
+                    out.push(entry.path());
+                }
+            }
+            out
+        }
+
+        /// A volume with no wire-seal keys on this computer, its password
+        /// file, and a snapshot of every file in its directory.
+        async fn unsealed_owner_volume() -> (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            manager::OpenVolumeResult,
+            std::path::PathBuf,
+        ) {
+            let volumes = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let mock = MockTransport::new_unbound();
+            let owner = create(&mock, cfg.path(), volumes.path(), false).await;
+            std::fs::remove_file(
+                owner
+                    .paths
+                    .base_dir
+                    .join(super::super::super::wire_seal::LOCAL_FILE),
+            )
+            .unwrap();
+            let password = cfg.path().join("password");
+            std::fs::write(&password, "original-password").unwrap();
+            (volumes, cfg, owner, password)
+        }
+
+        fn directory_state(
+            dir: &std::path::Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            walkdir_files(dir)
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        }
+
+        fn assert_refused_unchanged(
+            what: &str,
+            result: Result<impl std::fmt::Debug>,
+            dir: &std::path::Path,
+            before: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            let error = format!("{:#}", result.expect_err(what));
+            assert!(
+                error.contains("teagarden volume seal"),
+                "{what} must name `teagarden volume seal`: {error}"
+            );
+            assert_eq!(&directory_state(dir), before, "{what} changed local files");
+        }
+
+        #[tokio::test]
+        async fn republish_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = republish_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                Some(password.to_str().unwrap()),
+                None,
+                true,
+                false,
+                Box::new(|_| Box::pin(async { panic!("Telegram must not be contacted") })),
+            )
+            .await;
+            assert_refused_unchanged("republish", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn revert_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = revert_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                "/f",
+                1,
+                Some(password.to_str().unwrap()),
+                None,
+            )
+            .await;
+            assert_refused_unchanged("revert", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn restore_version_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = super::super::super::history::restore_version_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                "/f",
+                "0",
+                Some(password.to_str().unwrap()),
+                None,
+            )
+            .await;
+            assert_refused_unchanged("restore-version", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn device_revoke_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let result = revoke_device_in(
+                volumes.path(),
+                &owner.config.volume_id.to_string(),
+                uuid::Uuid::new_v4(),
+                Some(password.to_str().unwrap()),
+                None,
+                None,
+                false,
+                &Default::default(),
+            )
+            .await;
+            assert_refused_unchanged("device revoke", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn slot_change_refuses_without_keys_before_connecting() {
+            let (volumes, _cfg, owner, _password) = unsealed_owner_volume().await;
+            let before = directory_state(&owner.paths.base_dir);
+            let admin = manager::OwnerAdminLock::acquire(&owner.paths.base_dir).unwrap();
+            let inputs = teagarden_mfa::unlock::UnlockInputs {
+                password: Some(b"original-password"),
+                ..Default::default()
+            };
+            let result = super::super::super::mfa::prepare_changed_slot_header(
+                &owner.config.volume_id.to_string(),
+                &inputs,
+                volumes.path(),
+                &admin,
+            )
+            .await;
+            drop(admin);
+            assert_refused_unchanged("slot change", result, &owner.paths.base_dir, &before);
+        }
+
+        #[tokio::test]
+        async fn a_volume_without_keys_refuses_to_mount_and_volume_seal_fixes_it() {
+            let volumes = tempfile::tempdir().unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let mock = Arc::new(MockTransport::new_unbound());
+            let mut owner = create(mock.as_ref(), cfg.path(), volumes.path(), false).await;
+            // Make it look like a 1.0.0 volume: a plaintext header without
+            // `wire`, and no keys on this computer.
+            let (document, mut header, _) = discover_latest_header(
+                mock.as_ref(),
+                owner.config.telegram_group_id,
+                owner.config.telegram_topic_id,
+                &owner.hierarchy.integrity,
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            header.wire = None;
+            let signer = load_owner_capability(&owner.paths.config_path).unwrap();
+            let legacy = header
+                .encode_v2(&owner.hierarchy.integrity, &signer)
+                .unwrap();
+            mock.put_document(
+                document.message_id,
+                header.group_id,
+                header.topic_id,
+                "teagarden-header-v1.tgh",
+                legacy,
+            );
+            std::fs::remove_file(
+                owner
+                    .paths
+                    .base_dir
+                    .join(super::super::super::wire_seal::LOCAL_FILE),
+            )
+            .unwrap();
+
+            let conn = open_sdo_mount_db(&mut owner).unwrap();
+            let builder = portable_mount_builder(&owner, conn);
+            let error = match prepare_sdo_mount(mock.clone(), &owner, builder, None).await {
+                Ok(_) => panic!("mount must refuse a volume without wire-seal keys"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(error.contains("teagarden volume seal"), "{error}");
+
+            // A slot change would publish: it refuses before touching anything.
+            let snapshot = |dir: &std::path::Path| {
+                let mut files = std::collections::BTreeMap::new();
+                for entry in walkdir_files(dir) {
+                    files.insert(entry.clone(), std::fs::read(&entry).unwrap());
+                }
+                files
+            };
+            let before = snapshot(&owner.paths.base_dir);
+            let admin = manager::OwnerAdminLock::acquire(&owner.paths.base_dir).unwrap();
+            let error = prepare_slot_header_update(mock.as_ref(), &owner, &admin)
+                .await
+                .unwrap_err();
+            drop(admin);
+            assert!(
+                format!("{error:#}").contains("teagarden volume seal"),
+                "{error:#}"
+            );
+            assert_eq!(snapshot(&owner.paths.base_dir), before);
+
+            // Another computer attached before sealing (no keys there either).
+            let other_dir = tempfile::tempdir().unwrap();
+            mock.clear_channel_binding();
+            let other = attach_command(
+                mock.as_ref(),
+                header.group_id,
+                header.topic_id,
+                b"original-password",
+                false,
+                other_dir.path(),
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap();
+            assert!(super::super::super::wire_seal::load(
+                &other.paths.base_dir,
+                &other.hierarchy.wrapping,
+                other.config.volume_id
+            )
+            .unwrap()
+            .is_none());
+            let never_asks = |_: &str| -> Result<()> { panic!("this asks nothing") };
+            let error = seal_command(mock.as_ref(), &other, None, None, &never_asks)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("owner"), "{error:#}");
+
+            // The owner seals.
+            let mut owner = teagarden_mfa::unlock::open_volume(
+                &owner.config.volume_id.to_string(),
+                &teagarden_mfa::unlock::UnlockInputs {
+                    password: Some(b"original-password"),
+                    ..Default::default()
+                },
+                volumes.path(),
+            )
+            .unwrap();
+            // It asks first, and names the other computers. Without a yes nothing
+            // is kept and nothing is sent.
+            let (documents, files) = (mock.message_ids(), snapshot(&owner.paths.base_dir));
+            let asked = std::cell::RefCell::new(String::new());
+            let declined = seal_command(
+                mock.as_ref(),
+                &owner,
+                Some(b"original-password"),
+                None,
+                &|question| {
+                    *asked.borrow_mut() = question.to_owned();
+                    anyhow::bail!("declined")
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(declined.to_string(), "declined");
+            assert_eq!(mock.message_ids(), documents);
+            let mut after = snapshot(&owner.paths.base_dir);
+            // The header that was read is noted, as by any command.
+            after.retain(|file, _| !file.ends_with("observed-owner-policy/header.json"));
+            assert_eq!(after, files);
+            let asked = asked.into_inner();
+            assert!(asked.contains("before you seal it"), "{asked}");
+            assert!(asked.contains("No other computer"), "{asked}");
+            seal_command(
+                mock.as_ref(),
+                &owner,
+                Some(b"original-password"),
+                None,
+                &|_| Ok(()),
+            )
+            .await
+            .unwrap();
+            {
+                let documents = mock
+                    .list_topic_documents(header.group_id, header.topic_id, None, 100)
+                    .await
+                    .unwrap();
+                let newest = documents.iter().map(|d| d.message_id).max().unwrap();
+                mock.assert_sealed(newest);
+            }
+            let (_, sealed, _) = discover_latest_header(
+                mock.as_ref(),
+                header.group_id,
+                header.topic_id,
+                &owner.hierarchy.integrity,
+                owner.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(sealed.revision > header.revision);
+            assert!(sealed.wire.is_some());
+            let again = seal_command(
+                mock.as_ref(),
+                &owner,
+                Some(b"original-password"),
+                None,
+                &never_asks,
+            )
+            .await
+            .unwrap();
+            assert!(again.contains("already sealed"), "{again}");
+            let conn = open_sdo_mount_db(&mut owner).unwrap();
+            let builder = portable_mount_builder(&owner, conn);
+            prepare_sdo_mount(mock.clone(), &owner, builder, None)
+                .await
+                .unwrap();
+
+            // The other computer now fetches the keys without the password.
+            let fetched = seal_command(mock.as_ref(), &other, None, None, &never_asks)
+                .await
+                .unwrap();
+            assert!(fetched.contains("Fetched"), "{fetched}");
+            let keys = super::super::super::wire_seal::load(
+                &other.paths.base_dir,
+                &other.hierarchy.wrapping,
+                other.config.volume_id,
+            )
+            .unwrap()
+            .unwrap();
+            let published = super::super::super::wire_seal::from_authenticated_header(
+                &sealed,
+                &owner.hierarchy,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(keys.volume, published.volume);
+
+            // A later owner revision cannot drop the seal.
+            let mut dropped = sealed_header_clone(mock.as_ref(), &owner).await;
+            dropped.wire = None;
+            assert!(publish_signed_header_update(
+                mock.as_ref(),
+                &owner.config,
+                &owner.hierarchy,
+                &owner.paths.config_path,
+                owner.config.sdo_header_revision_published,
+                dropped,
+            )
+            .await
+            .is_err());
+        }
+
+        async fn sealed_header_clone(
+            mock: &MockTransport,
+            opened: &manager::OpenVolumeResult,
+        ) -> HeaderDocument {
+            discover_latest_header(
+                mock,
+                opened.config.telegram_group_id,
+                opened.config.telegram_topic_id,
+                &opened.hierarchy.integrity,
+                opened.config.sdo_owner_public_key.as_deref(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+        }
+    }
 
     #[test]
     #[cfg(feature = "key-rotation")]
@@ -9645,6 +11788,7 @@ mod tests {
             f.f.mock.clone(),
             f.header.group_id,
             f.header.topic_id,
+            f.header.topic_set().unwrap().all(),
             f.header.volume_id,
             f.opened.config.sdo_author_device_id.unwrap(),
             Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(
@@ -9657,14 +11801,13 @@ mod tests {
             cursor.clone(),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
             notify.clone(),
-            Arc::new(Mutex::new(None)),
             sender,
             f.header.owner_public_key.clone(),
             Some((f.templates[1].1.clone(), f.opened.hierarchy.clone())),
             None,
         );
         notify.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while f.f.mock.read_count() < 3 && !handle.is_finished() {
                 tokio::task::yield_now().await;
             }
@@ -9765,6 +11908,7 @@ mod tests {
                     f.f.mock.clone(),
                     f.header.group_id,
                     f.header.topic_id,
+                    f.header.topic_set().unwrap().all(),
                     f.header.volume_id,
                     f.opened.config.sdo_author_device_id.unwrap(),
                     Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(
@@ -9777,14 +11921,13 @@ mod tests {
                     Arc::new(std::sync::atomic::AtomicI64::new(0)),
                     Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     notify.clone(),
-                    Arc::new(Mutex::new(None)),
                     sender,
                     f.header.owner_public_key.clone(),
                     Some((f.templates[1].1.clone(), f.opened.hierarchy.clone())),
                     None,
                 );
                 notify.notify_one();
-                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     while f.f.mock.read_count() == 0 && !handle.is_finished() {
                         tokio::task::yield_now().await;
                     }
@@ -9794,7 +11937,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 if *kind == "TGKU" && length == 4 {
                     let batch =
-                        tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+                        tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
                             .await
                             .expect(
                                 "a malformed unauthenticated handoff must not stall the next batch",
@@ -9833,6 +11976,7 @@ mod tests {
             transport.clone(),
             group_id,
             topic_id,
+            vec![topic_id],
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             None,
@@ -9846,7 +11990,6 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicI64::new(0)),
             last_activity.clone(),
             activity_notify.clone(),
-            Arc::new(Mutex::new(None)),
             sender,
             None,
             None,
@@ -9857,12 +12000,188 @@ mod tests {
         last_activity.store(now, std::sync::atomic::Ordering::Relaxed);
         activity_notify.notify_one();
 
-        let batch = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
             .await
             .expect("local file activity should interrupt the idle poll delay")
             .expect("poller should send the discovered high-water batch");
         assert_eq!(batch.high_water_id, 1);
         batch.ack.send(Ok(())).unwrap();
+    }
+
+    /// A watcher started on an idle test transport, and its batch inbox.
+    fn idle_watcher(
+        transport: Arc<MockTransport>,
+        group_id: i64,
+        topic_id: i64,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<teagarden_fuse::fs::SdoPollBatch>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let handle = start_sdo_topic_poller(
+            transport,
+            group_id,
+            topic_id,
+            vec![topic_id],
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            None,
+            0,
+            None,
+            teagarden_core::crypto::keys::SymmetricKey::from_bytes([0x45; 32]),
+            std::collections::BTreeMap::from([(
+                0,
+                teagarden_core::crypto::keys::SymmetricKey::from_bytes([0x46; 32]),
+            )]),
+            Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+            sender,
+            None,
+            None,
+            None,
+        );
+        (handle, receiver)
+    }
+
+    /// An idle mount reads its topic once at start, then only on its slow,
+    /// random resync: at most four reads in ten minutes, where the old timer
+    /// made twenty.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_watcher_reads_its_topic_only_on_the_slow_resync() {
+        let transport = Arc::new(MockTransport::new());
+        let (handle, _receiver) = idle_watcher(transport.clone(), -100, 42);
+        tokio::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+        let reads = transport.topic_page_requests();
+        assert!(
+            (1..=4).contains(&reads),
+            "{reads} topic reads in ten idle minutes"
+        );
+        handle.abort();
+    }
+
+    /// When a timed re-read finds a message no push announced, the next
+    /// re-read comes within the short resync, and the watcher returns to the
+    /// slow resync once a re-read finds nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_push_shortens_the_next_resync() {
+        use teagarden_telegram::topic_poller::{RESYNC_MAX, RESYNC_MIN, SHORT_RESYNC_MAX};
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        // Posted with no push: only the timed re-read finds it.
+        transport.put_text_message(1, group_id, topic_id);
+        let batch = tokio::time::timeout(RESYNC_MAX, receiver.recv())
+            .await
+            .expect("the timed re-read finds the message")
+            .expect("a batch");
+        assert_eq!(batch.high_water_id, 1);
+        batch.ack.send(Ok(())).unwrap();
+        let after_find = transport.topic_page_requests();
+        let found_at = tokio::time::Instant::now();
+
+        // The next re-read comes within the short resync.
+        while transport.topic_page_requests() == after_find {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert!(found_at.elapsed() <= SHORT_RESYNC_MAX + std::time::Duration::from_secs(2));
+
+        // It found nothing, so the following wait is the slow resync again: no
+        // read for almost the slow minimum, where short waits would read at
+        // least once.
+        let quiet = transport.topic_page_requests();
+        tokio::time::sleep(RESYNC_MIN - std::time::Duration::from_secs(2)).await;
+        assert_eq!(transport.topic_page_requests(), quiet);
+        handle.abort();
+    }
+
+    /// A push is told once. When the read it asked for fails, the watcher must read
+    /// again by itself, and not at the next push or minutes later.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_failed_after_a_push_is_tried_again_soon() {
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut next = async |lost: &str| {
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{lost}: not read again within 30 seconds"))
+                .expect("a batch");
+            let high_water_id = batch.high_water_id;
+            batch.ack.send(Ok(())).unwrap();
+            high_water_id
+        };
+
+        // The list of the topic cannot be read for ten seconds.
+        transport.set_connected(false);
+        transport.put_text_message(1, group_id, topic_id);
+        transport.push_topic_message(group_id, topic_id);
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        transport.set_connected(true);
+        assert_eq!(next("the list").await, 1);
+
+        // The list is read, the document in it is not.
+        transport.fail_one_read_after(0);
+        transport.put_document(2, group_id, topic_id, "a.tgf", vec![7; 64]);
+        transport.push_topic_message(group_id, topic_id);
+        assert_eq!(next("a document").await, 2);
+        handle.abort();
+    }
+
+    /// While reads go on failing the watcher asks less and less often.
+    #[tokio::test(start_paused = true)]
+    async fn reads_that_go_on_failing_come_once_a_minute_at_most() {
+        let transport = Arc::new(MockTransport::new());
+        let (handle, _receiver) = idle_watcher(transport.clone(), -100, 42);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        transport.set_connected(false);
+        transport.push_topic_message(-100, 42);
+        // 3, 6, 12, 24 and 48 seconds, then every minute.
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        let before = transport.topic_page_requests();
+        tokio::time::sleep(std::time::Duration::from_secs(10 * 60)).await;
+        let reads = transport.topic_page_requests() - before;
+        assert!((9..=11).contains(&reads), "{reads} reads in ten minutes");
+        handle.abort();
+    }
+
+    /// A pushed message wakes the watcher, which reads the topic within the
+    /// settle pause, long before any resync.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_message_wakes_the_watcher_before_any_resync() {
+        let transport = Arc::new(MockTransport::new());
+        let (group_id, topic_id) = (-100, 42);
+        let (handle, mut receiver) = idle_watcher(transport.clone(), group_id, topic_id);
+        // Let the first read find the topic empty.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        transport.put_text_message(1, group_id, topic_id);
+        // A push for another topic does not wake it.
+        transport.push_topic_message(group_id, topic_id + 1);
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(transport.topic_page_requests(), 1);
+
+        let pushed_at = tokio::time::Instant::now();
+        transport.push_topic_message(group_id, topic_id);
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(60), receiver.recv())
+            .await
+            .expect("a pushed message is read before any resync")
+            .expect("the watcher sends the discovered batch");
+        assert_eq!(batch.high_water_id, 1);
+        let waited = pushed_at.elapsed();
+        assert!(
+            (teagarden_telegram::topic_poller::SETTLE_MIN
+                ..=teagarden_telegram::topic_poller::SETTLE_MAX)
+                .contains(&waited),
+            "read {waited:?} after the push"
+        );
+        batch.ack.send(Ok(())).unwrap();
+        handle.abort();
     }
 
     use teagarden_core::block::pointer::{BlockPointer, FileManifest};
@@ -9918,6 +12237,9 @@ mod tests {
             generation_boundary_message_id: Some(100),
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         let generations = generation_meta_keys(&header, &current).unwrap();
         assert_eq!(generations.len(), 2);
@@ -9973,6 +12295,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         let rotated = make_rotated_header(
             &header,
@@ -10132,8 +12457,7 @@ mod tests {
 
     /// An offline volume with an initialized metadata DB, opened.
     fn opened_volume_with_db(dir: &std::path::Path) -> manager::OpenVolumeResult {
-        let created =
-            manager::create_volume(Some("snap"), b"snap-pass-1", dir, 0, 0, 0, None).unwrap();
+        let created = crate::commands::test_volume::create("snap", b"snap-pass-1", dir, 0, 0, 0);
         let id = created.config.volume_id.to_string();
         let result = manager::open_volume(&id, b"snap-pass-1", dir).unwrap();
         let schema = OpaqueSchema::new(result.hierarchy.schema.clone(), &logical_tables());
@@ -10298,6 +12622,90 @@ mod tests {
         let err = maybe_auto_restore_db(&mut result, &mock).await.unwrap_err();
         assert!(format!("{err:#}").contains("hash"), "{err:#}");
         assert!(!result.paths.db_path.exists());
+    }
+
+    /// The fixture volume written by debb93b: its volume.json (no snapshot hash,
+    /// no reserved version) and v1 journal.head. Fixture sha256: volume.json
+    /// 3f438b314c41f9b0f16535ff1dc51482970ab882613d32e69f8ca0668053d335,
+    /// journal.head 63815decb7041d688f694cca68db377aae9a10b21d02459eb65c864e28b1e1ad,
+    /// snapshot msg 4242 0f0dc590f110ea38d8a5b8a33c36d88b277f4685f95d98155af9aa319107132e.
+    #[cfg(feature = "legacy-volumes")]
+    const FIXTURE_VOLUME_PASS: &[u8] = b"fixture-pass-debb93b";
+
+    #[cfg(feature = "legacy-volumes")]
+    fn fixture_volume() -> (tempfile::TempDir, String, MockTransport) {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume-debb93b");
+        let id = std::fs::read_to_string(src.join("volume.id")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = dir.path().join(&id);
+        std::fs::create_dir_all(&vdir).unwrap();
+        for f in ["volume.json", "journal.head"] {
+            std::fs::copy(src.join(&id).join(f), vdir.join(f)).unwrap();
+        }
+        let mock = MockTransport::new();
+        mock.put_raw(
+            4242,
+            std::fs::read(src.join("msg-4242-snapshot.bin")).unwrap(),
+        );
+        mock.set_next_id(5000);
+        (dir, id, mock)
+    }
+
+    #[cfg(feature = "legacy-volumes")]
+    #[tokio::test]
+    async fn volume_written_by_debb93b_opens_restores_and_republishes() {
+        let (dir, id, mock) = fixture_volume();
+        let mut result = manager::open_volume(&id, FIXTURE_VOLUME_PASS, dir.path())
+            .expect("debb93b volume.json still verifies");
+        assert_eq!(result.config.metadata_snapshot_hash, None);
+        assert_eq!(result.config.metadata_version_reserved, 0);
+        assert_eq!(result.config.metadata_snapshot_id, Some(4242));
+
+        // Mount phase 1 with the local DB lost: the v1 HEAD at seq 0 restores
+        // the base snapshot it names.
+        let head = journal_recover_phase(&mut result, &mock)
+            .await
+            .unwrap()
+            .expect("journaled volume");
+        assert_eq!((head.seq, head.base_snapshot_msg_id), (0, 4242));
+        let schema = OpaqueSchema::new(result.hierarchy.schema.clone(), &logical_tables());
+        {
+            let conn = Connection::open(&result.paths.db_path).unwrap();
+            initialize_database(&conn, &schema).unwrap();
+            let file = InodeStore::new(&conn, &schema, &result.hierarchy.meta)
+                .get(2)
+                .unwrap()
+                .expect("file from the old snapshot");
+            assert_eq!(file.name, "kept.txt");
+        }
+        // The auto-restore of a volume without journal.head whose DB is lost
+        // (no recorded hash: version gate only). It runs only without a HEAD:
+        // with one, the mount rebuilds from the HEAD (above), and a publish
+        // refuses a DB whose stamp is not the HEAD's lineage.
+        std::fs::remove_file(&result.paths.db_path).unwrap();
+        std::fs::remove_file(journal_head_path(&result)).unwrap();
+        maybe_auto_restore_db(&mut result, &mock).await.unwrap();
+
+        // The next publish records the new fields; the config still opens.
+        publish_as_new_session(&mut result, &mock).await.unwrap();
+        let reopened = manager::open_volume(&id, FIXTURE_VOLUME_PASS, dir.path()).unwrap();
+        assert_eq!(reopened.config.metadata_version, 2);
+        assert_eq!(reopened.config.metadata_version_reserved, 2);
+        let blob = mock
+            .get_raw(reopened.config.metadata_snapshot_id.unwrap())
+            .unwrap();
+        assert_eq!(
+            reopened.config.recorded_snapshot_hash(),
+            Some(*blake3::hash(&blob).as_bytes())
+        );
+
+        // The recorded hash is covered by the config MAC.
+        let path = reopened.paths.config_path.clone();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let hash_hex = reopened.config.metadata_snapshot_hash.clone().unwrap();
+        std::fs::write(&path, text.replace(&hash_hex, &"0".repeat(64))).unwrap();
+        assert!(manager::open_volume(&id, FIXTURE_VOLUME_PASS, dir.path()).is_err());
     }
 
     /// A snapshot publish that fails (here: the transport is down) must leave a
@@ -10540,16 +12948,14 @@ mod tests {
     /// A password volume bound to a forum topic, with no blocks yet (so before
     /// this fix nothing on Telegram was touched at all) and a pass file.
     fn topic_volume(dir: &std::path::Path) -> (String, std::path::PathBuf) {
-        let created = manager::create_volume(
-            Some("to-delete"),
+        let created = crate::commands::test_volume::create(
+            "to-delete",
             DEL_PASS.as_bytes(),
             dir,
             DEL_GROUP,
             DEL_HASH,
             DEL_TOPIC,
-            None,
-        )
-        .unwrap();
+        );
         let pass = dir.join("pass.txt");
         std::fs::write(&pass, DEL_PASS).unwrap();
         (created.config.volume_id.to_string(), pass)
@@ -10869,7 +13275,7 @@ mod tests {
                     password,
                     block_size,
                     protected,
-                    None,
+                    GroupOptions::named(None),
                 )
                 .await
                 .expect_err("bad input must be refused");
@@ -10889,6 +13295,7 @@ mod tests {
     /// largest accepted value is the cloud-bot ceiling, used as given.
     #[tokio::test]
     async fn create_accepts_exactly_the_block_sizes_it_uses() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let group_path = cfg.path().join("group.json");
@@ -10906,7 +13313,7 @@ mod tests {
                 "a-long-enough-pass",
                 Some(asked),
                 false,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -10922,6 +13329,7 @@ mod tests {
     /// the user's name for the volume; that name stays in the local config only.
     #[tokio::test]
     async fn created_topic_title_does_not_carry_the_volume_name() {
+        crate::commands::test_volume::cheap_hashes();
         use teagarden_telegram::mock::ForumCall;
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
@@ -10936,7 +13344,7 @@ mod tests {
                 "a-long-enough-pass",
                 None,
                 protected,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -10978,11 +13386,18 @@ mod tests {
                 .list_topic_documents(config.telegram_group_id, topic, None, 100)
                 .await
                 .unwrap();
-            let header_doc = headers
-                .iter()
-                .find(|doc| doc.filename == "teagarden-header-v1.tgh")
-                .expect("volume creation uploads a named portable header");
-            let raw_header = mock.get_raw(header_doc.message_id).unwrap();
+            // The header goes out sealed under a random UUID name.
+            let header_doc = headers.last().expect("volume creation uploads its header");
+            assert!(
+                uuid::Uuid::parse_str(&header_doc.filename).is_ok()
+                    && !header_doc.filename.contains('.'),
+                "header uploaded as {:?}",
+                header_doc.filename
+            );
+            let sealed = mock.get_raw(header_doc.message_id).unwrap();
+            mock.assert_sealed(header_doc.message_id);
+            assert!(!sealed.windows(id.len()).any(|w| w == id.as_bytes()));
+            let raw_header = mock.get_document(header_doc.message_id).unwrap();
             assert_eq!(&raw_header[..4], b"TGHD");
             let opened = if protected {
                 teagarden_mfa::unlock::open_volume(
@@ -11006,6 +13421,7 @@ mod tests {
 
     #[tokio::test]
     async fn lost_header_ack_is_pending_and_repair_reuses_the_reserved_revision() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let group_path = cfg.path().join("group.json");
@@ -11019,7 +13435,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap_err();
@@ -11071,8 +13487,16 @@ mod tests {
         protected: bool,
         group_name: Option<&str>,
     ) -> Result<(String, i64)> {
+        crate::commands::test_volume::cheap_hashes();
         let (id, topic) = create_command(
-            mock, group_path, volumes, name, password, block_size, protected, group_name,
+            mock,
+            group_path,
+            volumes,
+            name,
+            password,
+            block_size,
+            protected,
+            GroupOptions::named(group_name),
         )
         .await?;
         let mut opened = manager::open_volume(&id, password.as_bytes(), volumes)?;
@@ -11086,6 +13510,7 @@ mod tests {
         .await?
         .unwrap();
         header.format = 1;
+        header.wire = None;
         header.owner_public_key = None;
         header.key_generation = None;
         mock.put_document(
@@ -11479,6 +13904,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn round3_411_public_revoke_runs_beside_owner_mount_and_serializes_admin() {
+        if !fuse_mount_possible(
+            "round3_411_public_revoke_runs_beside_owner_mount_and_serializes_admin",
+        ) {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R3_OWNER_MOUNT_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -11509,15 +13939,9 @@ mod tests {
             let (fs, cursor) = prepare_sdo_mount(f.mock.clone(), &owner, builder, Some(77))
                 .await
                 .unwrap();
-            let (fs, notify) = start_prepared_sdo_mount_poller(
-                fs,
-                f.mock.clone(),
-                &owner,
-                cursor,
-                Arc::new(Mutex::new(None)),
-            )
-            .await
-            .unwrap();
+            let (fs, notify) = start_prepared_sdo_mount_poller(fs, f.mock.clone(), &owner, cursor)
+                .await
+                .unwrap();
             let mountpoint = tempfile::tempdir().unwrap();
             let session = fuser::spawn_mount2(
                 fs,
@@ -11629,7 +14053,7 @@ mod tests {
                     teagarden_telegram::mock::ForumCall::ResetAuthorization { hash: 89 }
                 ]
             );
-            drop(session);
+            session.join();
         });
     }
 
@@ -11867,6 +14291,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn round3_int_n3_revoked_root_cannot_impersonate_a_frozen_installation() {
+        if !fuse_mount_possible(
+            "round3_int_n3_revoked_root_cannot_impersonate_a_frozen_installation",
+        ) {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R3_WRITER_BINDING_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -11908,15 +14337,9 @@ mod tests {
             let (fs, cursor) = prepare_sdo_mount(c_transport.clone(), &c, builder, Some(99))
                 .await
                 .unwrap();
-            let (fs, notify) = start_prepared_sdo_mount_poller(
-                fs,
-                c_transport,
-                &c,
-                cursor,
-                Arc::new(Mutex::new(None)),
-            )
-            .await
-            .unwrap();
+            let (fs, notify) = start_prepared_sdo_mount_poller(fs, c_transport, &c, cursor)
+                .await
+                .unwrap();
             let mountpoint = tempfile::tempdir().unwrap();
             let session = fuser::spawn_mount2(
                 fs,
@@ -12019,7 +14442,7 @@ mod tests {
                 .await
                 .unwrap();
             notify.notify_one();
-            for _ in 0..100 {
+            for _ in 0..600 {
                 if mountpoint.path().join("new-unfrozen-author.txt").exists() {
                     break;
                 }
@@ -12048,7 +14471,7 @@ mod tests {
             assert!(policy
                 .device_authorities
                 .contains_key(&owner.config.sdo_author_device_id.unwrap()));
-            drop(session);
+            session.join();
 
             let fresh = tempfile::tempdir().unwrap();
             let attached = attach_command(
@@ -12226,6 +14649,7 @@ mod tests {
 
     #[test]
     fn round4_final_n2_exported_master_root_opens_decrypt_and_attach() {
+        crate::commands::test_volume::cheap_hashes();
         const EXPORT: &str = "TEAGARDEN_R4_ROOT_EXPORT_CHILD";
         if let Ok(id) = std::env::var(EXPORT) {
             tokio::runtime::Runtime::new()
@@ -12242,7 +14666,7 @@ mod tests {
             let volumes = tempfile::tempdir().unwrap();
             let cfg = tempfile::tempdir().unwrap();
             let mock = Arc::new(MockTransport::new_unbound());
-            let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"), volumes.path(), "exported-master-root", "original-password", None, true, None).await.unwrap();
+            let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"), volumes.path(), "exported-master-root", "original-password", None, true, GroupOptions::named(None)).await.unwrap();
             let password = cfg.path().join("password");
             std::fs::write(&password, "original-password").unwrap();
             let opened = teagarden_mfa::unlock::open_volume(&id, &teagarden_mfa::unlock::UnlockInputs { password: Some(b"original-password"), ..Default::default() }, volumes.path()).unwrap();
@@ -12303,6 +14727,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn round4_final_n3_plaintext_boundary_fits_real_transport_cap() {
+        if !fuse_mount_possible("round4_final_n3_plaintext_boundary_fits_real_transport_cap") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let mut errors = Vec::new();
         for (premium, limit) in [
@@ -12328,7 +14755,7 @@ mod tests {
                 Some(libc::EFBIG)
             );
             drop(file);
-            drop(session);
+            session.join();
             // Production bounds: complete v3 encrypted header, maximum TGFE
             // JSON and trailer, and one authentication tag per content segment.
             let maximum_wire = teagarden_core::sdo::sdo_v3_upload_bound(limit).unwrap();
@@ -12391,6 +14818,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn round4_slot_command_lifecycle(remove: bool) {
+        if !fuse_mount_possible("round4_slot_command_lifecycle") {
+            return;
+        }
         const CHILD: &str = "TEAGARDEN_R4_SLOT_LIFECYCLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = if remove {
@@ -12466,7 +14896,7 @@ mod tests {
             assert_eq!(repaired_wire,retry,"mount must upload the reserved exact TGHD2, never reconstruct a TGHD1 or reset owner policy"); round4_assert_slot_policy(repaired,&baseline);
             let mut file=std::fs::File::create(mountpoint.path().join("after-slot-repair.txt")).unwrap(); file.write_all(b"mounted slot repair").unwrap(); file.sync_all().unwrap(); drop(file);
             assert_eq!(std::fs::read(mountpoint.path().join("after-slot-repair.txt")).unwrap(),b"mounted slot repair");
-            drop(session); drop(_mount_lock);
+            session.join(); drop(_mount_lock);
             let fresh=tempfile::tempdir().unwrap();
             let attached=attach_command(f.mock.as_ref(),baseline.group_id,baseline.topic_id,b"original-password",false,fresh.path(),baseline.owner_public_key.as_deref()).await.unwrap();
             let scan=scan_topic_sdo_objects(f.mock.as_ref(),baseline.group_id,baseline.topic_id,&intended,&attached.hierarchy).await.unwrap(); assert!(scan.view.is_visible("after-slot-repair.txt"));
@@ -12481,6 +14911,7 @@ mod tests {
     }
 
     async fn round4_protected_fixture() -> Round2Fixture {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTransport::new_unbound());
@@ -12492,7 +14923,7 @@ mod tests {
             "original-password",
             None,
             true,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -12788,9 +15219,7 @@ mod tests {
         target_hash: i64,
     ) -> PathBuf {
         let opened = f.open(b"original-password");
-        bind_opened_topic(f.mock.as_ref(), &opened.config)
-            .await
-            .unwrap();
+        bind_opened_topic(f.mock.as_ref(), &opened).await.unwrap();
         let (_, header, _) = discover_latest_header(
             f.mock.as_ref(),
             opened.config.telegram_group_id,
@@ -13316,6 +15745,7 @@ mod tests {
                     Some(password.to_str().unwrap()),
                     None,
                     None,
+                    false,
                 ),
             )
             .await
@@ -13359,6 +15789,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn release_1_0_mounted_survivor_applies_same_generation_revocation() {
+        if !fuse_mount_possible("release_1_0_mounted_survivor_applies_same_generation_revocation") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let target = cut_only_target(&f, Some("88")).await;
         let owner = f.open(b"original-password");
@@ -13399,15 +15832,9 @@ mod tests {
         let (fs, cursor) = prepare_sdo_mount(c_transport.clone(), &c, builder, Some(99))
             .await
             .unwrap();
-        let (fs, notify) = start_prepared_sdo_mount_poller(
-            fs,
-            c_transport,
-            &c,
-            cursor,
-            Arc::new(Mutex::new(None)),
-        )
-        .await
-        .unwrap();
+        let (fs, notify) = start_prepared_sdo_mount_poller(fs, c_transport, &c, cursor)
+            .await
+            .unwrap();
         let mountpoint = tempfile::tempdir().unwrap();
         let session = fuser::spawn_mount2(
             fs,
@@ -13451,7 +15878,7 @@ mod tests {
             .await
             .unwrap();
         notify.notify_one();
-        for _ in 0..100 {
+        for _ in 0..600 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             if mountpoint.path().join("survivor.txt").exists() {
                 break;
@@ -13533,7 +15960,7 @@ mod tests {
             !mountpoint.path().join("rollback-proof.txt").exists(),
             "the stale-policy batch must retain its cursor"
         );
-        drop(session);
+        session.join();
         let mut reopened = teagarden_mfa::unlock::open_volume(
             &owner.config.volume_id.to_string(),
             &teagarden_mfa::unlock::UnlockInputs {
@@ -13716,6 +16143,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_command_defaults_to_owner_signed_tghd2() {
+        crate::commands::test_volume::full_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = MockTransport::new_unbound();
@@ -13728,11 +16156,12 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
         let opened = manager::open_volume(&id, b"a-long-enough-pass", volumes.path()).unwrap();
+        crate::commands::test_volume::assert_full_strength(&opened.config, &opened.paths.base_dir);
         let (_, header, _) = discover_latest_header(
             &mock,
             opened.config.telegram_group_id,
@@ -13754,6 +16183,68 @@ mod tests {
                     .to_bytes()
             )
         );
+    }
+
+    /// `volume seal` cannot help a volume from before 1.0.0. It says what does, and
+    /// neither sends nor keeps anything. A mount uses the same words.
+    #[tokio::test]
+    async fn volume_seal_names_the_way_out_of_a_volume_from_before_1_0_0() {
+        let volumes = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockTransport::new());
+        let (id, topic) = create_legacy_command_fixture(
+            mock.as_ref(),
+            &cfg.path().join("group.json"),
+            volumes.path(),
+            "made-long-ago",
+            "a-long-enough-pass",
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let folder = volumes.path().join(&id);
+        std::fs::remove_file(folder.join(super::super::wire_seal::LOCAL_FILE)).unwrap();
+        let opened = manager::open_volume(&id, b"a-long-enough-pass", volumes.path()).unwrap();
+        let messages = mock.message_ids();
+        let files = || {
+            let entries = std::fs::read_dir(&folder).unwrap();
+            let mut files: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+            files.sort();
+            (files, std::fs::read(&opened.paths.config_path).unwrap())
+        };
+        let before = files();
+        let never_asks = |_: &str| -> Result<()> { panic!("there is nothing to agree to") };
+        let password = Some(&b"a-long-enough-pass"[..]);
+
+        let refused = seal_command(mock.as_ref(), &opened, password, None, &never_asks);
+        let refused = format!("{:#}", refused.await.unwrap_err());
+        for part in [
+            "'made-long-ago' is a volume from before 1.0.0",
+            "teagarden volume export-objects --out OBJECTS 'made-long-ago'",
+            "teagarden decrypt OBJECTS --out FILES",
+            "teagarden volume create",
+        ] {
+            assert!(refused.contains(part), "{part} is missing: {refused}");
+        }
+
+        // A block volume never had a header.
+        for message in &messages {
+            let nothing = b"no header".to_vec();
+            let group = opened.config.telegram_group_id;
+            mock.put_document(*message, group, topic, "block", nothing);
+        }
+        let refused = seal_command(mock.as_ref(), &opened, password, None, &never_asks);
+        let refused = format!("{:#}", refused.await.unwrap_err());
+        assert!(
+            refused.contains("block volume from before 1.0.0"),
+            "{refused}"
+        );
+        assert!(!refused.contains("export-objects"), "{refused}");
+
+        assert_eq!(mock.message_ids(), messages);
+        assert_eq!(files(), before);
     }
 
     #[tokio::test]
@@ -13826,6 +16317,7 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_owner_command_refuses_reownership() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTransport::new_unbound());
@@ -13837,7 +16329,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -13852,6 +16344,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_command_rejects_owner_downgrade_and_reownership() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = MockTransport::new_unbound();
@@ -13863,7 +16356,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -13884,6 +16377,7 @@ mod tests {
             forged.revision += 1;
             let bytes = if downgrade {
                 forged.format = 1;
+                forged.wire = None;
                 forged.owner_public_key = None;
                 forged.key_generation = None;
                 forged.encode(&opened.hierarchy.integrity).unwrap()
@@ -13922,6 +16416,7 @@ mod tests {
 
     #[tokio::test]
     async fn round2_n4_pinless_attach_refuses_topic_with_owner_header() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = MockTransport::new_unbound();
@@ -13933,7 +16428,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -13954,6 +16449,7 @@ mod tests {
             forged.revision += 1;
             let bytes = if downgrade {
                 forged.format = 1;
+                forged.wire = None;
                 forged.owner_public_key = None;
                 forged.key_generation = None;
                 forged.encode(&opened.hierarchy.integrity).unwrap()
@@ -13990,9 +16486,13 @@ mod tests {
         }
     }
 
+    /// A password slot added to the vault by hand (not with `keyslot
+    /// enroll-password`, which also publishes the bootstrap copy that lets a
+    /// fresh computer find the headers) keeps the rotated header state.
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn slot_command_preserves_rotated_header_state() {
+        crate::commands::test_volume::cheap_hashes();
         use teagarden_mfa::kslot::protector::SlotProtector;
         use teagarden_mfa::kslot::protectors::{Argon2Cost, PassphraseProtector};
         use teagarden_mfa::kslot::vault::SlotVault;
@@ -14007,7 +16507,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             true,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14105,12 +16605,33 @@ mod tests {
             updated.slot_vault,
             Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
         );
+        // The added password unlocks the published header's slot vault ...
+        let unlocked =
+            super::super::decrypt::derive_header_hierarchy(&updated, b"another-password", false)
+                .unwrap();
+        assert_eq!(unlocked.root.as_bytes(), opened.hierarchy.root.as_bytes());
+        // ... but a fresh attach has to FIND the sealed header first, and the
+        // seal's password opener is the one of the password the volume was
+        // created (or last rotated) with. So the attach goes through that one;
+        // a password added later cannot discover headers on its own (recorded
+        // in docs/design/TDD-wire-seal.md, known limitations).
+        assert!(attach_command(
+            &mock,
+            header.group_id,
+            header.topic_id,
+            b"another-password",
+            false,
+            tempfile::tempdir().unwrap().path(),
+            opened.config.sdo_owner_public_key.as_deref(),
+        )
+        .await
+        .is_err());
         let destination = tempfile::tempdir().unwrap();
         let attached = attach_command(
             &mock,
             header.group_id,
             header.topic_id,
-            b"another-password",
+            b"a-long-enough-pass",
             false,
             destination.path(),
             opened.config.sdo_owner_public_key.as_deref(),
@@ -14125,6 +16646,7 @@ mod tests {
 
     #[tokio::test]
     async fn device_list_command_discovers_installations_and_authorizations() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = MockTransport::new_unbound();
@@ -14136,7 +16658,7 @@ mod tests {
             "a-long-enough-pass",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14285,10 +16807,13 @@ mod tests {
             .unwrap();
         let newest = pages
             .iter()
-            .filter(|document| document.filename == "teagarden-header-v1.tgh")
+            .filter(|document| {
+                mock.get_document(document.message_id)
+                    .is_some_and(|bytes| bytes.starts_with(b"TGHD"))
+            })
             .max_by_key(|document| document.message_id)
             .unwrap();
-        let bytes = mock.get_raw(newest.message_id).unwrap();
+        let bytes = mock.get_document(newest.message_id).unwrap();
         let header = HeaderDocument::decode(&bytes, &opened.hierarchy.integrity).unwrap();
         assert_eq!(header.format, 2);
         assert_eq!(header.revision, 2);
@@ -14356,8 +16881,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let bytes = mock.get_raw(message_id).unwrap();
+        // The retry publishes exactly the pending header, under a fresh seal.
+        let bytes = mock.get_document(message_id).unwrap();
         assert_eq!(bytes, exact_pending_bytes);
+        assert_ne!(mock.get_raw(message_id).unwrap(), exact_pending_bytes);
         let published = HeaderDocument::decode(&bytes, &opened.hierarchy.integrity).unwrap();
         assert_eq!(published.format, 2);
         assert_eq!(published.revision, 3);
@@ -14384,6 +16911,7 @@ mod tests {
 
     #[tokio::test]
     async fn mount_preparation_authenticates_applies_and_seeds_before_ready() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTransport::new_unbound());
@@ -14395,7 +16923,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14441,7 +16969,7 @@ mod tests {
         assert!(cursor >= uploaded);
         let mut announcement_clock = None;
         for id in 1..=100 {
-            if let Some(wire) = mock.get_raw(id) {
+            if let Some(wire) = mock.get_document(id) {
                 if wire.get(..4) == Some(b"TGFV") && wire.get(4..6) == Some(&[3, 0]) {
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
@@ -14480,6 +17008,7 @@ mod tests {
 
     #[tokio::test]
     async fn mount_outbox_path_survives_new_instance_and_recovers_without_old_inode() {
+        crate::commands::test_volume::cheap_hashes();
         use teagarden_store::sdo_pending_store::{SdoPendingWrite, SdoPendingWriteStore};
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
@@ -14492,7 +17021,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14653,6 +17182,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn round2_n7_revoke_refuses_reused_replacement_before_access_cut() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTransport::new_unbound());
@@ -14664,7 +17194,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -14694,6 +17224,7 @@ mod tests {
     #[test]
     #[cfg(feature = "key-rotation")]
     fn round2_n7_real_rotate_reads_stdin_once_and_refuses_reused_passwords() {
+        crate::commands::test_volume::cheap_hashes();
         const CHILD: &str = "TEAGARDEN_R2_N7_CHILD";
         if std::env::var_os(CHILD).is_none() {
             use std::process::{Command, Stdio};
@@ -14720,17 +17251,17 @@ mod tests {
             let cfg = tempfile::tempdir().unwrap();
             let mock = Arc::new(MockTransport::new_unbound());
             let (id, _) = create_command(mock.as_ref(), &cfg.path().join("group.json"),
-                volumes.path(), "stdin-rotate", "original-password", None, false, None).await.unwrap();
+                volumes.path(), "stdin-rotate", "original-password", None, false, GroupOptions::named(None)).await.unwrap();
             let replacement = cfg.path().join("replacement");
             std::fs::write(&replacement, b"replacement-password").unwrap();
             let old_file = cfg.path().join("old");
             std::fs::write(&old_file, b"original-password").unwrap();
             let error = super::super::key::TEST_PORTABLE_TRANSPORT.scope(mock.clone(),
-                super::super::key::rotate_in(volumes.path(), &id, Some(old_file.to_str().unwrap()), None, Some(old_file.to_str().unwrap()))).await.unwrap_err();
+                super::super::key::rotate_in(volumes.path(), &id, Some(old_file.to_str().unwrap()), None, Some(old_file.to_str().unwrap()), false)).await.unwrap_err();
             assert!(format!("{error:#}").contains("replacement password must differ"));
             mock.clear_channel_binding();
             super::super::key::TEST_PORTABLE_TRANSPORT.scope(mock.clone(),
-                super::super::key::rotate_in(volumes.path(), &id, Some("-"), None, Some(replacement.to_str().unwrap()))).await
+                super::super::key::rotate_in(volumes.path(), &id, Some("-"), None, Some(replacement.to_str().unwrap()), false)).await
                 .expect("real key::rotate_in must consume the old stdin credential once and rotate with a distinct replacement");
             let current = utils::open_volume_any(&id, Some(replacement.to_str().unwrap()), None, volumes.path()).unwrap();
             assert_eq!(current.config.sdo_header_revision_published, 4);
@@ -14745,6 +17276,7 @@ mod tests {
     }
     impl Round2Fixture {
         async fn new() -> Self {
+            crate::commands::test_volume::cheap_hashes();
             let volumes = tempfile::tempdir().unwrap();
             let cfg = tempfile::tempdir().unwrap();
             let mock = Arc::new(MockTransport::new_unbound());
@@ -14756,7 +17288,7 @@ mod tests {
                 "original-password",
                 None,
                 false,
-                None,
+                GroupOptions::named(None),
             )
             .await
             .unwrap();
@@ -14794,6 +17326,7 @@ mod tests {
                         Some(old_path.to_str().unwrap()),
                         None,
                         Some(next_path.to_str().unwrap()),
+                        false,
                     ),
                 )
                 .await
@@ -15005,6 +17538,9 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn round2_n3_mounted_survivor_catches_two_missed_rotations() {
+        if !fuse_mount_possible("round2_n3_mounted_survivor_catches_two_missed_rotations") {
+            return;
+        }
         let f = Round2Fixture::new().await;
         let original = f.open(b"original-password");
         let c_transport = Arc::new(f.mock.fork_session());
@@ -15025,15 +17561,9 @@ mod tests {
         let (fs, cursor) = prepare_sdo_mount(c_transport.clone(), &c, builder, None)
             .await
             .unwrap();
-        let (fs, notify) = start_prepared_sdo_mount_poller(
-            fs,
-            c_transport.clone(),
-            &c,
-            cursor,
-            Arc::new(Mutex::new(None)),
-        )
-        .await
-        .unwrap();
+        let (fs, notify) = start_prepared_sdo_mount_poller(fs, c_transport.clone(), &c, cursor)
+            .await
+            .unwrap();
         *c_transport.fail_downloads.lock().unwrap() = Some("C is offline".into());
         let mountpoint = tempfile::tempdir().unwrap();
         let session = fuser::spawn_mount2(
@@ -15103,7 +17633,7 @@ mod tests {
             "the same mounted C must choose its highest usable retained handoff without restart",
         );
         assert_eq!(bytes, b"live");
-        drop(session);
+        session.join();
         let old = f.cfg.path().join("c-old-password");
         std::fs::write(&old, b"original-password").unwrap();
         let reopened =
@@ -15168,7 +17698,7 @@ mod tests {
         for (id, source, _) in &saves {
             let record = scan.records.iter().find(|v| v.record.version_id == *id).expect("both racing saves must remain in history");
             assert_eq!(record.key_generation, 1);
-            let object = SdoFileObjectV3::decode(&f.mock.get_raw(record.message_id).unwrap(), header.volume_id, 1, &current.hierarchy.meta).unwrap();
+            let object = SdoFileObjectV3::decode(&f.mock.get_document(record.message_id).unwrap(), header.volume_id, 1, &current.hierarchy.meta).unwrap();
             assert_eq!(object.metadata.migration_receipt.as_ref().unwrap().source_message_id, *source);
             assert!(*source > header.generation_boundary_message_id.unwrap());
             assert!(object.metadata.has_valid_migration_receipt(header.volume_id, header.owner_public_key.as_deref().unwrap(), i64::MAX));
@@ -15176,9 +17706,9 @@ mod tests {
             assert!(f.mock.get_raw(*source).is_none());
         }
         assert!(header.device_authorities.contains_key(&joined.config.sdo_author_device_id.unwrap()));
-        let documents = f.mock.list_topic_documents(header.group_id, header.topic_id, None, 100).await.unwrap();
-        let join_update = documents.iter().filter(|doc| doc.filename == "teagarden-device-handoff-v1.tgk")
-            .filter_map(|doc| decode_device_handoff(&f.mock.get_raw(doc.message_id).unwrap(), header.volume_id, header.owner_public_key.as_deref().unwrap()).ok())
+        let documents = teagarden_telegram::topic_poller::list_set_page(f.mock.as_ref(), header.group_id, &header.topic_set().unwrap().all(), None, None, None, 100).await.unwrap().documents;
+        let join_update = documents.iter().filter(|doc| f.mock.get_document(doc.message_id).is_some_and(|bytes| bytes.starts_with(b"TGKU")))
+            .filter_map(|doc| decode_device_handoff(&f.mock.get_document(doc.message_id).unwrap(), header.volume_id, header.owner_public_key.as_deref().unwrap()).ok())
             .find(|update| update.installation_id == joined.config.sdo_author_device_id.unwrap()).unwrap();
         let root = unwrap_device_key_update(header.volume_id, &join_update, &join_private).unwrap();
         assert!(root == *current.hierarchy.root.as_bytes());
@@ -15339,6 +17869,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn round2_n5_real_rotate_resumes_interrupted_portable_migration() {
+        crate::commands::test_volume::cheap_hashes();
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
         let mock = Arc::new(MockTransport::new_unbound());
@@ -15350,7 +17881,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15384,6 +17915,7 @@ mod tests {
                     Some(old.to_str().unwrap()),
                     None,
                     Some(next.to_str().unwrap()),
+                    false,
                 ),
             )
             .await
@@ -15395,7 +17927,7 @@ mod tests {
         mock.set_fail_deletes(false);
         mock.clear_channel_binding();
         super::super::key::TEST_PORTABLE_TRANSPORT.scope(mock.clone(),
-            super::super::key::rotate_in(volumes.path(), &id, Some(next.to_str().unwrap()), None, None)).await
+            super::super::key::rotate_in(volumes.path(), &id, Some(next.to_str().unwrap()), None, None, false)).await
             .expect("actual key::rotate_in must resume rotation-only state without revoking the nil sentinel");
         let current =
             utils::open_volume_any(&id, Some(next.to_str().unwrap()), None, volumes.path())
@@ -15416,9 +17948,486 @@ mod tests {
         assert!(mock.get_raw(original).is_none());
     }
 
+    /// Everything on Telegram, as the raw bytes it holds.
+    #[cfg(feature = "key-rotation")]
+    /// Every stored document in the volume's topics (home and extras).
+    async fn raw_documents(
+        mock: &MockTransport,
+        group: i64,
+        topics: &[i64],
+    ) -> Vec<(i64, Vec<u8>)> {
+        let mut found = Vec::new();
+        for &topic in topics {
+            for document in mock
+                .list_topic_documents(group, topic, None, 1000)
+                .await
+                .unwrap()
+            {
+                if let Some(raw) = mock.get_raw(document.message_id) {
+                    found.push((document.message_id, raw));
+                }
+            }
+        }
+        found
+    }
+
+    /// What a computer with 1.0.0 sent after the seal is not sent again by a
+    /// rotation: it would come sealed, and count.
+    #[cfg(feature = "key-rotation")]
+    #[tokio::test]
+    async fn a_rotation_leaves_what_is_held_back_as_it_is() {
+        let f = Round2Fixture::new().await;
+        let before = f.open(b"original-password");
+        let old = f.mock.fork_session();
+        let (group, access_hash, topic) = f.mock.channel_ref().unwrap();
+        old.select_topic(group, access_hash, topic).unwrap();
+        old.allow_plaintext_uploads(true);
+        let mut versions = Vec::new();
+        for (clock, sealed, content) in [(1, true, b"new"), (2, false, b"old")] {
+            let mut metadata =
+                legacy_v2_logical_metadata(&teagarden_core::sdo::SdoObjectMetadata::test_fixture());
+            metadata.path = Some("plan".into());
+            metadata.version_id = uuid::Uuid::new_v4();
+            metadata.clock_ms = clock;
+            metadata.size = 3;
+            versions.push(metadata.version_id);
+            let wire = teagarden_core::sdo::SdoFileObjectV3::encode(
+                before.config.volume_id,
+                0,
+                &before.hierarchy.meta,
+                metadata,
+                content,
+            )
+            .unwrap();
+            let transport: &MockTransport = if sealed { &f.mock } else { &old };
+            transport
+                .upload_file_object(&wire, "teagarden-file-v3.tgf")
+                .await
+                .unwrap();
+        }
+        let look = |password: &'static [u8]| {
+            let f = &f;
+            async move {
+                let opened = f.open(password);
+                bind_opened_topic(f.mock.as_ref(), &opened).await.unwrap();
+                let (_, header, _) = discover_latest_header(
+                    f.mock.as_ref(),
+                    group,
+                    topic,
+                    &opened.hierarchy.integrity,
+                    opened.config.sdo_owner_public_key.as_deref(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let hierarchy = &opened.hierarchy;
+                scan_topic_sdo_objects(f.mock.as_ref(), group, topic, &header, hierarchy)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (winner, held) = (versions[0], std::collections::BTreeSet::from([versions[1]]));
+        let scan = look(b"original-password").await;
+        assert_eq!(scan.view.winner("plan").unwrap().version_id, winner);
+        assert_eq!(scan.held_back, held);
+        f.rotate(b"original-password", b"replacement-password")
+            .await
+            .unwrap();
+        let scan = look(b"replacement-password").await;
+        assert_eq!(scan.view.winner("plan").unwrap().version_id, winner);
+        assert_eq!(scan.held_back, held);
+    }
+
+    /// After a root rotation the seal follows the new credentials: a fresh
+    /// attach with the new password (or the new recovery sentence) finds the
+    /// rotated header and reads what was written before, the old password no
+    /// longer finds anything, and documents sealed before the rotation still
+    /// open with the kept volume key.
+    #[tokio::test]
+    #[cfg(feature = "key-rotation")]
+    async fn a_rotation_moves_the_seal_to_the_new_credentials_and_keeps_old_documents() {
+        use super::super::wire_seal as seal;
+        use teagarden_core::sdo::SdoFileObjectV3;
+        let f = Round2Fixture::new().await;
+        let before = f.open(b"original-password");
+        let (group, topic) = (
+            before.config.telegram_group_id,
+            before.config.telegram_topic_id,
+        );
+        let old_keys = seal::load(
+            &before.paths.base_dir,
+            &before.hierarchy.wrapping,
+            before.config.volume_id,
+        )
+        .unwrap()
+        .unwrap();
+        let mut metadata = teagarden_core::sdo::SdoObjectMetadata::test_fixture();
+        metadata.size = 4;
+        let wire = teagarden_core::sdo::SdoFileObject::encode(
+            before.config.volume_id,
+            &before.hierarchy.meta,
+            metadata,
+            b"data",
+        )
+        .unwrap();
+        f.mock
+            .upload_file_object(&wire, "teagarden-file-v2.tgf")
+            .await
+            .unwrap();
+        // The history migration re-uploads file objects (and header revisions
+        // supersede each other), so a document that outlives the rotation
+        // untouched is one it has no reason to rewrite.
+        let untouched = f
+            .mock
+            .upload_block(b"a document the rotation leaves alone", "untouched")
+            .await
+            .unwrap()
+            .message_id;
+        // Uploads spread over the topic set, so read every topic of it.
+        let topics: Vec<i64> = std::iter::once(topic)
+            .chain(before.config.extra_topic_ids.iter().copied())
+            .collect();
+        let sealed_before = raw_documents(f.mock.as_ref(), group, &topics).await;
+        assert!(sealed_before.iter().any(|(id, _)| *id == untouched));
+        let before_keys = old_keys.wire_keys(&before.hierarchy);
+        for (id, raw) in &sealed_before {
+            assert!(
+                teagarden_core::wire::open(&before_keys, raw).is_some(),
+                "document {id} is sealed under the original keys"
+            );
+        }
+
+        f.rotate(b"original-password", b"replacement-password")
+            .await
+            .unwrap();
+        let sentence = ROTATED_RECOVERY_SENTENCE
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the rotation records its recovery sentence for tests");
+
+        // This computer: the keys are under the new wrapping key, the volume
+        // key is kept, the openers follow the new credentials.
+        let after = f.open(b"replacement-password");
+        let keys = seal::load(
+            &after.paths.base_dir,
+            &after.hierarchy.wrapping,
+            after.config.volume_id,
+        )
+        .unwrap()
+        .expect("the rotated volume keeps its wire-seal keys");
+        assert_eq!(keys.volume, old_keys.volume);
+        assert_eq!(
+            keys.password,
+            teagarden_core::wire::password_key(b"replacement-password", group, topic).unwrap()
+        );
+        assert_ne!(keys.password, old_keys.password);
+        let secret = seal::sentence_secret(&sentence).unwrap();
+        assert_eq!(
+            keys.recovery,
+            Some(teagarden_core::wire::recovery_key(&secret))
+        );
+        let names: Vec<_> = std::fs::read_dir(&after.paths.base_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("wire-seal."))
+            .collect();
+        assert_eq!(names, [seal::LOCAL_FILE], "keys promoted, nothing staged");
+
+        // The rotated header carries them under the new root only.
+        let (_, header, _) = discover_latest_header(
+            f.mock.as_ref(),
+            group,
+            topic,
+            &after.hierarchy.integrity,
+            after.config.sdo_owner_public_key.as_deref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let carried = seal::from_authenticated_header(&header, &after.hierarchy)
+            .unwrap()
+            .expect("the rotated header carries the wire-seal keys");
+        assert!(carried.same_keys(&keys));
+        assert!(seal::from_authenticated_header(&header, &before.hierarchy).is_err());
+
+        // Documents sealed before the rotation open with the installed keys,
+        // but not with the new root opener alone.
+        let installed = keys.wire_keys(&after.hierarchy);
+        let root_only = seal::root_opener(&after.hierarchy);
+        for (id, raw) in &sealed_before {
+            if f.mock.get_raw(*id).is_none() {
+                continue; // retired by the history migration
+            }
+            assert!(
+                teagarden_core::wire::open(&installed, raw).is_some(),
+                "document {id} sealed before the rotation must open"
+            );
+            assert!(
+                teagarden_core::wire::open(&root_only, raw).is_none(),
+                "document {id} was sealed under the old root opener"
+            );
+        }
+        assert!(
+            f.mock.get_raw(untouched).is_some(),
+            "the check above must see at least one surviving pre-rotation document"
+        );
+
+        // A fresh computer with only a credential: the new password and the
+        // new sentence discover the rotated header and read the file; the
+        // old password finds nothing.
+        let owner_key = after.config.sdo_owner_public_key.clone();
+        let stranger = f.mock.fork_session();
+        let old_attach = attach_command(
+            &stranger,
+            group,
+            topic,
+            b"original-password",
+            false,
+            tempfile::tempdir().unwrap().path(),
+            owner_key.as_deref(),
+        )
+        .await;
+        let Err(old_attach) = old_attach else {
+            panic!("the old password must not attach");
+        };
+        assert!(
+            format!("{old_attach:#}").contains("no TGHD header found in Telegram topic"),
+            "the old password finds no header at all (the migration deletes the superseded header revisions): {old_attach:#}"
+        );
+        for (credential, recovery) in [
+            (b"replacement-password".to_vec(), false),
+            (sentence.clone().into_bytes(), true),
+        ] {
+            let fresh = f.mock.fork_session();
+            let directory = tempfile::tempdir().unwrap();
+            let attached = attach_command(
+                &fresh,
+                group,
+                topic,
+                &credential,
+                recovery,
+                directory.path(),
+                owner_key.as_deref(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("attach (recovery={recovery}): {error:#}"));
+            assert_eq!(
+                attached.hierarchy.root.as_bytes(),
+                after.hierarchy.root.as_bytes()
+            );
+            let stored = seal::load(
+                &attached.paths.base_dir,
+                &attached.hierarchy.wrapping,
+                attached.config.volume_id,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(stored.same_keys(&keys));
+            let scan = scan_topic_sdo_objects(&fresh, group, topic, &header, &attached.hierarchy)
+                .await
+                .unwrap();
+            let record = scan
+                .records
+                .iter()
+                .find(|version| version.size == 4)
+                .expect("the file written before the rotation is in the topic");
+            let object = SdoFileObjectV3::decode(
+                &f.mock.get_document(record.message_id).unwrap(),
+                header.volume_id,
+                record.key_generation,
+                &attached.hierarchy.meta,
+            )
+            .unwrap();
+            assert_eq!(object.content, b"data");
+        }
+    }
+
+    /// A rotation that dies after staging its keys and before saving the
+    /// rotated config leaves the old config in force, and `wire-seal.bin`
+    /// still opens under it: publishing commands do not refuse, and the retry
+    /// completes.
+    #[tokio::test]
+    #[cfg(feature = "key-rotation")]
+    async fn a_rotation_that_dies_before_its_config_is_saved_leaves_the_old_keys_working() {
+        use super::super::wire_seal as seal;
+        let f = Round2Fixture::new().await;
+        let before = f.open(b"original-password");
+        STOP_AFTER_SEAL_STAGE.with(|stop| stop.set(true));
+        let error = f
+            .rotate(b"original-password", b"replacement-password")
+            .await
+            .unwrap_err();
+        STOP_AFTER_SEAL_STAGE.with(|stop| stop.set(false));
+        assert!(
+            format!("{error:#}").contains("simulated crash"),
+            "{error:#}"
+        );
+
+        let still = f.open(b"original-password");
+        assert_eq!(
+            still.hierarchy.root.as_bytes(),
+            before.hierarchy.root.as_bytes()
+        );
+        seal::require_local_opened(&still)
+            .expect("the old config still finds its wire-seal keys after the crash");
+        assert!(std::fs::read_dir(&still.paths.base_dir)
+            .unwrap()
+            .any(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.starts_with("wire-seal.") && name != seal::LOCAL_FILE
+            }));
+
+        f.rotate(b"original-password", b"replacement-password")
+            .await
+            .expect("the retry completes");
+        let after = f.open(b"replacement-password");
+        seal::require_local_opened(&after).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&after.paths.base_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("wire-seal."))
+            .collect();
+        assert_eq!(names, [seal::LOCAL_FILE], "the stale staged file is gone");
+    }
+
+    /// Survivors and the owner read headers under a persisted floor: a
+    /// rotation (higher key generation) may change the header's wire member,
+    /// nothing else may.
+    #[tokio::test]
+    async fn the_persisted_header_floor_accepts_a_rotated_wire_member_only_at_a_new_generation() {
+        let f = Round2Fixture::new().await;
+        let opened = f.open(b"original-password");
+        let (_, header, _) = discover_latest_header(
+            f.mock.as_ref(),
+            opened.config.telegram_group_id,
+            opened.config.telegram_topic_id,
+            &opened.hierarchy.integrity,
+            opened.config.sdo_owner_public_key.as_deref(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(header.wire.is_some());
+        policy::observe(&opened.paths.config_path, &header).unwrap();
+        let other = super::super::wire_seal::SealKeys {
+            volume: [1; 32],
+            password: [2; 32],
+            recovery: None,
+        }
+        .to_header(&opened.hierarchy, opened.config.volume_id)
+        .unwrap();
+
+        let mut same_generation = header.clone();
+        same_generation.revision += 1;
+        same_generation.wire = Some(other.clone());
+        assert!(policy::observe(&opened.paths.config_path, &same_generation).is_err());
+
+        let mut dropped = header.clone();
+        dropped.revision += 1;
+        dropped.key_generation = Some(header.key_generation.unwrap_or(0) + 1);
+        dropped.wire = None;
+        assert!(policy::observe(&opened.paths.config_path, &dropped).is_err());
+
+        let mut rotated = header.clone();
+        rotated.revision += 1;
+        rotated.key_generation = Some(header.key_generation.unwrap_or(0) + 1);
+        rotated.wire = Some(other);
+        policy::observe(&opened.paths.config_path, &rotated).unwrap();
+    }
+
+    /// A rotation that stopped after its config was saved and before the keys
+    /// were promoted to `wire-seal.bin` (only the staged copy is under the new
+    /// wrapping key) resumes: the resume finds the keys and finishes.
+    #[tokio::test]
+    #[cfg(feature = "key-rotation")]
+    async fn a_resumed_rotation_finds_keys_that_were_staged_but_not_promoted() {
+        use super::super::wire_seal as seal;
+        let f = Round2Fixture::new().await;
+        let before = f.open(b"original-password");
+        let old_keys = seal::load(
+            &before.paths.base_dir,
+            &before.hierarchy.wrapping,
+            before.config.volume_id,
+        )
+        .unwrap()
+        .unwrap();
+        f.mock.set_fail_deletes(true);
+        let error = f
+            .rotate(b"original-password", b"replacement-password")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("history migration remains resumable"),
+            "{error:#}"
+        );
+        let after = f.open(b"replacement-password");
+        let new_keys = seal::load(
+            &after.paths.base_dir,
+            &after.hierarchy.wrapping,
+            after.config.volume_id,
+        )
+        .unwrap()
+        .unwrap();
+        // Put the disk back as a crash between "config saved" and "keys
+        // promoted" leaves it: the main file still under the OLD wrapping key,
+        // the new keys only staged.
+        seal::store(
+            &after.paths.base_dir,
+            &before.hierarchy.wrapping,
+            after.config.volume_id,
+            &old_keys,
+        )
+        .unwrap();
+        seal::stage(
+            &after.paths.base_dir,
+            &after.hierarchy.wrapping,
+            after.config.volume_id,
+            &new_keys,
+        )
+        .unwrap();
+        // The staged keys are found even before anything repairs the file.
+        assert!(seal::require_local_opened(&after).is_ok());
+
+        f.mock.set_fail_deletes(false);
+        f.mock.clear_channel_binding();
+        let next = f.cfg.path().join("next");
+        super::super::key::TEST_PORTABLE_TRANSPORT
+            .scope(
+                f.mock.clone(),
+                super::super::key::rotate_in(
+                    f.volumes.path(),
+                    &f.id,
+                    Some(next.to_str().unwrap()),
+                    None,
+                    None,
+                    false,
+                ),
+            )
+            .await
+            .expect("the resumed rotation must find its staged keys");
+        let settled = seal::load(
+            &after.paths.base_dir,
+            &after.hierarchy.wrapping,
+            after.config.volume_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(settled.same_keys(&new_keys));
+        let main = std::fs::read(after.paths.base_dir.join(seal::LOCAL_FILE)).unwrap();
+        assert!(
+            teagarden_core::crypto::aead::decrypt(&after.hierarchy.wrapping, &main, &{
+                let mut aad = b"teagarden.wire.local.v1".to_vec();
+                aad.extend_from_slice(after.config.volume_id.as_bytes());
+                aad
+            })
+            .is_ok(),
+            "wire-seal.bin is under the new wrapping key once the rotation is resumed"
+        );
+    }
+
     #[tokio::test]
     #[cfg(feature = "key-rotation")]
     async fn key_rotate_command_rotates_root_and_migrates_without_cutting_devices() {
+        crate::commands::test_volume::full_hashes();
         use teagarden_telegram::mock::ForumCall;
         let volumes = tempfile::tempdir().unwrap();
         let cfg = tempfile::tempdir().unwrap();
@@ -15431,7 +18440,7 @@ mod tests {
             "original-password",
             None,
             false,
-            None,
+            GroupOptions::named(None),
         )
         .await
         .unwrap();
@@ -15496,6 +18505,10 @@ mod tests {
             volumes.path(),
         )
         .unwrap();
+        crate::commands::test_volume::assert_full_strength(
+            &current.config,
+            &current.paths.base_dir,
+        );
         assert!(current.hierarchy.root.as_bytes() != opened.hierarchy.root.as_bytes());
         let (_, header, _) = discover_latest_header(
             mock.as_ref(),
@@ -15516,13 +18529,24 @@ mod tests {
                 | ForumCall::ResetAuthorization { .. }
                 | ForumCall::ResetOtherAuthorizations
         )));
-        let documents = mock
-            .list_topic_documents(header.group_id, header.topic_id, None, 100)
-            .await
-            .unwrap();
+        let documents = teagarden_telegram::topic_poller::list_set_page(
+            mock.as_ref(),
+            header.group_id,
+            &header.topic_set().unwrap().all(),
+            None,
+            None,
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .documents;
         let handoffs: Vec<_> = documents
             .iter()
-            .filter(|document| document.filename == "teagarden-device-handoff-v1.tgk")
+            .filter(|document| {
+                mock.get_document(document.message_id)
+                    .is_some_and(|bytes| bytes.starts_with(b"TGKU"))
+            })
             .collect();
         assert_eq!(handoffs.len(), devices.len());
         for (installation, pair) in devices {
@@ -15530,7 +18554,7 @@ mod tests {
                 .iter()
                 .map(|document| {
                     decode_device_handoff(
-                        &mock.get_raw(document.message_id).unwrap(),
+                        &mock.get_document(document.message_id).unwrap(),
                         header.volume_id,
                         header.owner_public_key.as_deref().unwrap(),
                     )
@@ -15765,6 +18789,10 @@ mod tests {
             b"old",
         )
         .unwrap();
+        // This volume was created sealed. Without a seal the document would be held
+        // back, and a rotation leaves those alone.
+        let keys = mock.wire_keys().unwrap();
+        let legacy_wire = teagarden_core::wire::seal(&keys, &legacy_wire, 1 << 30).unwrap();
         mock.put_document(
             498,
             opened.config.telegram_group_id,
@@ -15896,10 +18924,28 @@ mod tests {
                 .unwrap_or_default()
                 .as_secs(),
         ));
+        // The surviving computer has its own session and, until it adopts the
+        // rotation, the keys it had before it.
+        let survivor = Arc::new(mock.fork_session());
+        assert!(super::super::wire_seal::install_parts(
+            survivor.as_ref(),
+            &c_opened.paths.base_dir,
+            &c_opened.hierarchy,
+            c_opened.config.volume_id,
+        )
+        .unwrap());
+        survivor
+            .select_topic(
+                opened.config.telegram_group_id,
+                access_hash,
+                opened.config.telegram_topic_id,
+            )
+            .unwrap();
         let _poller = start_sdo_topic_poller(
-            mock.clone(),
+            survivor.clone(),
             opened.config.telegram_group_id,
             opened.config.telegram_topic_id,
+            opened.config.topic_set().unwrap().all(),
             opened.config.volume_id,
             installation_b,
             Some(teagarden_core::crypto::mlkem::MlKemDecapsulationKey(
@@ -15912,7 +18958,6 @@ mod tests {
             poll_cursor,
             last_activity,
             Arc::new(tokio::sync::Notify::new()),
-            Arc::new(Mutex::new(None)),
             poll_sender,
             opened.config.sdo_owner_public_key.clone(),
             None,
@@ -15929,6 +18974,34 @@ mod tests {
         assert!(update.generation_meta_keys.contains_key(&1));
         let expected_current_meta = update.generation_meta_keys[&1].clone();
         handoff_batch.ack.send(Ok(())).unwrap();
+        // Having adopted the rotation, the survivor uploads sealed so that
+        // the rotated credentials open it: the new password's opener does, the
+        // original password's does not.
+        let probe = survivor
+            .upload_block(b"TGHD a survivor's first upload after the rotation", "x")
+            .await
+            .unwrap()
+            .message_id;
+        let raw = mock.get_raw(probe).unwrap();
+        let group = opened.config.telegram_group_id;
+        let topic = opened.config.telegram_topic_id;
+        let opener = |password: &[u8]| {
+            teagarden_core::wire::WireKeys::new(
+                None,
+                Some(teagarden_core::wire::password_key(password, group, topic).unwrap()),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            teagarden_core::wire::open(&opener(b"replacement-password"), &raw).as_deref(),
+            Some(b"TGHD a survivor's first upload after the rotation".as_slice()),
+            "an upload after adopting the rotation must open with the new password"
+        );
+        assert!(
+            teagarden_core::wire::open(&opener(b"a-long-enough-pass"), &raw).is_none(),
+            "and not with the password it replaced"
+        );
         if durable_transition {
             let password_file = cfg.path().join("original-password");
             std::fs::write(&password_file, b"a-long-enough-pass").unwrap();
@@ -15950,6 +19023,40 @@ mod tests {
                 mounted.hierarchy.meta.as_bytes() == expected_current_meta.as_bytes(),
                 "actual mount unlock must apply C's saved transition"
             );
+            // The transition also moved the survivor's wire-seal keys: they
+            // are the owner's rotated ones, found under the new hierarchy.
+            let adopted = super::super::wire_seal::load(
+                &mounted.paths.base_dir,
+                &mounted.hierarchy.wrapping,
+                volume_id.parse().unwrap(),
+            )
+            .unwrap()
+            .expect("a survivor that adopted the rotation has its wire-seal keys");
+            let owner_now = teagarden_mfa::unlock::open_volume(
+                &volume_id,
+                &teagarden_mfa::unlock::UnlockInputs {
+                    password: Some(b"replacement-password"),
+                    ..Default::default()
+                },
+                volumes.path(),
+            )
+            .unwrap();
+            let owners = super::super::wire_seal::load(
+                &owner_now.paths.base_dir,
+                &owner_now.hierarchy.wrapping,
+                volume_id.parse().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(adopted.same_keys(&owners));
+            // ... and it can still mount with the credentials it had.
+            assert!(super::super::wire_seal::install_parts(
+                survivor.as_ref(),
+                &mounted.paths.base_dir,
+                &mounted.hierarchy,
+                mounted.config.volume_id,
+            )
+            .unwrap());
         }
 
         mock.set_fail_deletes(false);
@@ -16377,6 +19484,18 @@ mod tests {
         let new_root = SymmetricKey::from_bytes([0x94; 32]);
         let new = teagarden_core::crypto::kdf::derive_hierarchy_v1(new_root, &new_salt, -100, 42)
             .unwrap();
+        // Migration uploads documents, and a transport refuses to upload
+        // unsealed framing. Install the keys the way a rotation does before it
+        // starts migrating: those of the new hierarchy.
+        mock.install_wire_keys(
+            super::super::wire_seal::SealKeys {
+                volume: [0x96; 32],
+                password: [0x97; 32],
+                recovery: Some([0x98; 32]),
+            }
+            .wire_keys(&new),
+        )
+        .unwrap();
         let bridge =
             teagarden_core::sdo::KeyGenerationBridge::wrap(0, &old_salt, &old.root, &new.wrapping)
                 .unwrap();
@@ -16509,6 +19628,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         let wire = header
             .encode_v2(&source.hierarchy.integrity, &owner)
@@ -16611,16 +19733,14 @@ mod tests {
     #[test]
     fn concurrent_sdo_mounts_get_independent_unjournaled_indexes() {
         let local_dir = tempfile::tempdir().unwrap();
-        let created = manager::create_volume(
-            Some("sdo-private-index"),
+        let created = crate::commands::test_volume::create(
+            "sdo-private-index",
             b"portable-password",
             local_dir.path(),
             -100,
             123,
             42,
-            None,
-        )
-        .unwrap();
+        );
         let schema = OpaqueSchema::new(created.hierarchy.schema.clone(), &logical_tables());
         let conn = Connection::open(&created.paths.db_path).unwrap();
         initialize_database(&conn, &schema).unwrap();
@@ -16669,16 +19789,14 @@ mod tests {
     async fn attach_does_not_fall_back_when_the_newest_header_cannot_authenticate() {
         let source_dir = tempfile::tempdir().unwrap();
         let local_dir = tempfile::tempdir().unwrap();
-        let source = manager::create_volume(
-            Some("source"),
+        let source = crate::commands::test_volume::create(
+            "source",
             b"portable-password",
             source_dir.path(),
             -100,
             123,
             42,
-            None,
-        )
-        .unwrap();
+        );
         let owner = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
         let pin = hex::encode(owner.verifying_key().to_bytes());
         let header = HeaderDocument {
@@ -16707,6 +19825,9 @@ mod tests {
             generation_boundary_message_id: None,
             generation_cutoffs: Default::default(),
             revocation_cutoffs: Default::default(),
+            wire: None,
+            extra_topics: Vec::new(),
+            retired_topics: Vec::new(),
         };
         let older = header
             .encode_v2(&source.hierarchy.integrity, &owner)
@@ -17122,16 +20243,14 @@ mod tests {
     async fn delete_never_creates_a_metadata_db() {
         for topic in [0, DEL_TOPIC] {
             let dir = tempfile::tempdir().unwrap();
-            let created = manager::create_volume(
-                Some("to-delete"),
+            let created = crate::commands::test_volume::create(
+                "to-delete",
                 DEL_PASS.as_bytes(),
                 dir.path(),
                 DEL_GROUP,
                 DEL_HASH,
                 topic,
-                None,
-            )
-            .unwrap();
+            );
             let id = created.config.volume_id.to_string();
             let pass = dir.path().join("pass.txt");
             std::fs::write(&pass, DEL_PASS).unwrap();

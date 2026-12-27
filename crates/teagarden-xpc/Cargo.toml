@@ -1,0 +1,40 @@
+[package]
+name = "teagarden-xpc"
+description = "XPC transport adapter for teagarden — macOS interprocess bridge between the CLI and gateway services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "teagarden-xpc"
+path = "src/main.rs"
+
+[lib]
+name = "teagarden_xpc"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+dirs = { workspace = true }
+bincode = "1"
+libc = { workspace = true }
+teagarden-s3 = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+# The daemon binary (which sets up logging) needs the Linux volume backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing-subscriber = { workspace = true }

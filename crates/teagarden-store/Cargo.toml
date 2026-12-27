@@ -10,6 +10,12 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[features]
+default = []
+# The typed deadman-record facade and its table (removed in 0906b4c). Nothing in
+# the workspace calls it; off by default so databases keep the 1.0.0 schema.
+deadman-store = []
+
 [dependencies]
 teagarden-core = { workspace = true }
 teagarden-sharing = { workspace = true }

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -243,15 +244,7 @@ pub async fn rotate(
     password_file: Option<&str>,
     recovery_file: Option<&str>,
     new_password_file: Option<&str>,
-) -> Result<()> {
-    rotate_impl(volume, password_file, recovery_file, new_password_file).await
-}
-
-async fn rotate_impl(
-    volume: &str,
-    password_file: Option<&str>,
-    recovery_file: Option<&str>,
-    new_password_file: Option<&str>,
+    allow_visible_sizes: bool,
 ) -> Result<()> {
     rotate_in(
         &manager::default_volumes_dir(),
@@ -259,6 +252,7 @@ async fn rotate_impl(
         password_file,
         recovery_file,
         new_password_file,
+        allow_visible_sizes,
     )
     .await
 }
@@ -270,6 +264,7 @@ pub(crate) async fn rotate_in(
     password_file: Option<&str>,
     recovery_file: Option<&str>,
     new_password_file: Option<&str>,
+    allow_visible_sizes: bool,
 ) -> Result<()> {
     #[cfg(not(feature = "key-rotation"))]
     let _ = new_password_file;
@@ -366,9 +361,50 @@ pub(crate) async fn rotate_in(
         topic_id: result.config.telegram_topic_id,
     });
     let connect: ConnectTransport<'_> = Box::new(move || Box::pin(connect_telegram(channel_ref)));
-    rotate_core(volume, result, connect, &|_| {})
+    let agree = |blocks: usize| {
+        agree_to_visible_sizes(
+            blocks,
+            allow_visible_sizes,
+            std::io::stdin().is_terminal(),
+            || utils::prompt("Go on? [y/N]"),
+        )
+    };
+    rotate_core(volume, result, connect, &agree, &|_| {})
         .await
         .map(|_| ())
+}
+
+/// Tell the user what Telegram sees of the documents this rotation uploads, and
+/// go on only with a yes. They are not sealed: the programs that still use a
+/// volume from before 1.0 cannot open a sealed document, and the old messages
+/// are deleted at the end, so sealing would lock those programs out for good.
+fn agree_to_visible_sizes(
+    blocks: usize,
+    allowed: bool,
+    terminal: bool,
+    ask: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    println!(
+        "This volume is from before 1.0. Programs that old cannot open documents sealed the way \
+         newer volumes seal them, so the {blocks} re-encrypted block(s) and the metadata snapshot \
+         go to Telegram without the seal. Telegram and the members of the storage group can see \
+         how many there are and the exact size of each, as they can for the ones there now. The \
+         contents are encrypted and the names are random."
+    );
+    if allowed {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        terminal,
+        "stdin is not a terminal, so there is no one to ask. Pass --allow-visible-sizes to go \
+         on without asking. Nothing was changed."
+    );
+    let answer = ask()?;
+    anyhow::ensure!(
+        matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"),
+        "stopped. Nothing was changed."
+    );
+    Ok(())
 }
 
 #[cfg(feature = "key-rotation")]
@@ -390,6 +426,7 @@ async fn connect_telegram(channel_ref: Option<ChannelRef>) -> Option<Arc<dyn Blo
                 api_hash,
                 session_path: session_file_path().to_string_lossy().to_string(),
                 channel_ref,
+                client_profile: super::utils::client_profile_overrides(),
                 ..Default::default()
             };
             let client = TelegramClient::new(tg_config);
@@ -485,6 +522,7 @@ async fn rotate_core(
     volume: &str,
     mut result: manager::OpenVolumeResult,
     connect: ConnectTransport<'_>,
+    agree: &dyn Fn(usize) -> Result<()>,
     at: &dyn Fn(RotateStep),
 ) -> Result<RotationOutcome> {
     let volume_id_str = result.config.volume_id.to_string();
@@ -689,6 +727,7 @@ async fn rotate_core(
     }
 
     println!("Found {} block(s) below epoch {new_epoch}.", blocks.len());
+    agree(blocks.len())?;
 
     // No Telegram — refuse to advance epoch (Fix CRITICAL-1). Exit non-zero: a
     // caller that scripts rotation must be able to tell "rotated" from "did
@@ -700,6 +739,15 @@ async fn rotate_core(
              The epoch has NOT been advanced. No data has been modified."
         );
     };
+    // The re-encrypted blocks and the snapshot spread over the volume's topics
+    // like every other upload. Only the topic set goes on: this path does not
+    // seal what it uploads (`agree_to_visible_sizes` says why), and the opening
+    // keys `wire_seal::install` falls back to would make the transport refuse
+    // every upload.
+    super::wire_seal::install_topics(transport.as_ref(), &result)?;
+    transport
+        .allow_unsealed_uploads()
+        .map_err(utils::telegram_err)?;
 
     let fresh_entry = |b: &teagarden_store::block_store::BlockRecord| RotationBlock {
         block_id_hex: hex::encode(b.block_id),
@@ -1475,7 +1523,13 @@ mod tests {
         // must still fail cleanly — return an error, never panic or touch data.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let err = rt
-            .block_on(rotate("definitely-not-a-real-volume-xyz", None, None, None))
+            .block_on(rotate(
+                "definitely-not-a-real-volume-xyz",
+                None,
+                None,
+                None,
+                false,
+            ))
             .unwrap_err();
         assert!(
             err.to_string().contains("not found"),
@@ -1691,9 +1745,17 @@ mod tests {
     }
 
     fn rot_volume(rt: &tokio::runtime::Runtime) -> RotVol {
+        rot_volume_made_by(rt, |dir| {
+            super::super::test_volume::create("rot", ROT_PASS, dir, 0, 0, 0)
+        })
+    }
+
+    fn rot_volume_made_by(
+        rt: &tokio::runtime::Runtime,
+        create: impl FnOnce(&std::path::Path) -> manager::CreateVolumeResult,
+    ) -> RotVol {
         let dir = tempfile::tempdir().unwrap();
-        let created =
-            manager::create_volume(Some("rot"), ROT_PASS, dir.path(), 0, 0, 0, None).unwrap();
+        let created = create(dir.path());
         let id = created.config.volume_id.to_string();
         let mut result = manager::open_volume(&id, ROT_PASS, dir.path()).unwrap();
         let mock = Arc::new(MockTransport::new());
@@ -1846,7 +1908,7 @@ mod tests {
     ) -> Result<()> {
         let t = v.transport();
         let connect: ConnectTransport<'_> = Box::new(move || Box::pin(async move { Some(t) }));
-        rt.block_on(rotate_core("rot", v.open(), connect, at))
+        rt.block_on(rotate_core("rot", v.open(), connect, &|_| Ok(()), at))
             .map(|_| ())
     }
 
@@ -1930,13 +1992,94 @@ mod tests {
         }
     }
 
+    /// What Telegram learns from rotating an old block volume. It is the one
+    /// command of a default build that uploads without the wire seal, because
+    /// such a volume has no seal keys. The blocks and the snapshot are
+    /// encrypted and named at random, so nothing in them can be read; but no
+    /// padding hides their sizes: a block is its plaintext and 40 bytes.
+    #[test]
+    fn rotating_an_old_volume_shows_telegram_exact_sizes_and_nothing_else() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let v = rot_volume(&rt);
+        let before = v.mock.uploaded_filenames().len();
+        // As strict as the real client: only what rotate asks for goes out.
+        v.mock.refuse_unsealed_uploads();
+        rotate_with(&rt, &v, &|_| {}).unwrap();
+
+        let names = v.mock.uploaded_filenames();
+        assert!(names.len() > before + 1, "blocks and a snapshot went up");
+        for name in &names[before..] {
+            assert!(uuid::Uuid::parse_str(name).is_ok(), "{name}");
+        }
+        let contents: Vec<&[u8]> = v.expect.values().map(|c| &c[..32]).collect();
+        for id in v.mock.message_ids() {
+            let sent = v.mock.get_raw(id).unwrap();
+            for content in &contents {
+                assert!(!sent.windows(32).any(|part| part == *content));
+            }
+            assert!(!sent.starts_with(b"SQLite"), "the snapshot is encrypted");
+        }
+        let result = v.open();
+        let schema = OpaqueSchema::new(result.hierarchy.schema.clone(), &logical_tables());
+        let conn = rusqlite::Connection::open(&result.paths.db_path).unwrap();
+        let blocks = BlockStore::new(&conn, &schema).list_by_epoch(1).unwrap();
+        assert!(!blocks.is_empty());
+        for block in blocks {
+            let sent = v.mock.get_raw(block.message_id).unwrap();
+            assert_eq!(sent.len() as i64, block.plaintext_size + 40);
+        }
+    }
+
+    /// Without the user's yes nothing is connected, sent or changed.
+    #[test]
+    fn rotating_an_old_volume_asks_before_anything_happens() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let v = rot_volume(&rt);
+        let sent = v.mock.message_ids();
+        let config = std::fs::read(&v.open().paths.config_path).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let connect: ConnectTransport<'_> =
+            Box::new(|| Box::pin(async { panic!("connected before the user agreed") }));
+        let refuse = |blocks| {
+            asked.set(blocks);
+            agree_to_visible_sizes(blocks, false, true, || Ok(String::new()))
+        };
+        let outcome = rt.block_on(rotate_core("rot", v.open(), connect, &refuse, &|_| {}));
+        let Err(error) = outcome else {
+            panic!("an empty answer is a no");
+        };
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+        assert_eq!(asked.get(), v.pre_rotation_msgs.len());
+        assert_eq!(v.mock.message_ids(), sent);
+        let result = v.open();
+        assert_eq!(std::fs::read(&result.paths.config_path).unwrap(), config);
+        assert!(!RotationMarker::path(&result.paths.base_dir).exists());
+    }
+
+    #[test]
+    fn visible_sizes_need_a_yes_or_the_option() {
+        let never = || -> Result<String> { panic!("asked with nobody there or no need") };
+        let answer = |text: &'static str| move || Ok(text.to_string());
+        assert!(agree_to_visible_sizes(3, false, false, never).is_err());
+        assert!(agree_to_visible_sizes(3, true, false, never).is_ok());
+        for yes in ["y", "Y", "yes"] {
+            assert!(agree_to_visible_sizes(3, false, true, answer(yes)).is_ok());
+        }
+        for no in ["", "n", "no", "yess"] {
+            assert!(agree_to_visible_sizes(3, false, true, answer(no)).is_err());
+        }
+    }
+
     /// The review reproduction, through the real code: rotate, mount, change, crash before
     /// the unmount snapshot, recover. Every file must still read back byte-exact,
     /// and the snapshot the recovery used must already hold the rotated rows.
+    /// This one runs on a volume as the product makes it, with the full password hash.
     #[test]
     fn rotate_then_crash_in_next_session_keeps_every_file() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut v = rot_volume(&rt);
+        let mut v = rot_volume_made_by(&rt, |dir| {
+            manager::create_volume(Some("rot"), ROT_PASS, dir, 0, 0, 0, None).unwrap()
+        });
         assert_files_exact(&rt, &v, "before rotation");
         rotate_with(&rt, &v, &|_| {}).unwrap();
         assert_files_exact(&rt, &v, "after rotation");
@@ -1971,6 +2114,42 @@ mod tests {
 
         session_crashes_before_snapshot(&rt, &mut v, 1);
         recover_and_check(&rt, &v, "recovery after the post-rotation session");
+    }
+
+    /// The re-encrypted blocks and the snapshot go to the volume's topics, not
+    /// only to the one topic the connection happens to have selected.
+    #[test]
+    fn rotation_spreads_what_it_uploads_over_the_volumes_topics() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let v = rot_volume(&rt);
+        let mut opened = v.open();
+        opened.config.extra_topic_ids = vec![100, 101, 102];
+        manager::save_config_resealed(
+            &mut opened.config,
+            &opened.hierarchy,
+            &opened.paths.config_path,
+        )
+        .unwrap();
+        let set = opened.config.topic_set().unwrap().all();
+        let before = v.mock.message_ids();
+        rotate_with(&rt, &v, &|_| {}).unwrap();
+        let after = v.mock.message_ids();
+        let uploaded: Vec<i64> = after
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        assert!(
+            uploaded.len() > v.pre_rotation_msgs.len(),
+            "blocks and a snapshot"
+        );
+        for id in uploaded {
+            let topic = v.mock.upload_topic_of(id).expect("upload recorded");
+            assert!(
+                set.contains(&topic),
+                "message {id} went to topic {topic}, not {set:?}"
+            );
+        }
+        assert_files_exact(&rt, &v, "after rotation");
     }
 
     /// The step boundaries the crash matrix stops a rotation at.
@@ -2121,7 +2300,7 @@ mod tests {
     fn rotate_claims(rt: &tokio::runtime::Runtime, v: &RotVol) -> Result<Claimed> {
         let t = v.transport();
         let connect: ConnectTransport<'_> = Box::new(move || Box::pin(async move { Some(t) }));
-        rt.block_on(rotate_core("rot", v.open(), connect, &|_| {}))
+        rt.block_on(rotate_core("rot", v.open(), connect, &|_| Ok(()), &|_| {}))
             .map(|o| Claimed {
                 complete: o.complete,
                 reported: o.reported,
@@ -2440,8 +2619,7 @@ mod tests {
     #[test]
     fn rotate_takes_the_volume_lock_before_reading_its_config() {
         let dir = tempfile::tempdir().unwrap();
-        let created =
-            manager::create_volume(Some("rot"), ROT_PASS, dir.path(), 0, 0, 0, None).unwrap();
+        let created = crate::commands::test_volume::create("rot", ROT_PASS, dir.path(), 0, 0, 0);
         let id = created.config.volume_id.to_string();
         let pass = dir.path().join("pass");
         std::fs::write(&pass, ROT_PASS).unwrap();
@@ -2459,6 +2637,7 @@ mod tests {
                 Some(pass.to_str().unwrap()),
                 None,
                 None,
+                false,
             ))
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -2933,7 +3112,7 @@ mod tests {
         fn empty_volume(rt: &tokio::runtime::Runtime) -> RotVol {
             let dir = tempfile::tempdir().unwrap();
             let created =
-                manager::create_volume(Some("rot"), ROT_PASS, dir.path(), 0, 0, 0, None).unwrap();
+                crate::commands::test_volume::create("rot", ROT_PASS, dir.path(), 0, 0, 0);
             let id = created.config.volume_id.to_string();
             let mut result = manager::open_volume(&id, ROT_PASS, dir.path()).unwrap();
             let schema = OpaqueSchema::new(result.hierarchy.schema.clone(), &logical_tables());
@@ -3305,8 +3484,7 @@ mod tests {
             pub(super) fn new_volume() -> RotVol {
                 let dir = tempfile::tempdir().unwrap();
                 let created =
-                    manager::create_volume(Some("rot"), ROT_PASS, dir.path(), 0, 0, 0, None)
-                        .unwrap();
+                    crate::commands::test_volume::create("rot", ROT_PASS, dir.path(), 0, 0, 0);
                 RotVol {
                     id: created.config.volume_id.to_string(),
                     dir,
@@ -3923,7 +4101,10 @@ mod tests {
                 };
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mp)));
-                drop(session);
+                // Not `drop`: that unmounts without waiting, and the
+                // filesystem's teardown checkpoints the DB file from its
+                // thread, over whatever the test puts there next.
+                session.join();
                 force_unmount(&mp);
                 if let Err(p) = ran {
                     std::panic::resume_unwind(p);

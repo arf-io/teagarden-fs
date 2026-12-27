@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +59,7 @@ use crate::types::{
     AuthState, DocumentInfo, DownloadResult, TelegramConfig, TopicDocumentPage, TransportStats,
     UploadResult,
 };
+use crate::upload_topics::Placement;
 
 /// Trait abstracting Telegram transport operations.
 /// This allows mocking in tests and potentially swapping backends.
@@ -66,6 +67,33 @@ use crate::types::{
 pub trait BlockTransport: Send + Sync {
     /// Upload encrypted block data, returns the message ID.
     async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult>;
+
+    /// Watchers this transport wakes when Telegram pushes a new topic message,
+    /// or `None` for a transport that receives no pushes.
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        None
+    }
+
+    /// Install the topics this volume's uploads are spread over (see
+    /// [`crate::upload_topics`]). Without a call a transport uploads to its one
+    /// selected topic. A transport that cannot spread refuses a set with extra
+    /// topics rather than ignoring them.
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        if topics.extra().is_empty() {
+            Ok(())
+        } else {
+            Err(TelegramError::Upload(
+                "this transport cannot spread uploads over several topics".into(),
+            ))
+        }
+    }
+
+    /// Upload a block into the volume's home topic, whatever topics the volume
+    /// has. For standalone headers: discovery reads them there. Defaults to
+    /// [`Self::upload_block`], right for a transport with no set.
+    async fn upload_home(&self, data: &[u8], label: &str) -> Result<UploadResult> {
+        self.upload_block(data, label).await
+    }
 
     /// Upload one complete TGFV file object through the primary user MTProto session.
     /// Multi-session implementations must not route large file objects through Bot API.
@@ -190,6 +218,40 @@ pub trait BlockTransport: Send + Sync {
 
     /// Return (group_id, group_access_hash, topic_id) if forum storage is configured.
     fn channel_ref(&self) -> Option<(i64, i64, i64)>;
+
+    /// Install a volume's wire-seal keys. From then on every upload is sealed
+    /// and every download is opened transparently (see [`crate::wire`]).
+    /// Without keys a transport refuses every upload.
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        let _ = keys;
+        Err(TelegramError::Upload(
+            "this transport cannot carry sealed documents".into(),
+        ))
+    }
+
+    /// Send documents as they are while no keys are installed: random names,
+    /// but exact sizes. Only for documents that are ciphertext already and
+    /// whose readers cannot open a seal, and only after the user agreed.
+    fn allow_unsealed_uploads(&self) -> Result<()> {
+        Err(TelegramError::Upload(
+            "this transport does not send unsealed documents".into(),
+        ))
+    }
+
+    /// The wire-seal keys installed on this transport, if any.
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        None
+    }
+
+    /// Whether a document this transport has read opened under the installed
+    /// seal keys. Only someone holding the volume's keys can seal a document
+    /// that opens, so a document that does is the volume's own; one that does
+    /// not may have been posted by any member of the group. `None` when the
+    /// transport cannot tell.
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        let _ = message_id;
+        None
+    }
 }
 
 /// Forum administration on the user's own session: the shared storage group and
@@ -201,8 +263,15 @@ pub trait ForumAdmin: BlockTransport + Send + Sync {
     /// Select the `(group, topic)` used by subsequent document uploads on this session.
     fn select_topic(&self, group_id: i64, access_hash: i64, topic_id: i64) -> Result<()>;
 
-    /// Create the shared forum supergroup; returns `(group_id, group_access_hash)`.
-    async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)>;
+    /// Create the shared forum supergroup with description `about`; returns
+    /// `(group_id, group_access_hash)`.
+    async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)>;
+
+    /// Replace the group's description (`messages.editChatAbout`).
+    async fn set_group_about(&self, group_id: i64, access_hash: i64, about: &str) -> Result<()>;
+
+    /// Read the group's current description (`channels.getFullChannel`).
+    async fn group_about(&self, group_id: i64, access_hash: i64) -> Result<String>;
 
     /// Create a topic in the group; returns its topic id (root message id).
     async fn create_topic(&self, group_id: i64, group_access_hash: i64, title: &str)
@@ -216,6 +285,19 @@ pub trait ForumAdmin: BlockTransport + Send + Sync {
         group_id: i64,
         group_access_hash: i64,
         topic_id: i64,
+    ) -> Result<()>;
+
+    /// Hide the storage group in the user's own Telegram app (`hidden`): move
+    /// it into the Archive folder (`folders.editPeerFolders`, folder 1) and mute
+    /// it forever (`account.updateNotifySettings`, `mute_until` at its maximum).
+    /// With `hidden` false, put it back in the main list and unmute it. Two
+    /// calls; a failure after the first is reported with the step that failed,
+    /// and running the method again is harmless.
+    async fn set_group_hidden(
+        &self,
+        group_id: i64,
+        group_access_hash: i64,
+        hidden: bool,
     ) -> Result<()>;
 
     /// Ban a member from the shared supergroup using MTProto `channels.editBanned`.
@@ -309,10 +391,16 @@ pub struct TelegramClient {
     part_client: Mutex<Option<Client>>,
     /// Session storage retained so a QR login can set the account's home DC.
     session: Mutex<Option<Arc<SqliteSession>>>,
-    /// The single ordered update stream attached to this client's sender pool.
-    /// Nothing reads it any more (only the removed BotFather dialog did); it is
-    /// held so the connection keeps the stream it was created with.
+    /// The update stream of a session that is not logged in yet, held so the
+    /// connection keeps the stream it was created with.
     _updates: Mutex<Option<UpdateStream>>,
+    /// The task reading a logged-in session's update stream. Replacing or
+    /// dropping it stops the task.
+    update_drain: std::sync::Mutex<Option<crate::topic_watch::UpdateDrain>>,
+    /// Watchers woken by pushed topic messages; survives reconnects.
+    topic_wake: crate::topic_watch::TopicWake,
+    /// The volume's topic set, when it has more than one topic.
+    upload_topics: crate::upload_topics::UploadTopics,
     /// Cached password token from sign_in() for 2FA flow.
     password_token: Mutex<Option<PasswordToken>>,
     /// Cached authenticated user (avoids repeated get_me() calls).
@@ -322,8 +410,12 @@ pub struct TelegramClient {
     channel_cache: Mutex<Option<(i64, i64, i64)>>,
     /// Unix timestamp (seconds) of the last successful block upload.  Zero means never.
     last_upload_ok: AtomicU64,
+    /// Wire seal keys and the per-message seal cache (see [`crate::wire`]).
+    wire: crate::wire::WireState,
     /// Rolling window of recent upload timestamps (Unix seconds) for per-session rate tracking.
     upload_timestamps: Mutex<VecDeque<u64>>,
+    /// Where the documents of listed messages are.
+    locations: std::sync::Mutex<HashMap<i64, Location>>,
 }
 
 /// The result of Telegram's QR login token exchange.
@@ -457,10 +549,15 @@ impl TelegramClient {
             part_client: Mutex::new(None),
             session: Mutex::new(None),
             _updates: Mutex::new(None),
+            update_drain: std::sync::Mutex::new(None),
+            topic_wake: crate::topic_watch::TopicWake::new(),
+            upload_topics: crate::upload_topics::UploadTopics::new(),
             password_token: Mutex::new(None),
             me_cache: Mutex::new(None),
             channel_cache: Mutex::new(initial_channel),
             last_upload_ok: AtomicU64::new(0),
+            wire: crate::wire::WireState::keeping_heads(),
+            locations: std::sync::Mutex::default(),
             upload_timestamps: Mutex::new(VecDeque::new()),
         }
     }
@@ -496,11 +593,22 @@ impl TelegramClient {
                 .map_err(|e| TelegramError::Session(format!("open SQLite session: {e}")))?,
         );
         *self.session.lock().await = Some(Arc::clone(&session));
+        // One profile per installation, stored beside the session and reused at
+        // every login. This is the only sender pool: the part client and the
+        // main client below share its handle, so both send this identity.
+        let profile = crate::client_profile::ClientProfile::load_or_create(
+            &self.config.session_path,
+            &self.config.client_profile,
+        )?;
         let SenderPool {
             runner,
             updates,
             handle,
-        } = SenderPool::new(session, self.config.api_id);
+        } = SenderPool::with_configuration(
+            session,
+            self.config.api_id,
+            profile.connection_params(),
+        );
         let part_client = Client::with_configuration(
             handle.clone(),
             ClientConfiguration {
@@ -524,6 +632,21 @@ impl TelegramClient {
         Ok((client, updates))
     }
 
+    /// A session that logs in after connecting starts reading the update
+    /// stream it was connected with.
+    async fn drain_updates_after_login(&self) {
+        if let Some(updates) = self._updates.lock().await.take() {
+            self.start_update_drain(updates);
+        }
+    }
+
+    /// Read a logged-in session's pushed updates from now on, replacing any
+    /// earlier session's reader.
+    fn start_update_drain(&self, updates: UpdateStream) {
+        let drain = crate::topic_watch::spawn_drain(updates, self.topic_wake.clone());
+        *self.update_drain.lock().expect("update drain") = Some(drain);
+    }
+
     /// Connect to Telegram and restore session if available.
     pub async fn connect(&self) -> Result<AuthState> {
         tracing::info!("Connecting to Telegram...");
@@ -536,7 +659,7 @@ impl TelegramClient {
 
         if authorized {
             self.connected.store(true, Ordering::SeqCst);
-            *self._updates.lock().await = Some(updates);
+            self.start_update_drain(updates);
             *self.inner.lock().await = Some(client);
             tracing::info!("Telegram: already authenticated");
             Ok(AuthState::Authenticated)
@@ -585,6 +708,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -622,6 +746,7 @@ impl TelegramClient {
             tl::enums::auth::LoginToken::Success(value) => {
                 self.cache_qr_authorization(&value.authorization).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(QrLoginToken::Success)
             }
@@ -692,6 +817,7 @@ impl TelegramClient {
             if matches!(&result, tl::enums::auth::Authorization::Authorization(_)) {
                 self.cache_qr_authorization(&result).await?;
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 return Ok(());
             }
@@ -732,6 +858,7 @@ impl TelegramClient {
         match client.sign_in(&token.inner, code).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
@@ -758,6 +885,7 @@ impl TelegramClient {
         match client.check_password(token, password).await {
             Ok(_user) => {
                 self.connected.store(true, Ordering::SeqCst);
+                self.drain_updates_after_login().await;
                 self.save_session_inner().await?;
                 Ok(AuthState::Authenticated)
             }
@@ -786,7 +914,7 @@ impl TelegramClient {
         }
 
         self.connected.store(true, Ordering::SeqCst);
-        *self._updates.lock().await = Some(updates);
+        self.start_update_drain(updates);
         *self.inner.lock().await = Some(client);
         tracing::info!("bot session authenticated");
 
@@ -902,6 +1030,27 @@ impl TelegramClient {
         })
     }
 
+    /// Where one upload goes: the selected group, and the topic the volume's
+    /// set picks for this `placement` (the selected topic when it has no set).
+    async fn upload_route(&self, placement: Placement) -> Result<(i64, i64, i64)> {
+        let (group, hash, selected) = self.get_channel().await?;
+        Ok((group, hash, self.upload_topics.choose(placement, selected)))
+    }
+
+    async fn upload_block_placed(&self, data: &[u8], placement: Placement) -> Result<UploadResult> {
+        let wire = self.wire.prepare_upload(data)?;
+        let mut result = self
+            .upload_document_limited(
+                &wire,
+                &crate::wire::wire_document_name(),
+                self.config.max_upload_size,
+                placement,
+            )
+            .await?;
+        result.size = data.len();
+        Ok(result)
+    }
+
     /// Build a `PeerRef` for the shared forum supergroup (the peer for all
     /// upload/download/delete ops). The volume's topic is carried separately in the
     /// send's `reply_to.top_msg_id`.
@@ -918,18 +1067,8 @@ impl TelegramClient {
     /// Create the shared TeaGarden supergroup **forum** (one per TeaGarden identity).
     /// Returns `(group_id, group_access_hash)`. The caller persists these app-wide
     /// (e.g. `~/.config/teagarden/group.json`) and reuses the group for every volume.
-    pub async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
-        // Pad an unusually short title so Telegram never sees a degenerate
-        // 1-2 char group name — but never brand the padding with this tool's
-        // name; a random suffix is just as effective and reveals nothing.
-        let title: String = {
-            let t = if title.chars().count() >= 5 {
-                title.to_string()
-            } else {
-                format!("{title} {}", uuid::Uuid::new_v4().simple())
-            };
-            t.chars().take(255).collect()
-        };
+    pub async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)> {
+        let title = forum_group_title(title);
 
         let guard = self.inner.lock().await;
         let client = guard.as_ref().ok_or(TelegramError::NotConnected)?.clone();
@@ -946,7 +1085,7 @@ impl TelegramClient {
                 for_import: false,
                 forum: true,
                 title: title.clone(),
-                about: String::new(),
+                about: about.to_string(),
                 geo_point: None,
                 address: None,
                 ttl_period: None,
@@ -985,6 +1124,54 @@ impl TelegramClient {
         Ok((group_id, access_hash))
     }
 
+    /// Replace the shared group's description.
+    pub async fn set_group_about(
+        &self,
+        group_id: i64,
+        group_access_hash: i64,
+        about: &str,
+    ) -> Result<()> {
+        let client = self.connected_client().await?;
+        client
+            .invoke(&tl::functions::messages::EditChatAbout {
+                peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: group_id,
+                    access_hash: group_access_hash,
+                }),
+                about: about.to_string(),
+            })
+            .await
+            .map(|_| ())
+            .or_else(|e| {
+                // Setting the text the group already has is not a failure
+                // (a note with no room for a pad makes the same text every time).
+                if is_about_not_modified(&e.to_string()) {
+                    Ok(())
+                } else {
+                    Err(TelegramError::Api(format!("set group description: {e}")))
+                }
+            })
+    }
+
+    /// Read the shared group's current description.
+    pub async fn group_about(&self, group_id: i64, group_access_hash: i64) -> Result<String> {
+        let client = self.connected_client().await?;
+        let full = client
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                    channel_id: group_id,
+                    access_hash: group_access_hash,
+                }),
+            })
+            .await
+            .map_err(|e| TelegramError::Api(format!("read group description: {e}")))?;
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(c) => Ok(c.about),
+            tl::enums::ChatFull::Full(c) => Ok(c.about),
+        }
+    }
+
     /// Create a forum **topic** in the shared group for a volume. Returns the topic id
     /// (its root service-message id), used both to route block uploads (`top_msg_id`)
     /// and as part of the volume's key-derivation binding.
@@ -1007,7 +1194,7 @@ impl TelegramClient {
                     access_hash: group_access_hash,
                 }),
                 title,
-                icon_color: None,
+                icon_color: Some(random_topic_icon_color()),
                 icon_emoji_id: None,
                 random_id: generate_random_i64(),
                 send_as: None,
@@ -1054,7 +1241,13 @@ impl TelegramClient {
                     top_msg_id,
                 })
                 .await
-                .map_err(|e| TelegramError::Delete(format!("delete forum topic: {e}")))?;
+                .map_err(|e| {
+                    if topic_gone_on_delete(&e) {
+                        TelegramError::TopicNotFound(topic_id)
+                    } else {
+                        TelegramError::Delete(format!("delete forum topic: {e}"))
+                    }
+                })?;
             let tl::enums::messages::AffectedHistory::History(h) = affected;
             if h.offset <= 0 {
                 tracing::info!(group_id, topic_id, "Deleted forum topic and its messages");
@@ -1129,33 +1322,15 @@ impl TelegramClient {
             }
         }
 
-        // Promote with the minimum rights (see above). Raw TL, because the
-        // grammers builder has no setter for `other`.
+        // Promote with the minimum rights (see above) and an ordinary
+        // administrator title drawn at random: an empty title is itself a
+        // mark of an automated account.
         client
-            .invoke(&tl::functions::channels::EditAdmin {
-                channel: input_channel,
-                user_id: tl::enums::InputUser::from(bot_ref),
-                admin_rights: tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
-                    change_info: false,
-                    post_messages: true,
-                    edit_messages: false,
-                    delete_messages: false,
-                    ban_users: false,
-                    invite_users: false,
-                    pin_messages: false,
-                    add_admins: false,
-                    anonymous: false,
-                    manage_call: false,
-                    other: true,
-                    manage_topics: false,
-                    post_stories: false,
-                    edit_stories: false,
-                    delete_stories: false,
-                    manage_direct_messages: false,
-                    manage_ranks: false,
-                }),
-                rank: Some(String::new()),
-            })
+            .invoke(&crate::bot_identity::promote_bot_request(
+                input_channel,
+                tl::enums::InputUser::from(bot_ref),
+                crate::bot_identity::random_admin_title(),
+            ))
             .await
             .map_err(|e| {
                 TelegramError::Api(format!("promote @{uname} in the storage group: {e}"))
@@ -1166,6 +1341,18 @@ impl TelegramClient {
             "bot is an administrator of the storage group"
         );
         Ok(())
+    }
+
+    /// Open the dialog with @BotFather on this logged-in user session. Checks
+    /// that the account behind the name is Telegram's @BotFather before anything
+    /// is sent to it. Use with [`crate::botfather::Dialog`].
+    pub async fn botfather_chat(&self) -> Result<impl crate::botfather::BotFatherChat> {
+        self.ensure_connected()?;
+        let client = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().ok_or(TelegramError::NotConnected)?.clone()
+        };
+        crate::botfather::GrammersBotFather::open(client).await
     }
 
     /// Returns `None` if no upload has ever succeeded, or `Some(elapsed_seconds)` since
@@ -1205,6 +1392,40 @@ pub(crate) fn extract_flood_wait(err: &TelegramError) -> Option<u64> {
     None
 }
 
+/// Whether Telegram answered a topic's deletion with "no such topic". Its error
+/// page for deleting a topic lists `TOPIC_ID_INVALID` and no other name for it.
+/// Only this answer may count as "already deleted": a deletion that is wrongly
+/// taken for done lets `volume delete` remove the local volume, the only record
+/// of where the data is, while the data stays on Telegram.
+fn topic_gone_on_delete(error: &InvocationError) -> bool {
+    matches!(error, InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID"))
+}
+
+/// Whether Telegram answered a read of a topic with "no such topic". Its error
+/// page for `messages.getReplies` lists `TOPIC_ID_INVALID` and also
+/// `MSG_ID_INVALID`, which is how a topic whose first message is gone may be
+/// reported. A read that is wrongly taken for "gone" only names a topic in an
+/// error message. Neither name was observed against Telegram here.
+fn topic_gone_on_read(error: &InvocationError) -> bool {
+    matches!(
+        error,
+        InvocationError::Rpc(e) if e.is("TOPIC_ID_INVALID") || e.is("MSG_ID_INVALID")
+    )
+}
+
+/// Whether Telegram answered a send into a topic with "that topic was
+/// deleted". `messages.sendMedia`'s error page lists `TOPIC_DELETED` ("The
+/// specified topic was deleted", code 406) for this. Not observed against
+/// Telegram here.
+fn topic_gone_on_send(error: &InvocationError) -> bool {
+    matches!(error, InvocationError::Rpc(e) if e.is("TOPIC_DELETED"))
+}
+
+/// Telegram has published this `random_id` before.
+fn already_published(error: &InvocationError) -> bool {
+    matches!(error, InvocationError::Rpc(e) if e.is("RANDOM_ID_DUPLICATE"))
+}
+
 /// Opaque login token wrapper.
 pub struct LoginToken {
     inner: GrammersLoginToken,
@@ -1212,6 +1433,10 @@ pub struct LoginToken {
 
 #[async_trait::async_trait]
 impl BlockTransport for TelegramClient {
+    fn topic_wake(&self) -> Option<crate::topic_watch::TopicWake> {
+        Some(self.topic_wake.clone())
+    }
+
     async fn telegram_user_id(&self) -> Result<Option<i64>> {
         self.ensure_connected()?;
         if let Some(user) = self.me_cache.lock().await.as_ref() {
@@ -1251,25 +1476,73 @@ impl BlockTransport for TelegramClient {
         }
     }
 
-    async fn upload_block(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
-        self.upload_document_limited(data, filename, self.config.max_upload_size)
-            .await
+    // The caller's `_label` names the upload for logs and tests only; Telegram
+    // always receives a fresh random UUID (see `crate::wire`).
+    async fn upload_block(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        self.upload_block_placed(data, Placement::Spread).await
     }
 
-    async fn upload_file_object(&self, data: &[u8], filename: &str) -> Result<UploadResult> {
+    async fn upload_home(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        self.upload_block_placed(data, Placement::Home).await
+    }
+
+    fn set_upload_topics(&self, topics: teagarden_core::topics::TopicSet) -> Result<()> {
+        self.upload_topics.install(topics);
+        Ok(())
+    }
+
+    async fn upload_file_object(&self, data: &[u8], _label: &str) -> Result<UploadResult> {
+        let wire = self.wire.prepare_upload(data)?;
         let premium = self.premium_cache.load(Ordering::Relaxed);
-        check_file_object_size(data.len(), premium)?;
+        check_file_object_size(wire.len(), premium)?;
         let max_size = file_object_upload_limit(premium);
-        self.upload_document_limited(data, filename, max_size).await
+        let mut result = self
+            .upload_document_limited(
+                &wire,
+                &crate::wire::wire_document_name(),
+                max_size,
+                Placement::Spread,
+            )
+            .await?;
+        result.size = data.len();
+        Ok(result)
     }
 
     async fn upload_file_source(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),
-        filename: &str,
+        _label: &str,
         part_timeout: Duration,
     ) -> Result<UploadResult> {
-        self.upload_stream(source, filename, part_timeout).await
+        let inner_size = usize::try_from(source.size()).unwrap_or(usize::MAX);
+        let mut wire = self.wire.prepare_source(source)?;
+        let mut result = self
+            .upload_stream(
+                wire.as_mut(),
+                &crate::wire::wire_document_name(),
+                part_timeout,
+                Placement::Spread,
+            )
+            .await?;
+        result.size = inner_size;
+        Ok(result)
+    }
+
+    fn install_wire_keys(&self, keys: teagarden_core::wire::WireKeys) -> Result<()> {
+        self.wire.install(keys)
+    }
+
+    fn allow_unsealed_uploads(&self) -> Result<()> {
+        self.wire.allow_unsealed();
+        Ok(())
+    }
+
+    fn wire_keys(&self) -> Option<Arc<teagarden_core::wire::WireKeys>> {
+        self.wire.keys()
+    }
+
+    fn was_sealed(&self, message_id: i64) -> Option<bool> {
+        self.wire.was_sealed(message_id)
     }
 
     async fn download_block(&self, message_id: i64) -> Result<DownloadResult> {
@@ -1284,11 +1557,12 @@ impl BlockTransport for TelegramClient {
         let mut last_err = None;
         for attempt in 0..self.config.max_retries {
             match self.do_download(message_id).await {
-                Ok(result) => {
+                Ok(mut result) => {
                     self.stats.blocks_downloaded.fetch_add(1, Ordering::Relaxed);
                     self.stats
                         .bytes_downloaded
                         .fetch_add(result.data.len() as u64, Ordering::Relaxed);
+                    result.data = self.wire.open_download(message_id, result.data);
                     return Ok(result);
                 }
                 Err(e) => {
@@ -1412,7 +1686,14 @@ impl BlockTransport for TelegramClient {
             })?
         };
         if let tl::enums::InputPeer::Channel(peer) = &input_peer {
-            *self.channel_cache.lock().await = Some((group_id, peer.access_hash, topic_id));
+            // A read resolves the group; it does not choose where uploads go.
+            // With several topics read in turn, the last one read would
+            // otherwise become the upload topic. Bind only when nothing is
+            // selected yet or another group was.
+            let mut cache = self.channel_cache.lock().await;
+            if cache.is_none_or(|(cached_group, _, _)| cached_group != group_id) {
+                *cache = Some((group_id, peer.access_hash, topic_id));
+            }
         } else {
             return Err(TelegramError::Download(
                 "requested forum group did not resolve to a channel peer".into(),
@@ -1431,7 +1712,13 @@ impl BlockTransport for TelegramClient {
                 hash: 0,
             })
             .await
-            .map_err(|e| TelegramError::Download(format!("GetReplies: {e}")))?;
+            .map_err(|e| {
+                if topic_gone_on_read(&e) {
+                    TelegramError::TopicNotFound(topic_id)
+                } else {
+                    TelegramError::Download(format!("GetReplies: {e}"))
+                }
+            })?;
         let messages = match result {
             tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
             tl::enums::messages::Messages::Messages(m) => m.messages,
@@ -1465,6 +1752,7 @@ impl BlockTransport for TelegramClient {
             let Some(tl::enums::Document::Document(document)) = media.document else {
                 continue;
             };
+            self.locate(i64::from(message.id), &document);
             let Some(filename) =
                 document
                     .attributes
@@ -1494,41 +1782,22 @@ impl BlockTransport for TelegramClient {
     }
 
     async fn download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
-        self.ensure_connected()?;
-        let _permit = self
-            .download_semaphore
-            .acquire()
+        self.wire
+            .read_range(message_id, offset, len, |offset, len| {
+                self.raw_download_range(message_id, offset, len)
+            })
             .await
-            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
-        // Resolve + fetch inside the retry loop: a retry after
-        // FILE_REFERENCE_EXPIRED naturally re-resolves and gets a fresh
-        // file_reference (the P3.1 refresh-retry contract; the location CACHE
-        // with single-flight refresh is P3.1a). Hot paths in the block-device cache
-        // the parsed index, not the location.
-        self.retry_ranged("download_range", || async {
-            let (loc, _dc, _size) = self.resolve_document(message_id).await?;
-            self.get_file_range(&loc, offset, len).await
-        })
-        .await
     }
 
     async fn download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
-        self.ensure_connected()?;
-        let _permit = self
-            .download_semaphore
-            .acquire()
+        self.wire
+            .read_tail(
+                message_id,
+                len,
+                |offset, len| self.raw_download_range(message_id, offset, len),
+                |len| self.raw_download_tail(message_id, len),
+            )
             .await
-            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
-        // resolve_document already returns the document size, so the tail costs
-        // the same 2 RTTs as any ranged read (location cache = P3.1a).
-        self.retry_ranged("download_tail", || async {
-            let (loc, _dc, size) = self.resolve_document(message_id).await?;
-            let take = u64::from(len).min(size);
-            let offset = size - take; // take ≤ size, no underflow
-            let take = u32::try_from(take).unwrap_or(len);
-            self.get_file_range(&loc, offset, take).await
-        })
-        .await
     }
 
     async fn delete_message(&self, message_id: i64) -> Result<()> {
@@ -1553,6 +1822,8 @@ impl BlockTransport for TelegramClient {
 
     async fn sync_metadata(&self, data: &[u8]) -> Result<i64> {
         self.ensure_connected()?;
+        let sealed = self.wire.prepare_upload(data)?;
+        let data: &[u8] = &sealed;
         // NOT `max_upload_size` (the ~50 MB block ceiling, which exists for the
         // Bot API sessions blocks may go through): a snapshot always goes over
         // this, the user's MTProto session, whose limit is far larger.
@@ -1563,7 +1834,12 @@ impl BlockTransport for TelegramClient {
         let meta_filename = uuid::Uuid::new_v4().to_string();
 
         let result = self
-            .upload_document_limited(data, &meta_filename, MAX_METADATA_UPLOAD_BYTES)
+            .upload_document_limited(
+                data,
+                &meta_filename,
+                MAX_METADATA_UPLOAD_BYTES,
+                Placement::Spread,
+            )
             .await?;
         Ok(result.message_id)
     }
@@ -1571,7 +1847,7 @@ impl BlockTransport for TelegramClient {
     async fn fetch_metadata(&self, message_id: i64) -> Result<Vec<u8>> {
         self.ensure_connected()?;
         let result = self.do_download(message_id).await?;
-        Ok(result.data)
+        Ok(self.wire.open_download(message_id, result.data))
     }
 
     fn channel_ref(&self) -> Option<(i64, i64, i64)> {
@@ -1591,8 +1867,16 @@ impl ForumAdmin for TelegramClient {
         Ok(())
     }
 
-    async fn create_forum_group(&self, title: &str) -> Result<(i64, i64)> {
-        TelegramClient::create_forum_group(self, title).await
+    async fn create_forum_group(&self, title: &str, about: &str) -> Result<(i64, i64)> {
+        TelegramClient::create_forum_group(self, title, about).await
+    }
+
+    async fn set_group_about(&self, group_id: i64, access_hash: i64, about: &str) -> Result<()> {
+        TelegramClient::set_group_about(self, group_id, access_hash, about).await
+    }
+
+    async fn group_about(&self, group_id: i64, access_hash: i64) -> Result<String> {
+        TelegramClient::group_about(self, group_id, access_hash).await
     }
 
     async fn create_topic(
@@ -1611,6 +1895,43 @@ impl ForumAdmin for TelegramClient {
         topic_id: i64,
     ) -> Result<()> {
         TelegramClient::delete_topic(self, group_id, group_access_hash, topic_id).await
+    }
+
+    async fn set_group_hidden(
+        &self,
+        group_id: i64,
+        group_access_hash: i64,
+        hidden: bool,
+    ) -> Result<()> {
+        let client = self.connected_client().await?;
+        client
+            .invoke(&crate::hide::edit_folder_request(
+                group_id,
+                group_access_hash,
+                hidden,
+            ))
+            .await
+            .map_err(|e| {
+                TelegramError::Api(format!(
+                    "move the storage group {} the Archive: {e}",
+                    if hidden { "into" } else { "out of" }
+                ))
+            })?;
+        client
+            .invoke(&crate::hide::notify_settings_request(
+                group_id,
+                group_access_hash,
+                hidden,
+            ))
+            .await
+            .map_err(|e| {
+                TelegramError::Api(format!(
+                    "{} the storage group (it was moved {} the Archive): {e}",
+                    if hidden { "mute" } else { "unmute" },
+                    if hidden { "into" } else { "out of" }
+                ))
+            })?;
+        Ok(())
     }
 
     async fn ban_group_member(&self, group_id: i64, access_hash: i64, user_id: i64) -> Result<()> {
@@ -1758,25 +2079,144 @@ impl TelegramClient {
     }
 }
 
+/// Where a listed document is, and since when that is known.
+struct Location {
+    document: i64,
+    place: tl::enums::InputFileLocation,
+    size: u64,
+    since: std::time::Instant,
+}
+
+/// Telegram lets a file reference expire after some hours. The reads that follow a
+/// list come within minutes; after that a read asks again, and so notices a message
+/// that is gone.
+const LOCATION_AGE: Duration = Duration::from_secs(10 * 60);
+/// Upper bound on remembered locations.
+const LOCATION_LIMIT: usize = 16_384;
+
+/// Whether a read failed only because its file reference is no longer good.
+fn is_stale_reference(error: &TelegramError) -> bool {
+    error.to_string().contains("FILE_REFERENCE_")
+}
+
 impl TelegramClient {
+    fn locations(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Location>> {
+        self.locations.lock().expect("document locations")
+    }
+
+    /// Remember where the document of a listed message is.
+    fn locate(&self, message_id: i64, document: &tl::types::Document) {
+        let place = tl::types::InputDocumentFileLocation {
+            id: document.id,
+            access_hash: document.access_hash,
+            file_reference: document.file_reference.clone(),
+            thumb_size: String::new(),
+        };
+        let location = Location {
+            document: document.id,
+            place: place.into(),
+            size: document.size.max(0) as u64,
+            since: std::time::Instant::now(),
+        };
+        let mut locations = self.locations();
+        if locations.len() >= LOCATION_LIMIT && !locations.contains_key(&message_id) {
+            locations.clear();
+        }
+        let before = locations.insert(message_id, location);
+        // A message can be given another document. What was kept of the first one
+        // holds only while it is known to be the same.
+        if before.is_none_or(|before| before.document != document.id) {
+            self.wire.forget(message_id);
+        }
+    }
+
+    /// Where the document of a message is, if a list said so a short time ago.
+    fn listed_location(&self, message_id: i64) -> Option<(tl::enums::InputFileLocation, u64)> {
+        let locations = self.locations();
+        let location = locations.get(&message_id)?;
+        (location.since.elapsed() < LOCATION_AGE).then(|| (location.place.clone(), location.size))
+    }
+
+    fn forget_location(&self, message_id: i64) {
+        self.locations().remove(&message_id);
+    }
+
+    /// Stored bytes `[offset, offset + len)` of a document, before the seal is opened.
+    async fn raw_download_range(&self, message_id: i64, offset: u64, len: u32) -> Result<Vec<u8>> {
+        self.ensure_connected()?;
+        let _permit = self
+            .download_semaphore
+            .acquire()
+            .await
+            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
+        // Resolve + fetch inside the retry loop: a retry after
+        // FILE_REFERENCE_EXPIRED naturally re-resolves and gets a fresh
+        // file_reference. A message that was just listed needs no question.
+        // Hot paths in the block-device cache the parsed index, not the location.
+        self.retry_ranged("download_range", || async {
+            if let Some((loc, _size)) = self.listed_location(message_id) {
+                match self.get_file_range(&loc, offset, len).await {
+                    Err(error) if is_stale_reference(&error) => self.forget_location(message_id),
+                    read => return read,
+                }
+            }
+            let (loc, _dc, _size) = self.resolve_document(message_id).await?;
+            self.get_file_range(&loc, offset, len).await
+        })
+        .await
+    }
+
+    /// The last stored bytes of a document, before the seal is opened.
+    async fn raw_download_tail(&self, message_id: i64, len: u32) -> Result<Vec<u8>> {
+        self.ensure_connected()?;
+        let _permit = self
+            .download_semaphore
+            .acquire()
+            .await
+            .map_err(|_| TelegramError::Download("semaphore closed".into()))?;
+        // The location comes with the document's size, so the tail costs no more
+        // than any ranged read.
+        let read = |loc, size: u64| async move {
+            let take = u64::from(len).min(size);
+            let offset = size - take; // take ≤ size, no underflow
+            let take = u32::try_from(take).unwrap_or(len);
+            self.get_file_range(&loc, offset, take).await
+        };
+        self.retry_ranged("download_tail", || async {
+            if let Some((loc, size)) = self.listed_location(message_id) {
+                match read(loc, size).await {
+                    Err(error) if is_stale_reference(&error) => self.forget_location(message_id),
+                    read => return read,
+                }
+            }
+            let (loc, _dc, size) = self.resolve_document(message_id).await?;
+            read(loc, size).await
+        })
+        .await
+    }
+
     async fn upload_stream(
         &self,
         source: &mut (dyn crate::transfer::UploadSource + '_),
         filename: &str,
         timeout: Duration,
+        placement: Placement,
     ) -> Result<UploadResult> {
         self.ensure_connected()?;
         let premium = self.premium_cache.load(Ordering::Relaxed);
         let size = usize::try_from(source.size()).unwrap_or(usize::MAX);
         check_file_object_size(size, premium)?;
-        let route = self.get_channel().await?;
+        // The publication id outlives a crash: a resumed upload sends the same
+        // `random_id`, so it must go to the same topic for Telegram to drop a
+        // duplicate. A spread upload is pinned to it.
+        let publication = source.publication_id();
+        let mut route = self.upload_route(placement.pinned_to(publication)).await?;
         let client = self
             .part_client
             .lock()
             .await
             .clone()
             .ok_or(TelegramError::NotConnected)?;
-        let publication = source.publication_id();
         let input = upload_source_to_input(
             &client,
             source,
@@ -1803,13 +2243,26 @@ impl TelegramClient {
                     return Ok(result);
                 }
                 Err(error) => {
-                    if let Some(seconds) = extract_flood_wait(&error) {
+                    if matches!(error, TelegramError::TopicNotFound(gone) if self.upload_topics.retire(gone))
+                    {
+                        // Deleted under the volume: the send goes to another
+                        // topic of the set (see `upload_document_limited`).
+                        route = self.upload_route(placement.pinned_to(publication)).await?;
+                    } else if let Some(seconds) = extract_flood_wait(&error) {
                         tokio::time::sleep(Duration::from_secs(seconds)).await;
                     } else {
                         failures += 1;
                         if failures >= self.config.max_retries {
                             return Err(error);
                         }
+                        // A connection that broke needs a moment to come back. Without
+                        // a pause all tries fail within it, though the parts are there.
+                        let delay = self
+                            .config
+                            .retry_base_delay_ms
+                            .saturating_mul(1 << (failures - 1).min(16))
+                            .min(60_000);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
                 }
             }
@@ -1821,6 +2274,7 @@ impl TelegramClient {
         data: &[u8],
         filename: &str,
         max_size: usize,
+        placement: Placement,
     ) -> Result<UploadResult> {
         self.ensure_connected()?;
         if data.len() > max_size {
@@ -1865,7 +2319,7 @@ impl TelegramClient {
 
         // Upload the payload once. Publication retries reuse both the InputFile
         // and random_id; a SendMedia FLOOD_WAIT must not upload every part again.
-        let route = self.get_channel().await?;
+        let mut route = self.upload_route(placement).await?;
         let client = self
             .part_client
             .lock()
@@ -1905,6 +2359,16 @@ impl TelegramClient {
                 Err(e) => {
                     self.stats.upload_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(attempt, error = %e, "upload attempt failed");
+
+                    // The topic was deleted under the volume: stop choosing it
+                    // and send to another topic of the set. The home topic, or
+                    // a transport with no set, keeps the error.
+                    if matches!(e, TelegramError::TopicNotFound(gone) if self.upload_topics.retire(gone))
+                    {
+                        route = self.upload_route(placement).await?;
+                        last_err = Some(e);
+                        continue;
+                    }
 
                     // Detect FLOOD_WAIT / SLOWMODE_WAIT and sleep for exactly
                     // the duration Telegram requests.  Do NOT advance backoff_exponent
@@ -1961,7 +2425,7 @@ impl TelegramClient {
         let topic_i32 = i32::try_from(topic_id)
             .map_err(|_| TelegramError::Upload(format!("topic_id {topic_id} out of i32 range")))?;
 
-        let updates = client
+        let sent = client
             .invoke(&tl::functions::messages::SendMedia {
                 silent: false,
                 background: false,
@@ -1994,11 +2458,12 @@ impl TelegramClient {
                         spoiler: false,
                         file: input_file,
                         thumb: None,
-                        // Empty, not "application/octet-stream": a constant non-empty
-                        // MIME type on every upload was itself a fingerprint. Telegram
-                        // accepts an empty mime_type; it just means the client shows no
-                        // type-specific preview, matching an anonymous binary blob.
-                        mime_type: String::new(),
+                        // What Telegram's own apps send for a file whose type they
+                        // do not recognise, such as a UUID name with no extension.
+                        // An empty MIME type is something they never send, so it
+                        // marked every document; a media type would make Telegram
+                        // try to process the bytes. See docs/design/TDD-traffic-shape.md.
+                        mime_type: crate::wire::DOCUMENT_MIME_TYPE.to_string(),
                         attributes: vec![tl::enums::DocumentAttribute::Filename(
                             tl::types::DocumentAttributeFilename {
                                 file_name: filename.to_string(),
@@ -2022,8 +2487,21 @@ impl TelegramClient {
                 allow_paid_stars: None,
                 suggested_post: None,
             })
-            .await
-            .map_err(part_error)?;
+            .await;
+        let updates = match sent {
+            Ok(updates) => updates,
+            // An earlier try arrived and only its answer was lost.
+            Err(e) if already_published(&e) => {
+                let found = self
+                    .find_published(&client, filename, size, route, topic_i32)
+                    .await?;
+                return found.ok_or_else(|| part_error(e));
+            }
+            Err(e) if topic_gone_on_send(&e) => {
+                return Err(TelegramError::TopicNotFound(topic_id));
+            }
+            Err(e) => return Err(part_error(e)),
+        };
 
         let message_id = extract_new_message_id(&updates)
             .ok_or_else(|| TelegramError::Upload("SendMedia returned no new message id".into()))?;
@@ -2039,6 +2517,71 @@ impl TelegramClient {
             message_id: i64::from(message_id),
             size: actual,
         })
+    }
+
+    /// The document that an earlier try with the same `random_id` left in the topic. Its
+    /// name is a random UUID made for this one upload, so it cannot be another's.
+    async fn find_published(
+        &self,
+        client: &Client,
+        filename: &str,
+        size: usize,
+        (group_id, group_hash, _): (i64, i64, i64),
+        topic: i32,
+    ) -> Result<Option<UploadResult>> {
+        use tl::enums::{messages::Messages, Document, DocumentAttribute, Message, MessageMedia};
+        let mut offset_id = 0;
+        // It was sent moments ago. What others sent since does not fill this many pages.
+        for _ in 0..5 {
+            let page = client
+                .invoke(&tl::functions::messages::GetReplies {
+                    peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                        channel_id: group_id,
+                        access_hash: group_hash,
+                    }),
+                    msg_id: topic,
+                    offset_id,
+                    offset_date: 0,
+                    add_offset: 0,
+                    limit: 100,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await
+                .map_err(part_error)?;
+            let messages = match page {
+                Messages::ChannelMessages(m) => m.messages,
+                Messages::Messages(m) => m.messages,
+                Messages::Slice(m) => m.messages,
+                Messages::NotModified(_) => return Ok(None),
+            };
+            let Some(oldest) = messages.iter().map(Message::id).min() else {
+                return Ok(None);
+            };
+            for message in messages {
+                let Message::Message(message) = message else {
+                    continue;
+                };
+                let Some(MessageMedia::Document(media)) = message.media else {
+                    continue;
+                };
+                let Some(Document::Document(document)) = media.document else {
+                    continue;
+                };
+                let named = document.attributes.iter().any(|attribute| {
+                    matches!(attribute, DocumentAttribute::Filename(name) if name.file_name == filename)
+                });
+                if named && usize::try_from(document.size) == Ok(size) {
+                    return Ok(Some(UploadResult {
+                        message_id: i64::from(message.id),
+                        size,
+                    }));
+                }
+            }
+            offset_id = oldest;
+        }
+        Ok(None)
     }
 
     async fn do_download(&self, message_id: i64) -> Result<DownloadResult> {
@@ -2228,11 +2771,9 @@ impl TelegramClient {
     }
 
     /// Resolve a message's document into a raw `InputFileLocation`, plus its
-    /// DC id and byte size, via one `GetMessages` round-trip. This does NOT
-    /// cache today: the ranged read path (`download_range`/`download_tail`)
-    /// deliberately re-resolves on every call inside its retry closure, so a
-    /// `FILE_REFERENCE_EXPIRED` retry always gets a fresh file_reference. A
-    /// single-flight expiring location cache is P3.1a in the plan.
+    /// DC id and byte size, via one `GetMessages` round-trip. It always asks:
+    /// the ranged read path uses what a list said first (`listed_location`) and
+    /// comes here without that, or when the file reference is no longer good.
     pub async fn resolve_document(
         &self,
         message_id: i64,
@@ -2342,7 +2883,8 @@ impl TelegramClient {
                                 tokio::time::sleep(Duration::from_secs(seconds)).await;
                             } else {
                                 failures += 1;
-                                if failures >= self.config.max_retries {
+                                // The same reference would be refused again.
+                                if failures >= self.config.max_retries || is_stale_reference(&e) {
                                     return Err(e);
                                 }
                             }
@@ -2387,6 +2929,10 @@ impl TelegramClient {
             .delete_messages(channel, &ids)
             .await
             .map_err(|e| TelegramError::Delete(format!("delete: {e}")))?;
+        for &message_id in message_ids {
+            self.forget_location(message_id);
+            self.wire.forget(message_id);
+        }
 
         Ok(())
     }
@@ -2539,6 +3085,47 @@ where
     .map(|_| ())
 }
 
+/// What Telegram's answers to a missing topic mean to a deletion and to a read.
+#[cfg(test)]
+mod topic_gone_tests {
+    use super::*;
+
+    fn rpc(name: &str) -> InvocationError {
+        InvocationError::Rpc(grammers_mtsender::RpcError::from(tl::types::RpcError {
+            error_code: 400,
+            error_message: name.into(),
+        }))
+    }
+
+    #[test]
+    fn a_deletion_counts_only_topic_id_invalid_as_already_done() {
+        assert!(topic_gone_on_delete(&rpc("TOPIC_ID_INVALID")));
+        // A message-id error says nothing about the topic being deleted.
+        assert!(!topic_gone_on_delete(&rpc("MSG_ID_INVALID")));
+        assert!(!topic_gone_on_delete(&rpc("CHANNEL_INVALID")));
+        assert!(!topic_gone_on_delete(&InvocationError::Dropped));
+    }
+
+    #[test]
+    fn a_send_counts_topic_deleted_as_a_missing_topic() {
+        assert!(topic_gone_on_send(&rpc("TOPIC_DELETED")));
+        // A closed topic still exists, and a bad reply target says nothing
+        // about which topic: neither retires one.
+        assert!(!topic_gone_on_send(&rpc("TOPIC_CLOSED")));
+        assert!(!topic_gone_on_send(&rpc("MSG_ID_INVALID")));
+        assert!(!topic_gone_on_send(&rpc("TOPIC_ID_INVALID")));
+        assert!(!topic_gone_on_send(&InvocationError::Dropped));
+    }
+
+    #[test]
+    fn a_read_counts_both_names_the_method_lists_as_a_missing_topic() {
+        assert!(topic_gone_on_read(&rpc("TOPIC_ID_INVALID")));
+        assert!(topic_gone_on_read(&rpc("MSG_ID_INVALID")));
+        assert!(!topic_gone_on_read(&rpc("CHANNEL_PRIVATE")));
+        assert!(!topic_gone_on_read(&InvocationError::Dropped));
+    }
+}
+
 #[cfg(test)]
 mod upload_part_tests {
     use super::*;
@@ -2578,6 +3165,32 @@ mod upload_part_tests {
         );
         assert!((2..=4).contains(&peak.load(Ordering::SeqCst)));
     }
+}
+
+/// The six topic icon colours Telegram allows (`messages.createForumTopic`
+/// accepts only these RGB values for `icon_color`).
+pub const TOPIC_ICON_COLORS: [i32; 6] =
+    [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
+
+/// Whether an RPC error text is Telegram saying the description was already
+/// what was asked for (`CHAT_ABOUT_NOT_MODIFIED`).
+fn is_about_not_modified(error: &str) -> bool {
+    error.contains("CHAT_ABOUT_NOT_MODIFIED")
+}
+
+/// One of [`TOPIC_ICON_COLORS`], chosen at random, so topics do not all carry
+/// the default colour.
+pub fn random_topic_icon_color() -> i32 {
+    use rand::seq::SliceRandom;
+    *TOPIC_ICON_COLORS
+        .choose(&mut rand::thread_rng())
+        .expect("the colour list is not empty")
+}
+
+/// The group title as sent to Telegram: exactly as given, cut to Telegram's
+/// 255-character limit. A short title is not padded.
+pub fn forum_group_title(title: &str) -> String {
+    title.chars().take(255).collect()
 }
 
 /// A random i64 for `random_id` / `file_id`. Uses the OS RNG (already a dependency).
@@ -2909,5 +3522,46 @@ mod metadata_limit_tests {
         // The part count the uploader computes for the largest accepted size is
         // exactly Telegram's 4000.
         assert_eq!(MAX_METADATA_UPLOAD_BYTES.div_ceil(UPLOAD_CHUNK_SIZE), 4000);
+    }
+}
+
+#[cfg(test)]
+mod group_shape_tests {
+    use super::*;
+
+    #[test]
+    fn topic_icon_colour_is_always_one_of_telegrams_six() {
+        let allowed = [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
+        assert_eq!(TOPIC_ICON_COLORS, allowed);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let c = random_topic_icon_color();
+            assert!(allowed.contains(&c), "{c:#x}");
+            seen.insert(c);
+        }
+        assert_eq!(seen.len(), 6, "every colour should come up in 2000 draws");
+    }
+
+    #[test]
+    fn an_unchanged_description_is_not_an_error() {
+        assert!(is_about_not_modified(
+            "rpc error 400: CHAT_ABOUT_NOT_MODIFIED"
+        ));
+        assert!(!is_about_not_modified("rpc error 400: CHAT_ABOUT_TOO_LONG"));
+    }
+
+    #[test]
+    fn short_group_titles_are_sent_as_typed() {
+        for t in ["a", "ab", "abcd", "Hi", ""] {
+            assert_eq!(forum_group_title(t), t);
+        }
+    }
+
+    #[test]
+    fn long_group_titles_are_cut_to_255_characters() {
+        let long = "é".repeat(300);
+        let sent = forum_group_title(&long);
+        assert_eq!(sent.chars().count(), 255);
+        assert_eq!(forum_group_title(&"x".repeat(255)).len(), 255);
     }
 }

@@ -10,6 +10,36 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+# ---------------------------------------------------------------------------
+# Features (restore/api-services). The service layer the CLI uses is always
+# compiled; the rest is opt-in.
+#
+#   server        the axum REST server (`server::run_server`), bearer auth,
+#                 rate limiter, HTTP status mapping for `ApiError`, the deadman
+#                 and cache services its routes report
+#   deadman       DeadmanService: status of the dead man's switch read from its
+#                 persisted state (never a constant)
+#   test-helpers  `server::test_helpers::TestApp` for tests in other crates
+# ---------------------------------------------------------------------------
+[features]
+default = []
+deadman = ["dep:teagarden-deadman", "dep:dirs"]
+server = [
+    "deadman",
+    "dep:axum",
+    "dep:http",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:blake3",
+    "dep:subtle",
+    "dep:hex",
+    "dep:rand",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:libc",
+]
+test-helpers = ["server", "dep:tempfile"]
+
 [dependencies]
 teagarden-core = { workspace = true }
 teagarden-store = { workspace = true }
@@ -21,6 +51,22 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+teagarden-deadman = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+tower-http = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+dirs = { workspace = true, optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+libc = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

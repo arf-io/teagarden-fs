@@ -11,7 +11,7 @@ use zeroize::Zeroize;
 
 use crate::error::{MfaError, Result};
 
-use super::types::SlotId;
+use super::types::{SlotId, SlotType};
 
 /// One top-level policy entry (the vault opens if ANY entry is satisfied).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +47,18 @@ impl Policy {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// True if a k-of-n group could still be satisfied after the loss of every
+/// device: at least `k` of its members are durable factors (passphrase,
+/// recovery sentence, keypair), so `k` of them alone reconstruct the master key.
+///
+/// This is the single statement of the durable-opener rule for groups. A
+/// `{k:2, [passphrase, fido2]}` group has one durable member and is NOT durable:
+/// losing the FIDO2 key strands the volume even though the group contains a
+/// passphrase. `SlotVault::remove_slot` and the policy command both use it.
+pub fn group_has_durable_quorum(k: u32, member_types: &[SlotType]) -> bool {
+    member_types.iter().filter(|t| t.is_durable()).count() as u32 >= k
 }
 
 /// Split a 32-byte master key into `n` Shamir shares over GF(256) with threshold

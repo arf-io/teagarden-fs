@@ -3,7 +3,8 @@ use crate::opaque_schema::TableDef;
 /// All logical table definitions for the TeaGarden metadata database.
 /// These names are never stored directly - OpaqueSchema maps them to opaque identifiers.
 pub fn logical_tables() -> Vec<TableDef> {
-    vec![
+    #[allow(unused_mut)]
+    let mut tables = vec![
         TableDef {
             name: "volume".into(),
             columns: vec![
@@ -182,5 +183,19 @@ pub fn logical_tables() -> Vec<TableDef> {
             ],
             indexes: vec![],
         },
-    ]
+    ];
+    // The typed deadman-record facade (`deadman_store`) needs its table; 1.0.0
+    // builds do not create it (schema version 1 drops it from older databases).
+    #[cfg(feature = "deadman-store")]
+    tables.push(TableDef {
+        name: "deadman".into(),
+        columns: vec![
+            "vid".into(),
+            "data".into(),
+            "armed".into(),
+            "last_check".into(),
+        ],
+        indexes: vec![],
+    });
+    tables
 }

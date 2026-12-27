@@ -254,8 +254,25 @@ pub async fn run() -> Result<()> {
 
     println!();
 
+    // Step 4 (with the `deadman` feature): the dead man's switch. The wizard
+    // configures nothing here: it says what the switch does and how to set it up.
+    #[cfg(feature = "deadman")]
+    {
+        println!("  Step 4: Dead Man's Switch (optional, off until you arm it)");
+        println!("  ───────────────────────────────────────────────────────");
+        println!("  When a trigger you define fires (a missed heartbeat, an unreachable");
+        println!("  host, a command that fails), `teagarden deadman arm` shreds the key");
+        println!("  material, metadata and cache of the volumes you name. Nothing is armed");
+        println!("  by this wizard. To set one up:");
+        println!("    teagarden deadman configure <triggers.json>");
+        println!("    teagarden deadman test-fire        (preflight; destroys nothing)");
+        println!("    teagarden deadman arm --volume <name>");
+        println!();
+    }
+    let write_step = if cfg!(feature = "deadman") { 5 } else { 4 };
+
     // Step 5: Write config
-    println!("  Step 4: Writing Configuration");
+    println!("  Step {write_step}: Writing Configuration");
     println!("  ─────────────────────────────");
 
     let config_path = config_dir()?;

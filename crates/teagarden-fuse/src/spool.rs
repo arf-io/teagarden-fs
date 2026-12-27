@@ -31,7 +31,7 @@ pub(crate) struct SpoolFile {
     io: std::sync::Arc<teagarden_telegram::transfer::LocalWriteStats>,
 }
 impl SpoolFile {
-    fn new(
+    pub(crate) fn new(
         file: File,
         hierarchy_key: &SymmetricKey,
         id: uuid::Uuid,
@@ -85,6 +85,30 @@ impl SpoolFile {
         aead::decrypt(&self.key, &wire, &self.aad(index))
             .map(zeroize::Zeroizing::new)
             .map_err(|_| io::Error::other("encrypted spool authentication failed"))
+    }
+    /// Hand over the content piece by piece, whatever state a crash left the file
+    /// in, and return how many bytes could not be read. In the middle these are
+    /// zero; at the end they are left out.
+    pub(crate) fn salvage(&self, mut take: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
+        let size = self.file.metadata()?.len();
+        let len = size / STRIDE * BLOCK + (size % STRIDE).saturating_sub(OVERHEAD);
+        let (mut unreadable, mut gap) = (0, 0);
+        for index in 0..len.div_ceil(BLOCK) {
+            let Ok(piece) = self.block(index, len) else {
+                let missing = (len - index * BLOCK).min(BLOCK);
+                unreadable += missing;
+                gap += missing;
+                continue;
+            };
+            while gap > 0 {
+                let zeroes = [0; BLOCK as usize];
+                let n = gap.min(BLOCK);
+                take(&zeroes[..n as usize])?;
+                gap -= n;
+            }
+            take(&piece)?;
+        }
+        Ok(unreadable)
     }
     fn put_block(&self, index: u64, plain: &[u8]) -> io::Result<()> {
         let wire = aead::encrypt(&self.key, plain, &self.aad(index))
@@ -191,6 +215,13 @@ impl Seek for SpoolFile {
         Ok(self.position)
     }
 }
+/// Why a save lies in the quarantine that its program knows to have failed.
+pub(crate) const REFUSED_SAVE: &str =
+    "the program that saved was told that the save failed; it is not sent later";
+/// The same for one that an older program left behind.
+pub(crate) const UNMARKED_SAVE: &str = "an older version of teagarden left this save unsent \
+     and did not record whether it had been refused; it is not sent later";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Intent {
     #[serde(default)]
@@ -199,6 +230,11 @@ pub(crate) struct Intent {
     pub initialized: bool,
     #[serde(default)]
     empty_create: bool,
+    /// The program that saved was told that this save failed. It is not sent unless
+    /// that program tries again: nothing that was refused may appear later. `None` was
+    /// written by 1.0.0 or older, which did not record it.
+    #[serde(default)]
+    pub refused: Option<bool>,
     pub inode: u64,
     pub handle: u64,
     pub spool: PathBuf,
@@ -209,6 +245,39 @@ pub(crate) struct Intent {
     pub acknowledged: BTreeSet<usize>,
     pub confirmed: Option<i64>,
     pub file_hash: [u8; 32],
+    /// Whether this upload's acknowledged parts were sent through a wire
+    /// seal. Intents written before sealing existed read as `false`. Set
+    /// with the plan when the transport seals, so starting the upload needs
+    /// no second intent save (`begin_sealed` saves only when it changes it).
+    #[serde(default)]
+    pub sealed: bool,
+}
+impl Intent {
+    /// Why this save must not be sent by a later mount, if it was not confirmed.
+    pub(crate) fn not_to_be_sent(&self) -> Option<&'static str> {
+        match self.refused {
+            _ if self.confirmed.is_some() => None,
+            Some(refused) => refused.then_some(REFUSED_SAVE),
+            // Without a plan nothing was sent yet, so nothing was refused.
+            None => self.plan.as_ref().map(|_| UNMARKED_SAVE),
+        }
+    }
+    /// Whether the content lies there without encryption, as before 1.0.0.
+    pub(crate) fn plain_content(&self) -> bool {
+        self.payload_format == 0
+    }
+    /// The authenticated record of a save, as it stands.
+    pub(crate) fn read(path: &Path, key: &SymmetricKey) -> io::Result<Self> {
+        if std::fs::metadata(path)?.len() > MAX_INTENT_BYTES {
+            return Err(io::Error::other("oversized spool intent"));
+        }
+        let bytes = std::fs::read(path)?;
+        if bytes.len() as u64 > MAX_INTENT_BYTES {
+            return Err(io::Error::other("oversized spool intent"));
+        }
+        let plain = aead::decrypt(key, &bytes, AAD).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(serde_json::from_slice(&plain)?)
+    }
 }
 struct HashWorker {
     sender: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -258,6 +327,7 @@ impl WriteSpool {
                 payload_format: 1,
                 initialized: false,
                 empty_create: false,
+                refused: Some(false),
                 inode,
                 handle,
                 spool: path,
@@ -268,6 +338,7 @@ impl WriteSpool {
                 acknowledged: BTreeSet::new(),
                 confirmed: None,
                 file_hash: [0; 32],
+                sealed: false,
             },
             intent_path: root.join(format!("{stem}.intent")),
             key,
@@ -285,16 +356,7 @@ impl WriteSpool {
         Ok(s)
     }
     pub fn load(path: &Path, key: SymmetricKey, manifest_key: &SymmetricKey) -> io::Result<Self> {
-        if std::fs::metadata(path)?.len() > MAX_INTENT_BYTES {
-            return Err(io::Error::other("oversized spool intent"));
-        }
-        let bytes = std::fs::read(path)?;
-        if bytes.len() as u64 > MAX_INTENT_BYTES {
-            return Err(io::Error::other("oversized spool intent"));
-        }
-        let plain =
-            aead::decrypt(&key, &bytes, AAD).map_err(|e| io::Error::other(e.to_string()))?;
-        let mut intent: Intent = serde_json::from_slice(&plain)?;
+        let mut intent = Intent::read(path, &key)?;
         if intent.payload_format != 1 {
             return Err(io::Error::other(
                 "legacy plaintext spool: recovery requires explicit migration",
@@ -456,6 +518,15 @@ impl WriteSpool {
                 .ok_or_else(|| io::Error::other("spool intent has no parent"))?,
         )?
         .sync_all()
+    }
+    /// Write the record as 1.0.0 did, which knew no mark for a refused save.
+    #[cfg(test)]
+    pub fn as_an_older_program_left_it(&self) -> io::Result<()> {
+        let mut record = serde_json::to_value(&self.intent)?;
+        record.as_object_mut().unwrap().remove("refused").unwrap();
+        let wire = aead::encrypt(&self.key, &serde_json::to_vec(&record)?, AAD)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        std::fs::write(&self.intent_path, wire)
     }
     /// Only a complete, durable seed may become a recoverable dirty image.
     pub fn finish_initialization(&mut self) -> io::Result<()> {
@@ -689,6 +760,18 @@ impl UploadSource for SpoolUpload<'_> {
     }
     fn acknowledge(&mut self, n: usize) -> io::Result<()> {
         self.spool.ack(n)
+    }
+    fn begin_sealed(&mut self) -> io::Result<()> {
+        if self.spool.intent.sealed {
+            return Ok(());
+        }
+        // Parts acknowledged by an unsealed attempt are plaintext on
+        // Telegram's side; start the upload over under the seal.
+        if !self.spool.intent.acknowledged.is_empty() {
+            self.spool.restart_upload()?;
+        }
+        self.spool.intent.sealed = true;
+        self.spool.save()
     }
     fn local_write_meter(
         &self,

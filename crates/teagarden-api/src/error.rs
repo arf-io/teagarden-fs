@@ -139,6 +139,87 @@ impl ApiError {
     }
 }
 
+#[cfg(feature = "server")]
+impl ApiError {
+    /// The HTTP status code the REST server answers this error with.
+    pub fn status_code(&self) -> http::StatusCode {
+        use http::StatusCode;
+        match self {
+            ApiError::VolumeNotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::VolumeAlreadyExists(_) => StatusCode::CONFLICT,
+            ApiError::VolumeIsMounted(_) => StatusCode::CONFLICT,
+            ApiError::VolumeNotMounted(_) => StatusCode::BAD_REQUEST,
+            ApiError::AuthRequired => StatusCode::UNAUTHORIZED,
+            ApiError::Telegram(_) => StatusCode::BAD_GATEWAY,
+            ApiError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::SessionNotOpen(_) => StatusCode::BAD_REQUEST,
+            ApiError::SessionAlreadyOpen(_) => StatusCode::CONFLICT,
+            ApiError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+
+    /// The suggestion a REST client gets: it names routes, where
+    /// [`ApiError::suggestion`] (printed by the CLI) names CLI commands.
+    pub fn rest_suggestion(&self) -> &'static str {
+        match self {
+            ApiError::VolumeNotFound(_) => "Check the volume ID with GET /api/v1/volumes",
+            ApiError::VolumeIsMounted(_) => {
+                "Unmount the volume first with POST /api/v1/volumes/:id/unmount"
+            }
+            ApiError::VolumeNotMounted(_) => {
+                "REST mounting is unavailable; mount with `teagarden volume mount`"
+            }
+            ApiError::AuthRequired => {
+                "Send the server's bearer token as `Authorization: Bearer <token>`"
+            }
+            ApiError::SessionNotOpen(_) => {
+                "Open the volume first with POST /api/v1/volumes/:id/open"
+            }
+            ApiError::SessionAlreadyOpen(_) => {
+                "The volume is already open; close it first with POST /api/v1/volumes/:id/close"
+            }
+            ApiError::InvalidArgument(_) => "Check the request body and query parameters",
+            ApiError::Internal(_) => "An unexpected error occurred; check server logs for details",
+            // The rest read the same for a REST client as for the CLI.
+            other => other.suggestion(),
+        }
+    }
+
+    /// The structured JSON body the REST server sends for this error.
+    pub fn to_rest_error_response(&self) -> ErrorResponse {
+        ErrorResponse {
+            error: self.to_string(),
+            code: self.error_code().to_string(),
+            suggestion: self.rest_suggestion().to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let status = self.status_code();
+        let json = axum::Json(self.to_rest_error_response());
+
+        // Attach Retry-After header for rate-limited responses
+        if let ApiError::RateLimited { retry_after_secs } = &self {
+            let mut resp = (status, json).into_response();
+            resp.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_str(&retry_after_secs.to_string())
+                    .unwrap_or(http::HeaderValue::from_static("60")),
+            );
+            return resp;
+        }
+
+        (status, json).into_response()
+    }
+}
+
 /// Convenience alias for results that fail with an `ApiError`.
 pub type Result<T> = std::result::Result<T, ApiError>;
 
@@ -214,5 +295,76 @@ mod tests {
                 "HTTP verb in suggestion: {s}"
             );
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn status_codes_are_correct() {
+        use http::StatusCode;
+        assert_eq!(
+            ApiError::VolumeNotFound("x".into()).status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ApiError::VolumeAlreadyExists("x".into()).status_code(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            ApiError::AuthRequired.status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ApiError::InvalidArgument("x".into()).status_code(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ApiError::Telegram("x".into()).status_code(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            ApiError::Internal("x".into()).status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            ApiError::RateLimited {
+                retry_after_secs: 3
+            }
+            .status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn into_response_produces_correct_status() {
+        use axum::response::IntoResponse;
+        let response = ApiError::VolumeNotFound("test".into()).into_response();
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn rate_limited_response_carries_retry_after() {
+        use axum::response::IntoResponse;
+        let response = ApiError::RateLimited {
+            retry_after_secs: 7,
+        }
+        .into_response();
+        assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[http::header::RETRY_AFTER], "7");
+    }
+
+    /// The REST body names routes; the CLI suggestion keeps naming commands.
+    #[cfg(feature = "server")]
+    #[test]
+    fn rest_suggestions_name_routes_and_cli_suggestions_do_not() {
+        let err = ApiError::AuthRequired;
+        assert!(err.rest_suggestion().contains("Bearer"));
+        assert!(err.suggestion().contains("teagarden auth login"));
+        let body = ApiError::SessionNotOpen("v".into()).to_rest_error_response();
+        assert!(body.suggestion.contains("/api/v1/volumes/:id/open"));
+        assert!(!ApiError::SessionNotOpen("v".into())
+            .suggestion()
+            .contains("/api/"));
     }
 }

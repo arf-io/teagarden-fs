@@ -3,6 +3,9 @@
 //! (protocol correctness), then over the FULL encrypted stack
 //! `teagarden-dev` engine → `BlockDeviceAdapter` → NBD → client (real e2e).
 
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -332,6 +335,88 @@ async fn nbd_fsync_failure_is_sticky_eio() {
     assert_eq!(c.write(BS as u64, &vec![0x22u8; BS]).await, EIO);
     assert_eq!(c.flush().await, EIO);
     c.disconnect().await;
+}
+
+/// An in-memory device whose first WRITE, READ and TRIM panic, and which counts the
+/// flushes that reach it.
+struct PanicsOnce {
+    inner: teagarden_blockdev::MemBlockDevice,
+    write: AtomicBool,
+    read: AtomicBool,
+    trim: AtomicBool,
+    flushes: AtomicUsize,
+}
+
+impl PanicsOnce {
+    fn new(panics: bool) -> Self {
+        Self {
+            inner: teagarden_blockdev::MemBlockDevice::new(16 * BS),
+            write: AtomicBool::new(panics),
+            read: AtomicBool::new(panics),
+            trim: AtomicBool::new(panics),
+            flushes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl BlockDevice for PanicsOnce {
+    fn capacity(&self) -> u64 {
+        self.inner.capacity()
+    }
+    fn read_blocks(&self, lba: u64, count: u32, buf: &mut [u8]) -> std::io::Result<()> {
+        assert!(!self.read.swap(false, SeqCst), "a read that panics");
+        self.inner.read_blocks(lba, count, buf)
+    }
+    fn write_blocks(&self, lba: u64, count: u32, data: &[u8]) -> std::io::Result<()> {
+        assert!(!self.write.swap(false, SeqCst), "a write that panics");
+        self.inner.write_blocks(lba, count, data)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.flushes.fetch_add(1, SeqCst);
+        self.inner.flush()
+    }
+    fn discard(&self, lba: u64, count: u32) -> std::io::Result<()> {
+        assert!(!self.trim.swap(false, SeqCst), "a trim that panics");
+        self.inner.discard(lba, count)
+    }
+}
+
+// A device operation that panics is an EIO for the one request: never a success,
+// and the connection goes on serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nbd_a_panicking_device_operation_is_eio_and_the_connection_goes_on() {
+    const EIO: u32 = 5;
+    let addr = serve(Arc::new(PanicsOnce::new(true))).await;
+    let (mut c, _size) = NbdClient::connect(addr).await;
+    let data = vec![0x5Au8; BS];
+
+    assert_eq!(c.write(0, &data).await, EIO);
+    assert_eq!(c.write(0, &data).await, 0);
+    assert_eq!(c.read(0, BS as u32).await.0, EIO);
+    assert_eq!(c.read(0, BS as u32).await, (0, data));
+    assert_eq!(c.trim(0, BS as u32).await, EIO);
+    assert_eq!(c.trim(0, BS as u32).await, 0);
+    assert_eq!(c.flush().await, 0);
+    c.disconnect().await;
+}
+
+// A client that vanishes with a TCP reset, not an orderly end: what it had written
+// is flushed all the same. The reply to the WRITE was received, so the server has
+// nothing left to do but read, and what it reads is the reset.
+#[tokio::test]
+async fn nbd_a_reset_connection_still_flushes() {
+    let (log, _guard) = common::ServerLog::listen();
+    let device = Arc::new(PanicsOnce::new(false));
+    let addr = serve(Arc::clone(&device)).await;
+    let (mut c, _size) = common::NbdClient::connect(addr).await;
+    assert_eq!(c.write(0, &vec![0x33u8; BS]).await, 0);
+    assert_eq!(device.flushes.load(SeqCst), 0);
+
+    c.reset();
+
+    let line = log.line_with("NBD connection closed: ").await;
+    assert!(line.contains("reset by peer"), "{line}");
+    assert_eq!(device.flushes.load(SeqCst), 1);
 }
 
 // TWO concurrent NBD connections to the same teagarden-dev-backed device (advisor):

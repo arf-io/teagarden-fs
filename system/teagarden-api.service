@@ -1,0 +1,79 @@
+# teagarden API server -- systemd user service
+#
+# Needs a teagarden built with the `serve` feature (on by default).
+#
+# For a local client on the same machine, replace --bind with
+# `--unix-socket %t/teagarden/api.sock` (%t is $XDG_RUNTIME_DIR): the socket is
+# mode 0600 in a 0700 directory, other users' connections are closed, and the
+# bearer token (read it from ~/.config/teagarden/api.token) is still required.
+# Under this unit's sandbox also add, in [Service]:
+#   RuntimeDirectory=teagarden
+#   RuntimeDirectoryMode=0700
+#   ReadWritePaths=%t/teagarden
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user/
+#   cp teagarden-api.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now teagarden-api.service
+#
+# Logs:
+#   journalctl --user -u teagarden-api.service -f
+
+[Unit]
+Description=teagarden encrypted filesystem API server
+Documentation=https://github.com/arf-io/teagarden-fs
+After=network.target
+ConditionPathExists=%h/.config/teagarden/.env
+
+[Service]
+Type=simple
+# The token file (mode 0600, created on first start) keeps the bearer token stable
+# across restarts; without it the server refuses to start under a service, since
+# it will not write a credential to the journal.
+ExecStart=/usr/local/bin/teagarden serve --bind 127.0.0.1:8080 --token-file %h/.config/teagarden/api.token
+EnvironmentFile=%h/.config/teagarden/.env
+WorkingDirectory=%h
+
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# -- Security hardening -------------------------------------------------------
+
+# Filesystem restrictions
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/teagarden %h/.local/share/teagarden
+PrivateTmp=true
+ProtectProc=invisible
+
+# Capability restrictions
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Device and kernel restrictions
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+
+# System call filtering
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount
+
+# Network: only allow necessary access
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=default.target

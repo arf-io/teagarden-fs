@@ -63,6 +63,54 @@ fn tombstones_and_ancestor_types_control_the_visible_tree() {
     assert_eq!(view.history("gone").len(), 2);
 }
 
+/// Two computers can race: one removes or renames a directory while the other
+/// writes inside it. The file's record then sits under a directory whose
+/// winning record is a tombstone. Every reader must hide it the same way, and
+/// the tombstoned directory must not stand in as a live ancestor.
+#[test]
+fn a_deleted_directory_hides_what_a_concurrent_writer_put_under_it() {
+    let mut gone = record("project", SdoKind::Directory, 3, 0, 1, 3);
+    gone.deleted = true;
+    let view = reduce_records(vec![
+        record("project", SdoKind::Directory, 1, 0, 1, 1),
+        record("project/kept.txt", SdoKind::File, 2, 0, 1, 2),
+        gone,
+        // Written by a computer that had not seen the removal, with a later clock.
+        record("project/late.txt", SdoKind::File, 9, 0, 2, 4),
+        record("project/sub", SdoKind::Directory, 9, 1, 2, 5),
+        record("project/sub/deeper.txt", SdoKind::File, 9, 2, 2, 6),
+    ])
+    .unwrap();
+    assert!(!view.is_visible("project"));
+    for hidden in [
+        "project/kept.txt",
+        "project/late.txt",
+        "project/sub",
+        "project/sub/deeper.txt",
+    ] {
+        assert!(!view.is_visible(hidden), "{hidden}");
+        assert!(
+            !view.history(hidden).is_empty(),
+            "{hidden} stays in history"
+        );
+    }
+
+    // The directory comes back (a later live record): what is under it shows.
+    let view = reduce_records(vec![
+        record("project", SdoKind::Directory, 1, 0, 1, 1),
+        record("project/late.txt", SdoKind::File, 2, 0, 2, 4),
+        {
+            let mut gone = record("project", SdoKind::Directory, 3, 0, 1, 3);
+            gone.deleted = true;
+            gone
+        },
+        record("project", SdoKind::Directory, 4, 0, 1, 7),
+    ])
+    .unwrap();
+    assert!(view.is_visible("project"));
+    assert!(view.is_visible("project/late.txt"));
+}
+
 #[test]
 fn local_hybrid_clock_handles_rollback_and_overflow() {
     let mut clock = HybridLogicalClock::new(100, 7);
@@ -72,6 +120,55 @@ fn local_hybrid_clock_handles_rollback_and_overflow() {
     assert!(HybridLogicalClock::new(u64::MAX, u64::MAX)
         .tick(u64::MAX)
         .is_err());
+}
+
+/// A record can carry any clock its writer likes. Whatever arrives, the next
+/// saves of this computer must get a clock, each later than the one before.
+#[test]
+fn no_received_clock_stops_the_saves_that_follow() {
+    const M: u64 = u64::MAX;
+    for remote in [
+        (M, M),
+        (M, M - 1),
+        (M, M - 3),
+        (M - 1, M),
+        (M, 0),
+        (500, M),
+        (500, 3),
+    ] {
+        let mut clock = HybridLogicalClock::new(400, 2);
+        let mut before = clock.receive(remote.0, remote.1, 450).unwrap();
+        assert!(before > (400, 2), "{remote:?}");
+        for _ in 0..5 {
+            let next = clock.tick(460).unwrap();
+            assert!(next > before, "{remote:?}: {next:?} after {before:?}");
+            before = next;
+        }
+        // An exhausted clock cannot be passed; every other one is.
+        if HybridLogicalClock::can_be_passed(remote.0, remote.1) {
+            assert!(before > remote, "{remote:?}");
+        } else {
+            assert!(before.0 < 1000, "{remote:?} was taken over");
+        }
+    }
+}
+
+#[test]
+fn an_exhausted_clock_does_not_hide_the_highest_useful_one() {
+    let end = (u64::MAX, u64::MAX);
+    let found = [(500, 1), end, (900, 7), (300, 0)];
+    let highest = found.into_iter().fold((0, 0), HybridLogicalClock::later);
+    assert_eq!(highest, (900, 7));
+}
+
+/// Earlier builds stored what they received, so the state on disk may be at its end.
+#[test]
+fn a_clock_stored_at_its_end_recovers() {
+    let mut clock = HybridLogicalClock::new(u64::MAX, u64::MAX);
+    assert_eq!(clock.tick(100).unwrap(), (100, 0));
+    assert_eq!(clock.tick(100).unwrap(), (100, 1));
+    let mut clock = HybridLogicalClock::new(u64::MAX, u64::MAX);
+    assert!(clock.receive(200, 5, 100).unwrap() > (200, 5));
 }
 
 #[test]

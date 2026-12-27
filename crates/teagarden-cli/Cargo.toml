@@ -21,17 +21,59 @@ path = "src/main.rs"
 # sharing, key slots) is ALWAYS compiled. `dev` adds the teagarden-dev encrypted
 # block device and its NBD export; it is on by default (via `full`).
 #
-#   cargo build                               # core + dev
+#   cargo build                               # everything in `full`
 #   cargo build --no-default-features         # core CLI only
+#   cargo build --no-default-features --features s3      # S3 gateway only (Linux)
+#   cargo build --no-default-features --features nfs     # NFS gateway only (Linux)
+#
+# `nfs` and `s3` are Linux-only: their crates resolve paths with openat2(2) +
+# RESOLVE_BENEATH, which has no macOS equivalent. Their dependencies are declared
+# under the Linux target table below, so on other targets the features are
+# accepted but compile nothing.
+#   cargo build --no-default-features --features dev   # the pre-restore default set
 # ---------------------------------------------------------------------------
 [features]
 # Experimental portable root rotation and key handoffs; excluded from 1.0 defaults.
 key-rotation = ["teagarden-core/key-rotation", "teagarden-fuse/key-rotation", "teagarden-mfa/key-rotation"]
-default = ["full"]
+default = ["full", "legacy-volumes", "slot-policy"]
+# Open volumes written before the HKDF labels were renamed (SentenceRefs.v1 era).
+legacy-volumes = ["teagarden-core/legacy-volumes", "teagarden-mfa/legacy-volumes"]
+# `keyslot policy` (require several factors together), a real `keyslot setup`
+# and `keyslot rotate`. Complete and tested, so ON by default.
+slot-policy = ["teagarden-mfa/slot-policy"]
 # Everything supported in 1.0 — the out-of-the-box build.
-full = ["dev"]
+full = ["dev", "share", "nzb", "nfs", "s3", "deadman", "serve"]
+# NFSv3 gateway over a mounted volume (Linux only).
+nfs = ["dep:teagarden-nfs"]
+# S3-compatible gateway over a mounted volume (Linux only).
+s3 = ["dep:teagarden-s3"]
+# iSCSI target library plus `iscsi serve`. OFF by default: SendTargets discovery and
+# LUN enumeration do not interoperate with a real initiator, so `iscsi serve`
+# refuses to start. See docs/ISCSI_SCOPE.md.
+iscsi = ["dep:teagarden-iscsi"]
 # teagarden-dev: the encrypted block-device engine + its NBD export.
 dev = ["dep:teagarden-dev", "dep:teagarden-nbd"]
+# `bot start`: the role-based (RBAC) Telegram control bot (teagarden-bot). Its file and
+# volume commands call the REST API; see `teagarden bot start --help`. Restored from
+# the pre-1.0 CLI (5300148^).
+bot = ["dep:teagarden-bot"]
+# `nzb download`: NZB/Usenet downloader (teagarden-nzb). Restored from 5300148^.
+nzb = ["dep:teagarden-nzb"]
+# `share grant|import|key`: recipient-encrypted, fingerprint-verified read-only
+# grants of a volume (restored from the pre-1.0 CLI, 952df51^). On by default.
+share = []
+# `share create|list|revoke|invite|accept`: bookkeeping in the volume's local roster
+# tables. They grant and revoke nothing (see `share grant` for real access), so
+# the feature is off by default. Restored from the pre-1.0 CLI (24fe74c^).
+share-roster = ["share"]
+# --- Restored from the 1.0 scope cut (restore/api-services) -------------------
+# `teagarden deadman`: dead man's switch (arm/disarm/checkin/status/audit/test-fire).
+deadman = ["dep:teagarden-deadman"]
+# `teagarden serve`: the REST API server, on TCP or a Unix domain socket.
+serve = ["teagarden-api/server"]
+# `teagarden metrics serve`: Prometheus endpoint. NOT in `full`: nothing in the
+# product feeds its counters yet, so it would report zeros (see teagarden-metrics).
+metrics = ["dep:teagarden-metrics", "dep:axum"]
 
 [dependencies]
 teagarden-core = { workspace = true }
@@ -46,6 +88,12 @@ teagarden-mfa = { workspace = true }
 # --- Optional (feature-gated; see [features] above) -------------------------
 teagarden-dev = { workspace = true, optional = true }
 teagarden-nbd = { workspace = true, optional = true }
+teagarden-bot = { workspace = true, optional = true }
+teagarden-nzb = { workspace = true, optional = true }
+teagarden-iscsi = { workspace = true, optional = true }
+teagarden-deadman = { workspace = true, optional = true }
+teagarden-metrics = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
@@ -76,14 +124,21 @@ teagarden-mfa = { workspace = true, features = ["test-util"] }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 teagarden-telegram = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 # macOS/BSD: fuser's pure-Rust mount is Linux-only (its build.rs panics otherwise);
 # enable the `libfuse` feature so it links libfuse / macFUSE via pkg-config.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 fuser = { workspace = true, features = ["libfuse"] }
 
+# Linux-only gateways (openat2/RESOLVE_BENEATH path safety). Enabled by the `nfs`
+# and `s3` features; absent on every other target.
+[target.'cfg(target_os = "linux")'.dependencies]
+teagarden-nfs = { workspace = true, optional = true }
+teagarden-s3 = { workspace = true, optional = true }
+
 # docs.rs: all shipped factors are hermetic at build time and are always part of
 # the CLI core. FIDO2 delegates to its external plugin only at factor use.
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["dev"]
+features = ["dev", "share", "nzb", "bot", "nfs", "s3", "iscsi"]

@@ -1180,7 +1180,7 @@ fn a_rotation_whose_publish_fails_or_is_killed_after_the_stamp_loses_nothing() {
             let out = rt.block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    rotate_core("rot", v.open(), connect, &at),
+                    rotate_core("rot", v.open(), connect, &|_| Ok(()), &at),
                 )
                 .await
             });

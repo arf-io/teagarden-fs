@@ -43,6 +43,9 @@ pub mod factors;
 /// Key-slot vault v2 — LUKS2-style multi-factor key enrollment. **This is the
 /// enforcing layer.**
 pub mod kslot;
+/// Policy (threshold groups), rotation and one-slot proofs on the slot vault.
+#[cfg(feature = "slot-policy")]
+pub mod slot_ops;
 /// K0b enforcement wiring — open/create key-protected (MK-rooted) volumes via the vault.
 pub mod unlock;
 /// LEGACY (non-enforcing): the on-disk `MfaVault` of the removed `mfa setup`.

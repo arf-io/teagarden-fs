@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     FileAttr, FileType as FuseFileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory,
@@ -38,7 +38,12 @@ use teagarden_telegram::client::BlockTransport;
 use crate::handle::HandleTable;
 use zeroize::Zeroize;
 
+/// How long the kernel may trust an answer about a name or its attributes. A
+/// remote change waits this long before it is taken in: see `apply_pending_sdo_poll`.
 const TTL: Duration = Duration::from_secs(1);
+/// The kernel's second begins when the program that asked wakes up, a little
+/// later than ours, and it counts in ticks.
+const TTL_MARGIN: Duration = Duration::from_millis(100);
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest file this filesystem accepts (64 GiB). A file being written is held
@@ -223,13 +228,101 @@ pub struct CryptFs {
     checkpoints: Option<Arc<SessionCheckpoints>>,
     /// One bounded remote batch is applied by the serialized FUSE request loop.
     sdo_poll_rx: Option<tokio::sync::mpsc::Receiver<SdoPollBatch>>,
-    /// Shared slot filled after FUSE Session construction.
-    sdo_notifier: Option<Arc<Mutex<Option<fuser::Notifier>>>>,
+    /// Versions that came without a seal after the volume was sealed: kept, and
+    /// no part of the tree. Every mount reads the whole topic, so this is not
+    /// stored.
+    held_back: std::collections::BTreeSet<uuid::Uuid>,
+    /// Told of versions that are held back.
+    on_held_back: Option<Box<dyn Fn(Vec<HeldBack>) + Send>>,
+    /// See [`HiddenSave`], as of the last change that was taken in; none before that.
+    hidden_saves: Option<Vec<HiddenSave>>,
+    /// Told all of them whenever they change.
+    on_hidden_saves: Option<TellHiddenSaves>,
+    /// Told the folder of each save that is set aside while mounted.
+    on_set_aside: Option<TellSetAside>,
+    /// What the recovery of cut-off saves has replaced unseen.
+    replaced: Vec<Replaced>,
+    /// A batch that changes something, until the kernel trusts nothing older.
+    sdo_waiting_batch: Option<SdoPollBatch>,
+    /// When everything the kernel was told has run out.
+    trusted_until: std::cell::Cell<Option<Instant>>,
+    /// A save was refused, and this computer may show what it would have become.
+    show_what_is_published: std::cell::Cell<bool>,
     /// Unix second of the last local filesystem mutation.
     sdo_last_activity: Option<Arc<AtomicU64>>,
     /// Interrupts an idle topic-poll delay when local filesystem activity occurs.
     sdo_activity_notify: Option<Arc<tokio::sync::Notify>>,
 }
+
+/// Where a write goes.
+#[derive(Clone, Copy)]
+enum Position {
+    At(i64),
+    /// The end of the content this descriptor holds.
+    End,
+}
+
+/// A version that came without a seal after the volume was sealed.
+///
+/// Only a program from before sealing (1.0.0) sends one. It does not see what
+/// was saved since the seal, so its save, deletion or rename says nothing about
+/// what the volume holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBack {
+    /// The version.
+    pub version_id: uuid::Uuid,
+    /// The path it is for.
+    pub path: String,
+    /// A file or a directory.
+    pub kind: teagarden_core::sdo::SdoKind,
+    /// Whether it deletes the path.
+    pub deleted: bool,
+    /// Bytes of content.
+    pub size: u64,
+    /// When it was saved, by the clock of the computer that saved it.
+    pub saved_at_ms: u64,
+    /// The installation that saved it.
+    pub author_device_id: uuid::Uuid,
+    /// Whether it asks for something else than what the tree shows. A deletion
+    /// of what is not there, or the same content once more, does not.
+    pub matters: bool,
+}
+
+/// A file that was saved here and is not shown, because another computer has deleted,
+/// renamed or replaced a folder above it. No other save or deletion of the file itself
+/// is newer, so its save was reported as done and stays the last one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenSave {
+    /// The version.
+    pub version_id: uuid::Uuid,
+    /// The path it was saved at.
+    pub path: String,
+    /// Bytes of content.
+    pub size: u64,
+    /// When it was saved.
+    pub saved_at_ms: u64,
+    /// The folder that is gone.
+    pub folder: String,
+    /// The installation that deleted, renamed or replaced it.
+    pub folder_gone_by: uuid::Uuid,
+    /// When, by the clock of that computer.
+    pub folder_gone_at_ms: u64,
+}
+
+/// A version of another computer that a save this mount finished has replaced, although
+/// that save was made without knowing of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// The path of the file in the volume.
+    pub path: String,
+    /// The version that is not shown any more.
+    pub version_id: uuid::Uuid,
+    /// The computer that saved it.
+    pub author_device_id: uuid::Uuid,
+}
+
+type TellSetAside = Box<dyn Fn(&std::path::Path) + Send>;
+type TellHiddenSaves = Box<dyn Fn(&[HiddenSave]) + Send>;
 
 /// One downloaded high-water batch waiting for serialized SQLite application.
 pub struct SdoPollBatch {
@@ -237,6 +330,9 @@ pub struct SdoPollBatch {
     pub high_water_id: i64,
     /// Authenticated-format header bytes and their Telegram message IDs.
     pub objects: Vec<(i64, Vec<u8>)>,
+    /// The messages among them that came without a seal after the volume was
+    /// sealed. See [`CryptFs::apply_remote_sdo_batch_holding_back`].
+    pub unsealed: std::collections::BTreeSet<i64>,
     /// Authenticated key generation learned from this batch's per-device handoff.
     pub generation_update: Option<SdoGenerationUpdate>,
     /// Acknowledges commit or failure to the poll worker.
@@ -551,7 +647,15 @@ impl CryptFs {
             generations: Mutex::new(std::collections::HashMap::new()),
             checkpoints: None,
             sdo_poll_rx: None,
-            sdo_notifier: None,
+            held_back: std::collections::BTreeSet::new(),
+            on_held_back: None,
+            hidden_saves: None,
+            on_hidden_saves: None,
+            on_set_aside: None,
+            replaced: Vec::new(),
+            sdo_waiting_batch: None,
+            trusted_until: std::cell::Cell::new(None),
+            show_what_is_published: std::cell::Cell::new(false),
             sdo_last_activity: None,
             sdo_activity_notify: None,
         }
@@ -836,6 +940,16 @@ impl CryptFs {
         }
     }
 
+    /// Whether uploads through this filesystem's transport go out sealed.
+    /// A spool planned for such a transport records `sealed` in the same
+    /// intent save as its plan, so starting the upload writes nothing more.
+    fn transport_seals(&self) -> bool {
+        self.transport
+            .as_ref()
+            .and_then(|transport| transport.wire_keys())
+            .is_some_and(|keys| keys.can_seal())
+    }
+
     fn sdo_meta_key_for_generation(&self, generation: u64) -> &SymmetricKey {
         self.sdo_generation_meta_keys
             .get(&generation)
@@ -847,12 +961,10 @@ impl CryptFs {
     pub fn with_sdo_poll_inbox(
         mut self,
         receiver: tokio::sync::mpsc::Receiver<SdoPollBatch>,
-        notifier_slot: Arc<Mutex<Option<fuser::Notifier>>>,
         last_activity: Arc<AtomicU64>,
         activity_notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         self.sdo_poll_rx = Some(receiver);
-        self.sdo_notifier = Some(notifier_slot);
         self.sdo_last_activity = Some(last_activity);
         self.sdo_activity_notify = Some(activity_notify);
         self
@@ -1097,6 +1209,9 @@ impl CryptFs {
         for inode in inodes
             .into_iter()
             .filter(|inode| inode.ino != 1 && (inode.is_file() || inode.is_dir()))
+            // Taken out of the tree because the volume no longer holds its path
+            // (`detach_orphan`): it has no path, and nothing to send.
+            .filter(|inode| inode.parent != 0)
         {
             let path = self.path_for_inode(inode.ino)?;
             let path_id = {
@@ -1135,9 +1250,48 @@ impl CryptFs {
         Ok(added)
     }
 
+    /// What the last [`Self::retry_pending_sdo_writes`] replaced unseen.
+    pub fn take_replaced(&mut self) -> Vec<Replaced> {
+        std::mem::take(&mut self.replaced)
+    }
+
+    /// The version of the file that is shown at `path`.
+    fn shown_version(&self, path: &str) -> Option<uuid::Uuid> {
+        let mut ino = 1;
+        for name in path.split('/') {
+            ino = self.store().lookup(ino, name).ok()??.ino;
+        }
+        self.sdo_identity_store().get(ino).ok()??.latest_version_id
+    }
+
+    /// The version at the path of `save`, if another computer made it and the save
+    /// does not follow from it. A failure to read it only loses the notice.
+    fn unseen_at(&self, save: &teagarden_core::sdo::SdoObjectMetadataV3) -> Option<Replaced> {
+        let path = save.path.as_deref()?;
+        let shown = self.shown_version(path)?;
+        if Some(shown) == save.previous_version_id {
+            return None;
+        }
+        let stored = self.sdo_version_store().get(shown.as_bytes()).ok()??;
+        let header = decode_stored_sdo_header(
+            &stored.wire,
+            self.sdo_context?.volume_id,
+            &self.meta_key,
+            &self.sdo_generation_meta_keys,
+        )
+        .ok()?;
+        let author = header.portable_record().ok()?.record.author_device_id;
+        (author != save.author_device_id).then(|| Replaced {
+            path: path.to_string(),
+            version_id: shown,
+            author_device_id: author,
+        })
+    }
+
     /// Retry pending portable writes loaded from the durable metadata index.
     /// Failed records remain encrypted in SQLite for the next mount attempt.
     pub fn retry_pending_sdo_writes(&mut self) -> std::result::Result<usize, libc::c_int> {
+        use std::io::Write as _;
         let mut spool_completed = 0;
         let root = self.spool_root();
         if root.exists() {
@@ -1150,15 +1304,12 @@ impl CryptFs {
                     &path, reason,
                 ) {
                     Ok(destination) => {
-                        tracing::warn!(%reason, path = %destination.display(), "quarantined pending write; mount continues");
-                        eprintln!(
-                            "Warning: quarantined pending write at {}: {reason}; mount continues",
-                            destination.display()
-                        );
+                        // The one who mounts is told by the caller, with the file's name.
+                        tracing::info!(%reason, path = %destination.display(), "quarantined pending write; mount continues");
                     }
                     Err(error) => {
                         tracing::warn!(%error, %reason, path = %path.display(), "could not move unsafe pending write; ignored for mount readiness");
-                        eprintln!("Warning: unsafe pending write {} ignored; quarantine failed: {error}; reason: {reason}", path.display());
+                        let _ = writeln!(std::io::stderr(), "Warning: unsafe pending write {} ignored; quarantine failed: {error}; reason: {reason}", path.display());
                     }
                 };
                 let mut spool = match crate::spool::WriteSpool::load(
@@ -1172,6 +1323,25 @@ impl CryptFs {
                         continue;
                     }
                 };
+                // The topic was read before this. What is in the history arrived, even
+                // if no answer came, and has its place there.
+                if spool.intent.confirmed.is_none()
+                    && self.is_in_the_history(spool.intent.metadata.version_id)?
+                {
+                    self.show_what_is_published.set(true);
+                    match spool.cleanup() {
+                        Ok(()) => spool_completed += 1,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not clear a save that arrived")
+                        }
+                    }
+                    continue;
+                }
+                if let Some(reason) = spool.intent.not_to_be_sent() {
+                    quarantine(reason);
+                    self.show_what_is_published.set(true);
+                    continue;
+                }
                 let validation = spool
                     .verify_recoverable(self.manifest_key.as_ref().ok_or(libc::EIO)?)
                     .and_then(|()| {
@@ -1192,6 +1362,8 @@ impl CryptFs {
                     quarantine(&error.to_string());
                     continue;
                 }
+                // Looked at before the save goes out: afterwards the path shows the save.
+                let unseen = self.unseen_at(&spool.intent.metadata);
                 let pending = match self.upload_spool(&mut spool) {
                     Ok(pending) => pending,
                     // Refusals that a retry can never change (revoked or
@@ -1204,7 +1376,7 @@ impl CryptFs {
                     Err(error) => {
                         tracing::warn!(errno = error, version_id = %spool.intent.metadata.version_id,
                             "recovery upload remains pending for next mount; mount continues");
-                        eprintln!("Warning: recovery upload {} failed (errno {error}); retained for next mount; mount continues",
+                        let _ = writeln!(std::io::stderr(), "Warning: recovery upload {} failed (errno {error}); retained for next mount; mount continues",
                             spool.intent.metadata.version_id);
                         continue;
                     }
@@ -1228,10 +1400,16 @@ impl CryptFs {
                 if let Err(error) = applied {
                     tracing::warn!(errno = error, %version_id,
                         "recovered upload is published but not yet recorded locally; retained for next mount; mount continues");
-                    eprintln!("Warning: recovered upload {version_id} is published but could not be recorded locally (errno {error}); retained for next mount; mount continues");
+                    let _ = writeln!(std::io::stderr(), "Warning: recovered upload {version_id} is published but could not be recorded locally (errno {error}); retained for next mount; mount continues");
                     continue;
                 }
                 spool_completed += 1;
+                // Only if it did take the place of what was there.
+                if let Some(unseen) = unseen {
+                    if self.shown_version(&unseen.path) == Some(version_id) {
+                        self.replaced.push(unseen);
+                    }
+                }
             }
         }
         let pending = self.sdo_pending_write_store().list().map_err(|error| {
@@ -1446,12 +1624,39 @@ impl CryptFs {
         Ok(())
     }
 
+    /// Take an inode out of the namespace after a remote change removed or
+    /// replaced its path. It keeps its number (so `next_ino` never hands the
+    /// number to another file) and gets a name of its own: the store keeps
+    /// `(parent, name)` unique, and several inodes of one name can leave the
+    /// tree over a volume's life (delete, create, delete again).
+    fn detach_orphan(inode: &mut Inode) {
+        inode.parent = 0;
+        inode.name = format!(".detached-{}", inode.ino);
+        inode.children.clear();
+    }
+
     /// Apply a complete, ascending remote topic batch through this FUSE-owned
     /// SQLite connection. New version rows, the reduced namespace, HLC
     /// observation and cursor advancement commit as one transaction.
     pub fn apply_remote_sdo_batch(
         &mut self,
         objects: Vec<(i64, Vec<u8>)>,
+        high_water_id: i64,
+    ) -> std::result::Result<usize, libc::c_int> {
+        self.apply_remote_sdo_batch_holding_back(objects, &Default::default(), high_water_id)
+    }
+
+    /// [`Self::apply_remote_sdo_batch`] for a batch in which the messages
+    /// `unsealed` came without a seal after the volume was sealed.
+    ///
+    /// Files and directories in them are kept and have no part in the tree. A
+    /// version of which there is any other copy, sealed or from before the seal,
+    /// counts as always. So the tree depends on the set of messages alone, and
+    /// every computer shows the same, whatever the order it read them in.
+    pub fn apply_remote_sdo_batch_holding_back(
+        &mut self,
+        objects: Vec<(i64, Vec<u8>)>,
+        unsealed: &std::collections::BTreeSet<i64>,
         high_water_id: i64,
     ) -> std::result::Result<usize, libc::c_int> {
         let context = self.sdo_context.ok_or(libc::EINVAL)?;
@@ -1463,7 +1668,9 @@ impl CryptFs {
         })?;
         let version_store = SdoVersionStore::new(&tx, &self.schema);
         let mut metadata = std::collections::HashMap::<uuid::Uuid, PortableVersionRecord>::new();
-        let mut records = Vec::new();
+        // Which versions have a copy that counts, and which have only another.
+        let mut counts = std::collections::BTreeSet::new();
+        let mut held_back = self.held_back.clone();
         let existing = version_store.list_all().map_err(|error| {
             tracing::error!(%error, "list local SDO history before remote apply failed");
             libc::EIO
@@ -1483,14 +1690,17 @@ impl CryptFs {
                 continue;
             }
             let version = header.portable_record()?;
+            let version_id = version.record.version_id;
+            if !held_back.contains(&version_id) && !unsealed.contains(&stored.message_id) {
+                counts.insert(version_id);
+            }
             if metadata
-                .insert(version.record.version_id, version.clone())
+                .insert(version_id, version.clone())
                 .is_some_and(|previous| previous != version)
             {
                 tracing::error!("local SDO history contains conflicting version UUID metadata");
                 return Err(libc::EIO);
             }
-            records.push(version.record);
         }
 
         let mut inserted = 0;
@@ -1511,6 +1721,13 @@ impl CryptFs {
             }
             let version = header.portable_record()?;
             let version_id = version.record.version_id;
+            if unsealed.contains(&message_id)
+                && version.record.kind != teagarden_core::sdo::SdoKind::Device
+            {
+                held_back.insert(version_id);
+            } else {
+                counts.insert(version_id);
+            }
             if let Some(previous) = metadata.get(&version_id) {
                 if previous != &version {
                     tracing::error!(message_id, %version_id, "remote SDO version UUID has conflicting plaintext metadata");
@@ -1564,43 +1781,17 @@ impl CryptFs {
                     tracing::error!(%error, "store remote SDO header failed");
                     libc::EIO
                 })?;
-            records.push(version.record.clone());
             remote_clocks.push((version.record.clock_ms, version.record.clock_counter));
             metadata.insert(version_id, version);
             inserted += 1;
         }
-        let view = teagarden_core::sdo::reduce_records(records).map_err(|error| {
-            tracing::error!(%error, "reduce remote SDO history failed");
-            libc::EIO
-        })?;
-
-        let mut all_paths = std::collections::BTreeSet::new();
-        for version in metadata.values() {
-            if matches!(
-                version.record.kind,
-                teagarden_core::sdo::SdoKind::File | teagarden_core::sdo::SdoKind::Directory
-            ) {
-                let components: Vec<_> = version.record.path.split('/').collect();
-                let mut prefix = String::new();
-                for component in components.iter().take(components.len().saturating_sub(1)) {
-                    if !prefix.is_empty() {
-                        prefix.push('/');
-                    }
-                    prefix.push_str(component);
-                    all_paths.insert(prefix.clone());
-                }
-                all_paths.insert(version.record.path.clone());
-            }
-        }
-        let winners: std::collections::BTreeMap<_, _> = all_paths
-            .iter()
-            .filter_map(|path| {
-                view.winner(path)
-                    .filter(|_| view.is_visible(path))
-                    .map(|winner| (path.clone(), winner.clone()))
-            })
-            .collect();
-
+        held_back.retain(|version| !counts.contains(version));
+        let ranked = || {
+            metadata
+                .values()
+                .filter(|version| !held_back.contains(&version.record.version_id))
+                .map(|version| version.record.clone())
+        };
         let inode_store = InodeStore::new(&tx, &self.schema, &self.meta_key);
         let all_inodes = inode_store.list_all().map_err(|error| {
             tracing::error!(%error, "list inodes before remote SDO apply failed");
@@ -1632,7 +1823,62 @@ impl CryptFs {
             }
         }
 
+        let reduce = |records: Vec<_>| {
+            teagarden_core::sdo::reduce_records(records).map_err(|error| {
+                tracing::error!(%error, "reduce remote SDO history failed");
+                libc::EIO
+            })
+        };
+        let mut view = reduce(ranked().collect())?;
+        // A save that a program here has begun is not in the history yet. It will be
+        // later than all that is read before it ends, so the file keeps its name, and
+        // with it the inode that is written to. Otherwise the save would be reported
+        // as done and nothing be there.
+        let begun: Vec<_> = self
+            .handles
+            .begun_saves()?
+            .into_iter()
+            .filter(|(ino, save)| path_inos.get(&save.path) == Some(ino))
+            .map(|(_, save)| save)
+            .filter(|save| {
+                view.winner(&save.path).is_some_and(|winner| {
+                    winner.deleted || winner.kind != teagarden_core::sdo::SdoKind::File
+                })
+            })
+            .collect();
+        if !begun.is_empty() {
+            view = reduce(ranked().chain(begun).collect())?;
+        }
+
+        let mut all_paths = std::collections::BTreeSet::new();
+        for version in metadata.values() {
+            if matches!(
+                version.record.kind,
+                teagarden_core::sdo::SdoKind::File | teagarden_core::sdo::SdoKind::Directory
+            ) {
+                let components: Vec<_> = version.record.path.split('/').collect();
+                let mut prefix = String::new();
+                for component in components.iter().take(components.len().saturating_sub(1)) {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(component);
+                    all_paths.insert(prefix.clone());
+                }
+                all_paths.insert(version.record.path.clone());
+            }
+        }
+        let winners: std::collections::BTreeMap<_, _> = all_paths
+            .iter()
+            .filter_map(|path| {
+                view.winner(path)
+                    .filter(|_| view.is_visible(path))
+                    .map(|winner| (path.clone(), winner.clone()))
+            })
+            .collect();
+
         let mut chosen = std::collections::BTreeMap::<String, (u64, bool)>::new();
+        let mut detached = std::collections::HashSet::<u64>::new();
         for (path, winner) in &winners {
             let (parent_path, name) = path
                 .rsplit_once('/')
@@ -1647,7 +1893,27 @@ impl CryptFs {
             let existing_ino = path_inos.get(path).copied();
             let existing_inode = existing_ino
                 .and_then(|ino| by_ino.get(&ino).cloned())
-                .filter(|inode| inode.is_dir() == is_dir);
+                .filter(|inode| inode.is_dir() == is_dir)
+                .filter(|inode| {
+                    is_dir
+                        || !self
+                            .handles
+                            .only_reads_another(inode.ino, winner.version_id)
+                });
+            // A name that changed between file and directory, or a file whose old
+            // version is still being read: the old inode still holds the name, and
+            // a (parent, name) pair is unique, so it leaves the tree before its
+            // replacement is inserted.
+            if existing_inode.is_none() {
+                if let Some(mut replaced) = existing_ino.and_then(|ino| by_ino.get(&ino).cloned()) {
+                    Self::detach_orphan(&mut replaced);
+                    inode_store.update(&replaced).map_err(|error| {
+                        tracing::error!(%error, "detach a replaced remote inode failed");
+                        libc::EIO
+                    })?;
+                    detached.insert(replaced.ino);
+                }
+            }
             let is_new = existing_inode.is_none();
             let mut inode = if let Some(inode) = existing_inode {
                 inode
@@ -1699,14 +1965,33 @@ impl CryptFs {
 
         let active_inos: std::collections::HashSet<_> =
             chosen.values().map(|(ino, _)| *ino).collect();
-        for mut inode in all_inodes.into_iter().filter(|inode| inode.ino != 1) {
-            if !active_inos.contains(&inode.ino) && inode.parent != 0 {
-                inode.parent = 0;
-                inode.children.clear();
-                inode_store.update(&inode).map_err(|_| libc::EIO)?;
-            }
-        }
         let mut children = std::collections::HashMap::<u64, Vec<u64>>::new();
+        for mut inode in all_inodes.into_iter().filter(|inode| inode.ino != 1) {
+            if active_inos.contains(&inode.ino)
+                || inode.parent == 0
+                || detached.contains(&inode.ino)
+            {
+                continue;
+            }
+            // A new file has no version until it is saved. Its absence from the
+            // history says nothing while a program here is still writing it.
+            let being_written = self
+                .handles
+                .handles_for_ino(inode.ino)
+                .into_iter()
+                .any(|fh| self.handles.has_handle_buffer(fh));
+            let never_saved = being_written
+                && SdoIdentityStore::new(&tx, &self.schema, &self.meta_key)
+                    .get(inode.ino)
+                    .map_err(|_| libc::EIO)?
+                    .is_none_or(|identity| identity.latest_version_id.is_none());
+            if never_saved && (inode.parent == 1 || active_inos.contains(&inode.parent)) {
+                children.entry(inode.parent).or_default().push(inode.ino);
+                continue;
+            }
+            Self::detach_orphan(&mut inode);
+            inode_store.update(&inode).map_err(|_| libc::EIO)?;
+        }
         let mut dir_links = std::collections::HashMap::<u64, u32>::new();
         for (path, (ino, is_dir)) in &chosen {
             let (parent_path, _) = path.rsplit_once('/').map_or(("", ""), |(p, n)| (p, n));
@@ -1772,44 +2057,173 @@ impl CryptFs {
             .sdo_clock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_clock;
-        if let Some(slot) = &self.sdo_notifier {
-            if let Some(notifier) = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
-                for path in &all_paths {
-                    if let Some((ino, _)) = chosen.get(path) {
-                        if let Err(error) = notifier.inval_inode(*ino, 0, -1) {
-                            tracing::debug!(ino, %error, "invalidate remote SDO inode cache failed");
-                        }
-                    }
-                    let (parent_path, name) = path
-                        .rsplit_once('/')
-                        .map_or(("", path.as_str()), |(parent, name)| (parent, name));
-                    let parent = if parent_path.is_empty() {
-                        1
-                    } else {
-                        chosen.get(parent_path).map_or(1, |(parent, _)| *parent)
-                    };
-                    if let Err(error) = notifier.inval_entry(parent, OsStr::new(name)) {
-                        tracing::debug!(parent, name, %error, "invalidate remote SDO directory entry cache failed");
-                    }
-                }
+        let mut news: Vec<_> = held_back
+            .difference(&self.held_back)
+            .filter_map(|version| metadata.get(version))
+            .map(|version| HeldBack {
+                version_id: version.record.version_id,
+                path: version.record.path.clone(),
+                kind: version.record.kind,
+                deleted: version.record.deleted,
+                size: version.size,
+                saved_at_ms: version.record.clock_ms,
+                author_device_id: version.record.author_device_id,
+                matters: view.is_contradicted_by(&version.record, |shown| {
+                    let shown = metadata.get(&shown.version_id);
+                    shown.is_some_and(|shown| shown.content_sha256 == version.content_sha256)
+                }),
+            })
+            .collect();
+        self.held_back = held_back;
+        self.forget_refusals_of_what_arrived();
+        if let (Some(tell), false) = (&self.on_held_back, news.is_empty()) {
+            news.sort_by_key(|held| (held.saved_at_ms, held.version_id));
+            tell(news);
+        }
+
+        let here = context.author_device_id;
+        let mut hidden: Vec<_> = view
+            .hidden_files()
+            .filter(|(file, _)| file.author_device_id == here)
+            .filter_map(|(file, folder)| {
+                let version = metadata.get(&file.version_id)?;
+                // Without content there is nothing to miss, and what is shown under
+                // another name is not missing: a rename elsewhere carried it along.
+                let shown = |winner: &teagarden_core::sdo::SdoRecord| {
+                    metadata
+                        .get(&winner.version_id)
+                        .is_some_and(|other| other.content_sha256 == version.content_sha256)
+                };
+                (version.size > 0 && !winners.values().any(shown)).then(|| HiddenSave {
+                    version_id: file.version_id,
+                    path: file.path.clone(),
+                    size: version.size,
+                    saved_at_ms: file.clock_ms,
+                    folder: folder.path.clone(),
+                    folder_gone_by: folder.author_device_id,
+                    folder_gone_at_ms: folder.clock_ms,
+                })
+            })
+            .collect();
+        hidden.sort_by(|a, b| (a.saved_at_ms, &a.path).cmp(&(b.saved_at_ms, &b.path)));
+        if self.hidden_saves.as_ref() != Some(&hidden) {
+            if let Some(tell) = &self.on_hidden_saves {
+                tell(&hidden);
             }
+            self.hidden_saves = Some(hidden);
         }
         Ok(inserted)
     }
 
+    /// Call `tell` with all saves of this computer that are hidden, oldest first: after
+    /// the first change that is taken in, also if there are none, and whenever they change.
+    pub fn with_hidden_saves_report(
+        mut self,
+        tell: impl Fn(&[HiddenSave]) + Send + 'static,
+    ) -> Self {
+        self.on_hidden_saves = Some(Box::new(tell));
+        self
+    }
+
+    /// Call `tell` with the folder in the quarantine each time a refused save is set
+    /// aside while mounted. What a mount finds there is for the caller to list.
+    pub fn with_set_aside_report(
+        mut self,
+        tell: impl Fn(&std::path::Path) + Send + 'static,
+    ) -> Self {
+        self.on_set_aside = Some(Box::new(tell));
+        self
+    }
+
+    /// Call `tell` with the versions that are held back, oldest first, each time
+    /// some are added.
+    pub fn with_held_back_report(mut self, tell: impl Fn(Vec<HeldBack>) + Send + 'static) -> Self {
+        self.on_held_back = Some(Box::new(tell));
+        self
+    }
+
+    /// Take in what the poller read, on the thread that answers the kernel.
+    ///
+    /// The kernel remembers names, sizes and rights for [`TTL`]. It is never told
+    /// to forget them: that needs locks which it holds while it waits for an
+    /// answer from here, so a program that asks can wait for ever, and then not
+    /// even SIGKILL ends it. Instead a change waits until everything the kernel was
+    /// told has run out, and no answer given meanwhile is valid any longer than
+    /// that. So the kernel never acts on a name or a size from before a change that
+    /// was taken in.
     fn apply_pending_sdo_poll(&mut self) -> std::result::Result<(), libc::c_int> {
-        let batch = match self.sdo_poll_rx.as_mut() {
-            Some(receiver) => match receiver.try_recv() {
-                Ok(batch) => batch,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
-            },
-            None => return Ok(()),
+        if self.show_what_is_published.take() && self.sdo_waiting_batch.is_none() {
+            // Each batch computes the whole tree from the history. One with nothing in
+            // it takes away what a refused save had changed here.
+            self.sdo_waiting_batch = Some(self.empty_batch()?);
+        }
+        if self.sdo_waiting_batch.is_none() {
+            let Some(Ok(batch)) = self.sdo_poll_rx.as_mut().map(|inbox| inbox.try_recv()) else {
+                return Ok(());
+            };
+            if !self.changes_something(&batch) {
+                return self.apply_sdo_poll(batch);
+            }
+            self.sdo_waiting_batch = Some(batch);
+        }
+        if self
+            .trusted_until
+            .get()
+            .is_some_and(|end| Instant::now() < end)
+        {
+            return Ok(());
+        }
+        match self.sdo_waiting_batch.take() {
+            Some(batch) => self.apply_sdo_poll(batch),
+            None => Ok(()),
+        }
+    }
+
+    fn empty_batch(&self) -> std::result::Result<SdoPollBatch, libc::c_int> {
+        let cursor = SdoCursorStore::new(&self.conn, &self.schema).get();
+        let cursor = cursor.map_err(|_| libc::EIO)?;
+        Ok(SdoPollBatch {
+            objects: Vec::new(),
+            unsealed: Default::default(),
+            high_water_id: cursor.map_or(0, |(id, _)| id),
+            generation_update: None,
+            ack: tokio::sync::oneshot::channel().0,
+        })
+    }
+
+    /// Whether a batch holds more than this mount's own saves coming back.
+    fn changes_something(&self, batch: &SdoPollBatch) -> bool {
+        let known = |message: i64, wire: &[u8]| {
+            let volume = self.sdo_context?.volume_id;
+            let keys = &self.sdo_generation_meta_keys;
+            let header = decode_stored_sdo_header(wire, volume, &self.meta_key, keys).ok()?;
+            let version = header.portable_record().ok()?.record.version_id;
+            let stored = self.sdo_version_store().get(version.as_bytes()).ok()?;
+            // A sealed copy of a version that was held back brings it into the tree.
+            let released = self.held_back.contains(&version) && !batch.unsealed.contains(&message);
+            Some(stored.is_some() && !released)
         };
+        batch.generation_update.is_some()
+            || !batch
+                .objects
+                .iter()
+                .all(|(message, wire)| known(*message, wire) == Some(true))
+    }
+
+    /// How long the kernel may trust the answer that is about to be sent: while a
+    /// change waits, no longer than the answers it waits for.
+    fn trust(&self) -> Duration {
+        if self.sdo_waiting_batch.is_some() {
+            return self.trusted_until.get().map_or(Duration::ZERO, |end| {
+                end.saturating_duration_since(Instant::now() + TTL_MARGIN)
+            });
+        }
+        let end = Instant::now() + TTL + TTL_MARGIN;
+        self.trusted_until.set(Some(end));
+        TTL
+    }
+
+    fn apply_sdo_poll(&mut self, batch: SdoPollBatch) -> std::result::Result<(), libc::c_int> {
         let previous_generation = batch.generation_update.as_ref().map(|_| {
             (
                 self.sdo_key_generation,
@@ -1827,7 +2241,11 @@ impl CryptFs {
             }
         }
         let result = self
-            .apply_remote_sdo_batch(batch.objects, batch.high_water_id)
+            .apply_remote_sdo_batch_holding_back(
+                batch.objects,
+                &batch.unsealed,
+                batch.high_water_id,
+            )
             .map(|_| ());
         if result.is_err() {
             if let Some((generation, boundary, keys, envelope)) = previous_generation {
@@ -2248,6 +2666,28 @@ impl CryptFs {
         self.sdo_identity_store().get(ino).map_err(|_| libc::EIO)
     }
 
+    /// A place in the history after everything this computer has written or read.
+    fn next_sdo_clock(&self) -> std::result::Result<(u64, u64), libc::c_int> {
+        let utc_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let next = self
+            .sdo_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick(utc_ms)
+            .map_err(|_| libc::EIO)?;
+        self.sdo_clock_store().set(next.0, next.1).map_err(|e| {
+            tracing::error!(%e,"portable save HLC persistence failed");
+            libc::EIO
+        })?;
+        Ok(next)
+    }
+
     fn stage_portable_write(
         &self,
         inode: u64,
@@ -2260,25 +2700,7 @@ impl CryptFs {
         if !self.sdo_clock_loaded {
             return Err(libc::EIO);
         }
-        let utc_ms = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        let (clock_ms, clock_counter) = self
-            .sdo_clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick(utc_ms)
-            .map_err(|_| libc::EIO)?;
-        self.sdo_clock_store()
-            .set(clock_ms, clock_counter)
-            .map_err(|e| {
-                tracing::error!(%e,"portable spool HLC persistence failed");
-                libc::EIO
-            })?;
+        let (clock_ms, clock_counter) = self.next_sdo_clock()?;
         let version_id = uuid::Uuid::new_v4();
         let current = self
             .store()
@@ -2478,16 +2900,61 @@ impl CryptFs {
             return Ok(());
         };
         let mut spool = spool.lock().map_err(|_| libc::EIO)?;
+        let version = spool.intent.metadata.version_id;
+        if portable && spool.intent.confirmed.is_none() && self.is_in_the_history(version)? {
+            // An earlier try arrived although no answer came, and the poller has read it.
+            // Sending it again could store it twice, and others may have saved since.
+            spool.cleanup().map_err(|_| libc::EIO)?;
+            self.handles.advance_sdo_version(fh, version);
+            self.handles.remove_spool(portable, id);
+            self.show_what_is_published.set(true);
+            return Ok(());
+        }
+        let result = self.persist_locked_spool(ino, fh, &mut spool);
+        // The caller is about to be told that the save failed. That has to be on disk
+        // before: otherwise the next mount would take the save for one that a crash cut
+        // off, send it, and replace what others have saved since. A save that Telegram
+        // confirmed is there, whatever failed afterwards.
+        if result.is_err() && portable && spool.intent.confirmed.is_none() {
+            spool.intent.refused = Some(true);
+            if let Err(error) = spool.save() {
+                tracing::error!(ino, %error, "could not record that a save was refused");
+            }
+        }
+        result
+    }
+
+    fn persist_locked_spool(
+        &self,
+        ino: u64,
+        fh: u64,
+        spool: &mut crate::spool::WriteSpool,
+    ) -> std::result::Result<(), libc::c_int> {
+        let portable = self.sdo_context.is_some();
+        let id = if portable { fh } else { ino };
         if portable {
-            let pending = self.upload_spool(&mut spool)?;
+            // The place of a save in the history is where it ends, not where its writing
+            // began: the last write wins. It is fixed once the save is prepared, because
+            // an upload that failed may have arrived all the same.
+            if spool.intent.plan.is_none() {
+                let save = &mut spool.intent.metadata;
+                (save.clock_ms, save.clock_counter) = self.next_sdo_clock()?;
+                save.saved_at_ns = system_time_to_ns(SystemTime::now()) as i64;
+            }
+            let pending = self.upload_spool(spool)?;
             self.commit_stream_manifest(&pending, spool.intent.file_hash)?;
             self.handles
                 .advance_sdo_version(fh, spool.intent.metadata.version_id);
         } else {
-            self.publish_legacy_spool(&mut spool)?;
+            self.publish_legacy_spool(spool)?;
         }
         spool.cleanup().map_err(|_| libc::EIO)?;
         self.handles.remove_spool(portable, id);
+        if portable {
+            // The save is in the history. But if something later has taken the name away,
+            // or the folder is gone, nobody would find the file: that is no success.
+            self.path_for_inode(ino)?;
+        }
         Ok(())
     }
 
@@ -2561,6 +3028,8 @@ impl CryptFs {
                 spool.intent.publication_id = rand::thread_rng().gen();
                 spool.intent.metadata = next.metadata.clone();
                 spool.intent.plan = Some(next);
+                // No part of the new upload is acknowledged yet.
+                spool.intent.sealed = self.transport_seals();
                 spool.save().map_err(|_| libc::EIO)?;
             }
         }
@@ -2600,6 +3069,11 @@ impl CryptFs {
             spool.intent.metadata = plan.metadata.clone();
             spool.intent.plan = Some(plan);
             spool.intent.file_hash = file_hash;
+            // Parts acknowledged without the seal must still restart under
+            // it (`begin_sealed`), so only an upload with none is marked.
+            if spool.intent.acknowledged.is_empty() && self.transport_seals() {
+                spool.intent.sealed = true;
+            }
             spool.save().map_err(|_| libc::EIO)?;
         }
         let plan = spool.intent.plan.as_ref().ok_or(libc::EIO)?.clone();
@@ -3967,6 +4441,18 @@ impl CryptFs {
         offset: i64,
         data: &[u8],
     ) -> std::result::Result<u32, libc::c_int> {
+        self.write_at(ino, fh, req_uid, Position::At(offset), data)
+    }
+
+    /// [`Self::write_impl`], for a write that may be an append.
+    fn write_at(
+        &self,
+        ino: u64,
+        fh: u64,
+        req_uid: u32,
+        position: Position,
+        data: &[u8],
+    ) -> std::result::Result<u32, libc::c_int> {
         // Enforce file-handle ownership: the writing UID must match the opener's UID,
         // unless the opener was root (uid=0) or the writer is root.
         let handle = match self.handles.get(fh) {
@@ -3982,6 +4468,18 @@ impl CryptFs {
             return Err(libc::ESTALE);
         }
 
+        let offset = match position {
+            Position::At(offset) => offset,
+            Position::End => {
+                self.ensure_spool(ino, &handle)?;
+                let portable = self.sdo_context.is_some();
+                self.handles
+                    .spool(portable, if portable { fh } else { ino })
+                    .and_then(|spool| spool.lock().ok()?.len().ok())
+                    .and_then(|end| i64::try_from(end).ok())
+                    .ok_or(libc::EIO)?
+            }
+        };
         // R4-H01: negative offset wraps to ~usize::MAX → ~9 EB Vec::resize (OOM).
         if offset < 0 {
             return Err(libc::EINVAL);
@@ -4752,10 +5250,85 @@ impl CryptFs {
             return Ok(());
         }
         if self.sdo_context.is_some() && self.handles.has_handle_buffer(fh) {
+            if self.set_refused_save_aside(ino, fh)? {
+                return Err(libc::EIO);
+            }
             self.persist_handle_buffer(ino, fh)
         } else {
             self.persist_buffer(ino)
         }
+    }
+
+    /// The upload breaks off, and the mount is killed before anybody is told so: what
+    /// lies on disk then is a save that was cut off, not one that was refused.
+    #[cfg(test)]
+    fn killed_in_the_save(&self, ino: u64, fh: u64) {
+        assert_eq!(self.flush_impl(ino, fh), Err(libc::EIO));
+        let spool = self.handles.spool(true, fh).unwrap();
+        let mut spool = spool.lock().unwrap();
+        assert_eq!(spool.intent.refused, Some(true));
+        spool.intent.refused = Some(false);
+        spool.save().unwrap();
+    }
+
+    fn is_in_the_history(&self, version: uuid::Uuid) -> std::result::Result<bool, libc::c_int> {
+        let stored = self.sdo_version_store().get(version.as_bytes());
+        // One that is held back is not shown, so it does not count as saved.
+        Ok(stored.map_err(|_| libc::EIO)?.is_some() && !self.held_back.contains(&version))
+    }
+
+    /// A save was set aside as refused, and now the history holds it: it had arrived,
+    /// only the answer was lost. What lies in the quarantine is then a second copy that
+    /// says something untrue.
+    fn forget_refusals_of_what_arrived(&self) {
+        let Ok(saves) = crate::quarantine::list_below(&self.spool_root()) else {
+            return;
+        };
+        for save in saves {
+            let refused = [crate::spool::REFUSED_SAVE, crate::spool::UNMARKED_SAVE]
+                .contains(&save.reason.as_str());
+            let arrived = |version| self.is_in_the_history(version) == Ok(true);
+            if !refused || !save.version().is_some_and(arrived) {
+                continue;
+            }
+            match save.delete() {
+                Ok(()) => tracing::info!("a save that was called refused had arrived"),
+                Err(error) => tracing::warn!(%error, "could not clear a save that arrived"),
+            }
+        }
+    }
+
+    /// The last descriptor is closed and the program was told that its save failed.
+    /// Nobody can try again, so the save is not sent. What was to be saved is kept
+    /// where `teagarden volume quarantine` finds it, and the file shows again what is
+    /// in the volume. Returns whether there was such a save.
+    fn set_refused_save_aside(&self, ino: u64, fh: u64) -> std::result::Result<bool, libc::c_int> {
+        let Some(spool) = self.handles.spool(true, fh) else {
+            return Ok(false);
+        };
+        let intent = {
+            let spool = spool.lock().map_err(|_| libc::EIO)?;
+            if spool.intent.refused != Some(true)
+                || spool.intent.confirmed.is_some()
+                || self.is_in_the_history(spool.intent.metadata.version_id)?
+            {
+                return Ok(false);
+            }
+            spool.intent_path.clone()
+        };
+        self.handles.remove_spool(true, fh);
+        self.show_what_is_published.set(true);
+        match crate::spool::WriteSpool::quarantine(&intent, crate::spool::REFUSED_SAVE) {
+            Ok(kept) => {
+                tracing::info!(ino, path = %kept.display(), "a save that was refused is set aside");
+                if let Some(tell) = &self.on_set_aside {
+                    tell(&kept);
+                }
+            }
+            // The mark stays on disk, so the next mount sets it aside.
+            Err(error) => tracing::error!(ino, %error, "could not set a refused save aside"),
+        }
+        Ok(true)
     }
 
     /// Core of FUSE `flush`, which the kernel sends on EVERY `close(2)` of a
@@ -5401,6 +5974,193 @@ impl CryptFs {
         Ok(())
     }
 
+    /// Core of `mkdir`: publish the directory's record, then insert it locally.
+    /// Callable in-process for tests (the FUSE callback is a thin wrapper that
+    /// applies pending remote batches and adds the read-only guard).
+    fn mkdir_impl(
+        &self,
+        uid: u32,
+        gid: u32,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+    ) -> std::result::Result<Inode, libc::c_int> {
+        let name_str = name.to_str().ok_or(libc::EINVAL)?;
+
+        let store = self.store();
+
+        // Check parent exists and is a directory
+        let mut parent_inode = match store.get(parent) {
+            Ok(Some(i)) if i.is_dir() => i,
+            Ok(Some(_)) => return Err(libc::ENOTDIR),
+            Ok(None) => return Err(libc::ENOENT),
+            Err(e) => {
+                tracing::error!(error = %e, "mkdir parent lookup failed");
+                return Err(libc::EIO);
+            }
+        };
+
+        // Check name doesn't already exist
+        if let Ok(Some(_)) = store.lookup(parent, name_str) {
+            return Err(libc::EEXIST);
+        }
+
+        // Allocate new inode number
+        let ino = match store.next_ino() {
+            Ok(ino) => ino,
+            Err(e) => {
+                tracing::error!(error = %e, "mkdir next_ino failed");
+                return Err(libc::EIO);
+            }
+        };
+
+        let dir = Inode::new_dir(ino, parent, name_str.to_string(), mode, uid, gid);
+
+        let pending_sdo = if self.sdo_context.is_some() {
+            let parent_path = self.path_for_inode(parent)?;
+            let path = if parent_path.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{parent_path}/{name_str}")
+            };
+            Some(self.upload_sdo_version(&dir, &path, &[], &[], &[], false, None)?)
+        } else {
+            None
+        };
+
+        let result = self.journaled_txn(|| {
+            let store = self.store();
+            if let Err(e) = store.insert(&dir) {
+                tracing::error!(error = %e, "mkdir insert failed");
+                return Err(libc::EIO);
+            }
+            // Update parent children list.
+            parent_inode.children.push(ino);
+            parent_inode.nlink += 1;
+            if let Err(e) = store.update(&parent_inode) {
+                tracing::error!(error = %e, "mkdir parent update failed");
+                return Err(libc::EIO);
+            }
+            if let Some(pending) = &pending_sdo {
+                self.commit_sdo_version(pending)?;
+            }
+            Ok(())
+        });
+
+        result?;
+        if let Some(pending) = pending_sdo {
+            self.pending_sdo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pending.stored.path_id);
+        }
+        Ok(dir)
+    }
+
+    /// Core of `create`: insert the file, stage its owed empty publication and
+    /// open a handle on it. Callable in-process for tests (the FUSE callback is
+    /// a thin wrapper that applies pending remote batches, adds the read-only
+    /// guard and builds the reply).
+    fn create_impl(
+        &self,
+        uid: u32,
+        gid: u32,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        flags: i32,
+    ) -> std::result::Result<(Inode, u64), libc::c_int> {
+        let name_str = name.to_str().ok_or(libc::EINVAL)?;
+
+        let store = self.store();
+
+        // Check parent
+        let mut parent_inode = match store.get(parent) {
+            Ok(Some(i)) if i.is_dir() => i,
+            Ok(Some(_)) => return Err(libc::ENOTDIR),
+            Ok(None) => return Err(libc::ENOENT),
+            Err(_) => return Err(libc::EIO),
+        };
+
+        // Check name doesn't exist
+        if let Ok(Some(_)) = store.lookup(parent, name_str) {
+            return Err(libc::EEXIST);
+        }
+
+        let ino = store.next_ino().map_err(|_| libc::EIO)?;
+
+        let file = Inode::new_file(ino, parent, name_str.to_string(), mode, uid, gid);
+
+        // Stage the empty create durably, then fold subsequent writes into that
+        // same pending version. Publishing an empty TGFV here produced a second
+        // version for every ordinary cp before its payload was even written.
+        let fh = self.handles.open(ino, flags, uid);
+        let handle = self.handles.get(fh).expect("freshly allocated handle");
+        let result = self.journaled_txn(|| {
+            let store = self.store();
+            if let Err(e) = store.insert(&file) {
+                tracing::error!(error = %e, "create insert failed");
+                return Err(libc::EIO);
+            }
+            parent_inode.children.push(ino);
+            if let Err(e) = store.update(&parent_inode) {
+                tracing::error!(error = %e, "create parent update failed");
+                return Err(libc::EIO);
+            }
+            if self.sdo_context.is_some() {
+                self.stage_portable_write(ino, &handle, true)?;
+            }
+            Ok(())
+        });
+
+        match result {
+            Ok(()) => {
+                if self.sdo_context.is_some() {
+                    // Record the owed empty publication only once the create
+                    // has committed. Marking it inside the transaction let a
+                    // failed or interrupted create leave an intent that
+                    // recovery would publish for a file the caller was told
+                    // was never created.
+                    let marked = self
+                        .handles
+                        .spool(true, fh)
+                        .ok_or(libc::EIO)
+                        .and_then(|spool| {
+                            spool
+                                .lock()
+                                .map_err(|_| libc::EIO)?
+                                .mark_empty_create()
+                                .map_err(|_| libc::EIO)
+                        });
+                    if let Err(e) = marked {
+                        // The create itself succeeded; release still publishes
+                        // the empty file. Only crash recovery between close
+                        // and release loses it, so warn rather than fail.
+                        tracing::warn!(
+                            ino,
+                            errno = e,
+                            "could not record owed empty-create publication"
+                        );
+                    }
+                    self.handles.defer_empty_create(fh);
+                }
+                Ok((file, fh))
+            }
+            Err(e) => {
+                // Remove any spool staged for this failed create so recovery
+                // never sees an intent for a file that was not created.
+                if let Some(spool) = self.handles.spool(true, fh) {
+                    if let Ok(spool) = spool.lock() {
+                        let _ = spool.cleanup();
+                    }
+                    self.handles.remove_spool(true, fh);
+                }
+                self.handles.close(fh);
+                Err(e)
+            }
+        }
+    }
+
     /// Core of `rename`. Callable in-process for tests (the FUSE callback is a thin
     /// wrapper that adds the read-only guard).
     fn rename_impl(
@@ -6040,7 +6800,7 @@ impl Filesystem for CryptFs {
         match store.lookup(parent, name_str) {
             Ok(Some(inode)) => {
                 let attr = Self::inode_to_attr(&inode);
-                reply.entry(&TTL, &attr, self.generation(inode.ino));
+                reply.entry(&self.trust(), &attr, self.generation(inode.ino));
             }
             Ok(None) => {
                 reply.error(libc::ENOENT);
@@ -6053,9 +6813,14 @@ impl Filesystem for CryptFs {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        if let Err(error) = self.apply_pending_sdo_poll() {
-            reply.error(error);
-            return;
+        // Programs open a file, ask for its size and read that much. The content
+        // stays at the version it was opened at, so no change comes in between.
+        // (The kernel does not say through which descriptor it asks.)
+        if self.handles.handles_for_ino(ino).is_empty() {
+            if let Err(error) = self.apply_pending_sdo_poll() {
+                reply.error(error);
+                return;
+            }
         }
         // fstat through a descriptor of a deleted file must not report the
         // attributes of a file that reused its number.
@@ -6078,7 +6843,7 @@ impl Filesystem for CryptFs {
                     attr.size = live;
                     attr.blocks = attr.size.div_ceil(512);
                 }
-                reply.attr(&TTL, &attr);
+                reply.attr(&self.trust(), &attr);
             }
             Ok(None) => {
                 reply.error(libc::ENOENT);
@@ -6139,7 +6904,7 @@ impl Filesystem for CryptFs {
                 Ok(inode)
             })();
             match result {
-                Ok(inode) => reply.attr(&TTL, &Self::inode_to_attr(&inode)),
+                Ok(inode) => reply.attr(&self.trust(), &Self::inode_to_attr(&inode)),
                 Err(error) => reply.error(error),
             }
             return;
@@ -6161,7 +6926,7 @@ impl Filesystem for CryptFs {
                 Ok(inode)
             });
         match result {
-            Ok(inode) => reply.attr(&TTL, &Self::inode_to_attr(&inode)),
+            Ok(inode) => reply.attr(&self.trust(), &Self::inode_to_attr(&inode)),
             Err(e) => reply.error(e),
         }
     }
@@ -6184,112 +6949,10 @@ impl Filesystem for CryptFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let store = self.store();
-
-        // Check parent exists and is a directory
-        let mut parent_inode = match store.get(parent) {
-            Ok(Some(i)) if i.is_dir() => i,
-            Ok(Some(_)) => {
-                reply.error(libc::ENOTDIR);
-                return;
-            }
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "mkdir parent lookup failed");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-
-        // Check name doesn't already exist
-        if let Ok(Some(_)) = store.lookup(parent, name_str) {
-            reply.error(libc::EEXIST);
-            return;
-        }
-
-        // Allocate new inode number
-        let ino = match store.next_ino() {
-            Ok(ino) => ino,
-            Err(e) => {
-                tracing::error!(error = %e, "mkdir next_ino failed");
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-
-        let dir = Inode::new_dir(
-            ino,
-            parent,
-            name_str.to_string(),
-            mode,
-            req.uid(),
-            req.gid(),
-        );
-
-        let pending_sdo = if self.sdo_context.is_some() {
-            let parent_path = match self.path_for_inode(parent) {
-                Ok(path) => path,
-                Err(error) => {
-                    reply.error(error);
-                    return;
-                }
-            };
-            let path = if parent_path.is_empty() {
-                name_str.to_owned()
-            } else {
-                format!("{parent_path}/{name_str}")
-            };
-            match self.upload_sdo_version(&dir, &path, &[], &[], &[], false, None) {
-                Ok(pending) => Some(pending),
-                Err(error) => {
-                    reply.error(error);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        let result = self.journaled_txn(|| {
-            let store = self.store();
-            if let Err(e) = store.insert(&dir) {
-                tracing::error!(error = %e, "mkdir insert failed");
-                return Err(libc::EIO);
-            }
-            // Update parent children list.
-            parent_inode.children.push(ino);
-            parent_inode.nlink += 1;
-            if let Err(e) = store.update(&parent_inode) {
-                tracing::error!(error = %e, "mkdir parent update failed");
-                return Err(libc::EIO);
-            }
-            if let Some(pending) = &pending_sdo {
-                self.commit_sdo_version(pending)?;
-            }
-            Ok(())
-        });
-
-        match result {
-            Ok(()) => {
-                if let Some(pending) = pending_sdo {
-                    self.pending_sdo
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&pending.stored.path_id);
-                }
+        match self.mkdir_impl(req.uid(), req.gid(), parent, name, mode) {
+            Ok(dir) => {
                 let attr = Self::inode_to_attr(&dir);
-                reply.entry(&TTL, &attr, self.generation(dir.ino));
+                reply.entry(&self.trust(), &attr, self.generation(dir.ino));
             }
             Err(e) => reply.error(e),
         }
@@ -6314,112 +6977,11 @@ impl Filesystem for CryptFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
-        };
-
-        let store = self.store();
-
-        // Check parent
-        let mut parent_inode = match store.get(parent) {
-            Ok(Some(i)) if i.is_dir() => i,
-            Ok(Some(_)) => {
-                reply.error(libc::ENOTDIR);
-                return;
-            }
-            Ok(None) => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-            Err(_) => {
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-
-        // Check name doesn't exist
-        if let Ok(Some(_)) = store.lookup(parent, name_str) {
-            reply.error(libc::EEXIST);
-            return;
-        }
-
-        let ino = match store.next_ino() {
-            Ok(ino) => ino,
-            Err(_) => {
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-
-        let file = Inode::new_file(
-            ino,
-            parent,
-            name_str.to_string(),
-            mode,
-            req.uid(),
-            req.gid(),
-        );
-
-        // Stage the empty create durably, then fold subsequent writes into that
-        // same pending version. Publishing an empty TGFV here produced a second
-        // version for every ordinary cp before its payload was even written.
-        let fh = self.handles.open(ino, flags, req.uid());
-        let handle = self.handles.get(fh).expect("freshly allocated handle");
-        let result = self.journaled_txn(|| {
-            let store = self.store();
-            if let Err(e) = store.insert(&file) {
-                tracing::error!(error = %e, "create insert failed");
-                return Err(libc::EIO);
-            }
-            parent_inode.children.push(ino);
-            if let Err(e) = store.update(&parent_inode) {
-                tracing::error!(error = %e, "create parent update failed");
-                return Err(libc::EIO);
-            }
-            if self.sdo_context.is_some() {
-                self.stage_portable_write(ino, &handle, true)?;
-            }
-            Ok(())
-        });
-
-        match result {
-            Ok(()) => {
-                if self.sdo_context.is_some() {
-                    // Record the owed empty publication only once the create
-                    // has committed. Marking it inside the transaction let a
-                    // failed or interrupted create leave an intent that
-                    // recovery would publish for a file the caller was told
-                    // was never created.
-                    let marked = self
-                        .handles
-                        .spool(true, fh)
-                        .ok_or(libc::EIO)
-                        .and_then(|spool| {
-                            spool
-                                .lock()
-                                .map_err(|_| libc::EIO)?
-                                .mark_empty_create()
-                                .map_err(|_| libc::EIO)
-                        });
-                    if let Err(e) = marked {
-                        // The create itself succeeded; release still publishes
-                        // the empty file. Only crash recovery between close
-                        // and release loses it, so warn rather than fail.
-                        tracing::warn!(
-                            ino,
-                            errno = e,
-                            "could not record owed empty-create publication"
-                        );
-                    }
-                    self.handles.defer_empty_create(fh);
-                }
+        match self.create_impl(req.uid(), req.gid(), parent, name, mode, flags) {
+            Ok((file, fh)) => {
                 let attr = Self::inode_to_attr(&file);
                 reply.created(
-                    &TTL,
+                    &self.trust(),
                     &attr,
                     self.generation(file.ino),
                     fh,
@@ -6430,18 +6992,7 @@ impl Filesystem for CryptFs {
                     },
                 );
             }
-            Err(e) => {
-                // Remove any spool staged for this failed create so recovery
-                // never sees an intent for a file that was not created.
-                if let Some(spool) = self.handles.spool(true, fh) {
-                    if let Ok(spool) = spool.lock() {
-                        let _ = spool.cleanup();
-                    }
-                    self.handles.remove_spool(true, fh);
-                }
-                self.handles.close(fh);
-                reply.error(e);
-            }
+            Err(e) => reply.error(e),
         }
     }
 
@@ -6557,10 +7108,6 @@ impl Filesystem for CryptFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        if let Err(error) = self.apply_pending_sdo_poll() {
-            reply.error(error);
-            return;
-        }
         match self.read_impl(ino, fh, req.uid(), offset, size) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(e),
@@ -6575,7 +7122,7 @@ impl Filesystem for CryptFs {
         offset: i64,
         data: &[u8],
         _write_flags: u32,
-        _flags: i32,
+        flags: i32,
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
@@ -6588,7 +7135,15 @@ impl Filesystem for CryptFs {
             reply.error(libc::EROFS);
             return;
         }
-        match self.write_impl(ino, fh, req.uid(), offset, data) {
+        // The kernel takes an append's offset from the size it last heard of.
+        // After a change from another computer that is not the end of what this
+        // descriptor holds, but somewhere in it or beyond it.
+        let written = if flags & libc::O_APPEND != 0 {
+            self.write_at(ino, fh, req.uid(), Position::End, data)
+        } else {
+            self.write_impl(ino, fh, req.uid(), offset, data)
+        };
+        match written {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(e),
         }
@@ -6810,7 +7365,7 @@ impl Filesystem for CryptFs {
         match result {
             Ok(()) => {
                 let attr = Self::inode_to_attr(&symlink);
-                reply.entry(&TTL, &attr, self.generation(symlink.ino));
+                reply.entry(&self.trust(), &attr, self.generation(symlink.ino));
             }
             Err(e) => reply.error(e),
         }
@@ -6831,7 +7386,28 @@ impl Filesystem for CryptFs {
 }
 
 #[cfg(test)]
+mod convergence_tests;
+
+#[cfg(test)]
+mod readable_data_tests;
+
+#[cfg(test)]
 mod tests {
+    /// A mock transport with wire-seal keys installed, as every mount has:
+    /// uploads are sealed and UUID-named, reads open them.
+    fn sealed_mock() -> teagarden_telegram::mock::MockTransport {
+        use teagarden_telegram::client::BlockTransport as _;
+        let mock = teagarden_telegram::mock::MockTransport::new();
+        mock.install_wire_keys(teagarden_core::wire::WireKeys::new(
+            Some([0x11; 32]),
+            Some([0x22; 32]),
+            None,
+            Some([0x33; 32]),
+        ))
+        .expect("install test wire keys");
+        mock
+    }
+
     use super::*;
 
     #[test]
@@ -6900,7 +7476,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -6934,7 +7510,7 @@ mod tests {
             .expect("file version persists");
 
         assert_eq!(transport.message_count(), 1, "one complete file object");
-        let wire = transport.get_raw(1).expect("single upload is TGFV");
+        let wire = transport.get_document(1).expect("single upload is TGFV");
         assert_eq!(&wire[..4], b"TGFV");
         assert_eq!(u16::from_le_bytes(wire[4..6].try_into().unwrap()), 3);
         let object =
@@ -6964,7 +7540,7 @@ mod tests {
             .unwrap();
         fs.commit_sdo_version(&pending).unwrap();
 
-        let wire = transport.get_raw(pending.stored.message_id).unwrap();
+        let wire = transport.get_document(pending.stored.message_id).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -6988,7 +7564,7 @@ mod tests {
 
         fs.rmdir_impl(0, 1, OsStr::new("empty")).unwrap();
 
-        let wire = transport.get_raw(1).unwrap();
+        let wire = transport.get_document(1).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7022,7 +7598,7 @@ mod tests {
 
         let records: Vec<_> = (1..=6)
             .map(|id| {
-                let wire = transport.get_raw(id).unwrap();
+                let wire = transport.get_document(id).unwrap();
                 teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                     .unwrap()
                     .metadata
@@ -7054,7 +7630,7 @@ mod tests {
         fs.publish_sdo_device_announcement("workstation", 7654321, Some(4567))
             .unwrap();
 
-        let wire = transport.get_raw(1).unwrap();
+        let wire = transport.get_document(1).unwrap();
         assert_eq!(wire.get(..4), Some(b"TGFV".as_slice()));
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
@@ -7078,7 +7654,7 @@ mod tests {
         );
         fs.publish_sdo_device_announcement("workstation", 7654321, Some(8910))
             .unwrap();
-        let wire = transport.get_raw(2).unwrap();
+        let wire = transport.get_document(2).unwrap();
         let renewed =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7103,7 +7679,7 @@ mod tests {
         );
         fs.publish_sdo_device_announcement("workstation", 7654322, None)
             .unwrap();
-        let wire = transport.get_raw(3).unwrap();
+        let wire = transport.get_document(3).unwrap();
         let changed =
             teagarden_core::sdo::SdoFileObjectV3::decode(&wire, volume_id, 0, &fs.meta_key)
                 .unwrap();
@@ -7180,6 +7756,27 @@ mod tests {
         fs.observe_sdo_clock(100, 22).unwrap();
         let stored = fs.sdo_clock_store().get().unwrap().unwrap();
         assert!(stored > (100, 22));
+    }
+
+    /// One record with the last possible clock must not end all saves here.
+    #[test]
+    fn a_received_clock_at_its_end_does_not_stop_saves() {
+        for end in [(u64::MAX, u64::MAX), (u64::MAX, u64::MAX - 1)] {
+            let (fs, transport, _rt) = setup_cryptfs_with_transport();
+            let fs = fs.with_sdo(
+                uuid::Uuid::from_bytes([0x61; 16]),
+                uuid::Uuid::from_bytes([0x62; 16]),
+            );
+            fs.store().insert(&Inode::root()).unwrap();
+            fs.store()
+                .insert(&Inode::new_file(2, 1, "a.txt".into(), 0o600, 1000, 1000))
+                .unwrap();
+            assert_eq!(fs.observe_sdo_clock(end.0, end.1), Ok(()));
+            for text in [b"first", b"again", b"third"] {
+                fs.persist_data(2, text).unwrap();
+            }
+            assert!(transport.message_count() >= 3);
+        }
     }
 
     #[test]
@@ -7279,7 +7876,7 @@ mod tests {
         fs.sdo_key_generation = 1;
         fs.flush_impl(2, fh).unwrap();
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             1,
             &key,
@@ -7408,7 +8005,7 @@ mod tests {
             fs.write_impl(2, fh, 1000, 0, &vec![0x41; 160 * 1024])
                 .unwrap();
             transport.fail_file_part_once(0);
-            assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+            fs.killed_in_the_save(2, fh);
             let held = fs.handles.spool(true, fh).unwrap();
             let mut spool = held.lock().unwrap();
             match damage {
@@ -7450,7 +8047,7 @@ mod tests {
             fs.write_impl(3, healthy, 1000, 0, b"healthy prepared write")
                 .unwrap();
             transport.fail_file_part_once(0);
-            assert_eq!(fs.flush_impl(3, healthy), Err(libc::EIO));
+            fs.killed_in_the_save(3, healthy);
             fs.handles.remove_spool(true, healthy);
             assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1, "{damage}");
             assert_eq!(transport.message_count(), 1, "{damage}");
@@ -7461,7 +8058,7 @@ mod tests {
                 1
             );
             let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-                &transport.get_raw(1).unwrap(),
+                &transport.get_document(1).unwrap(),
                 uuid::Uuid::from_bytes([0x61; 16]),
                 0,
                 &fs.meta_key,
@@ -7484,7 +8081,7 @@ mod tests {
             .unwrap();
         content[4090..4111].copy_from_slice(b"cross-block overwrite");
         transport.fail_file_part_once(0);
-        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        fs.killed_in_the_save(2, fh);
         let held = fs.handles.spool(true, fh).unwrap();
         let spool = held.lock().unwrap();
         let payload = std::fs::read(&spool.intent.spool).unwrap();
@@ -7506,13 +8103,63 @@ mod tests {
         drop(recovered);
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
         )
         .unwrap();
         assert_eq!(object.content, content);
+    }
+
+    /// What a mount set aside can be read back, also after the computer stopped in
+    /// the middle of a write.
+    #[test]
+    fn what_was_set_aside_can_be_written_out() {
+        for damage in ["none", "middle", "end"] {
+            let (mut fs, _transport, _runtime) = audit_portable_fixture();
+            let root = tempfile::tempdir().unwrap();
+            fs.transient_spool_root = root.path().join("write-spools");
+            let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
+            let mut content: Vec<u8> = (0..160 * 1024u32).map(|n| (n / 7) as u8).collect();
+            fs.write_impl(2, fh, 1000, 0, &content).unwrap();
+            let held = fs.handles.spool(true, fh).unwrap();
+            let spool = held.lock().unwrap().intent.spool.clone();
+            let name = held.lock().unwrap().intent.metadata.path.clone();
+            drop(held);
+            // The program stops here: nothing was prepared for sending.
+            fs.handles.remove_spool(true, fh);
+            let file = std::fs::OpenOptions::new().write(true).open(spool).unwrap();
+            use std::os::unix::fs::FileExt as _;
+            let block = 64 * 1024 + 40;
+            let unreadable = match damage {
+                "none" => 0,
+                "middle" => {
+                    file.write_all_at(b"torn", block + 100).unwrap();
+                    content[64 * 1024..128 * 1024].fill(0);
+                    64 * 1024
+                }
+                _ => {
+                    file.write_all_at(b"torn", 2 * block + 100).unwrap();
+                    content.truncate(128 * 1024);
+                    32 * 1024
+                }
+            };
+            assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 0);
+            let set_aside = crate::quarantine::list(root.path()).unwrap();
+            assert_eq!(set_aside.len(), 1, "{damage}");
+            assert!(!set_aside[0].reason.is_empty());
+            assert!(set_aside[0].disk_bytes > content.len() as u64);
+            let opened = set_aside[0].open(fs.spool_key()).unwrap().unwrap();
+            assert_eq!(opened.path, name);
+            let mut out = Vec::new();
+            let recovered = opened.write_to(&mut out).unwrap();
+            assert!(out == content, "{damage}: other content");
+            assert_eq!(recovered.unreadable_bytes, unreadable, "{damage}");
+            assert!(!recovered.complete, "the program had not finished saving");
+            set_aside[0].delete().unwrap();
+            assert!(crate::quarantine::list(root.path()).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -7575,7 +8222,7 @@ mod tests {
         let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
         let content = vec![0x51; 12 * 1024 * 1024];
         fs.write_impl(2, fh, 1000, 0, &content).unwrap();
-        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        fs.killed_in_the_save(2, fh);
         let held = fs.handles.spool(true, fh).unwrap();
         let mut spool = held.lock().unwrap();
         let version = spool.intent.metadata.version_id;
@@ -7603,7 +8250,7 @@ mod tests {
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
         assert_eq!(transport.message_count(), 1);
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -7623,13 +8270,14 @@ mod tests {
         let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
         let bytes = vec![0x52; 20 * 1024 * 1024];
         fs.write_impl(2, fh, 1000, 0, &bytes).unwrap();
-        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        fs.killed_in_the_save(2, fh);
         let held = fs.handles.spool(true, fh).unwrap();
         let spool = held.lock().unwrap();
         let path = spool.intent_path.clone();
         let version = spool.intent.metadata.version_id;
         let acknowledged = spool.intent.acknowledged.clone();
-        let parts = spool
+        // The inner document's parts; the sealed upload adds its padding.
+        let inner_parts = spool
             .intent
             .plan
             .as_ref()
@@ -7637,7 +8285,7 @@ mod tests {
             .wire_len()
             .div_ceil(512 * 1024) as usize;
         assert!(acknowledged.len() > 4);
-        assert!(acknowledged.len() < parts);
+        assert!(acknowledged.len() < inner_parts);
         let before = transport.file_upload_metrics().2;
         assert_eq!(spool.written, bytes.len() as u64);
         drop(spool);
@@ -7645,15 +8293,19 @@ mod tests {
         // Reopen the durable files, rather than retaining the in-memory progress.
         fs.handles.remove_spool(true, fh);
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert_eq!(transport.message_count(), 1);
+        // Every part of the stored (sealed, padded) document was sent exactly
+        // once across the two attempts.
+        let stored = transport.message_ids()[0];
+        let parts = (transport.get_raw(stored).unwrap().len() as u64).div_ceil(512 * 1024) as usize;
         assert_eq!(
             transport.file_upload_metrics().2 - before,
             parts - acknowledged.len(),
             "acknowledged offsets must never be sent again"
         );
-        assert_eq!(transport.message_count(), 1);
         assert!(!path.exists());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -7662,6 +8314,59 @@ mod tests {
         assert_eq!(object.metadata.version_id, version);
         assert_eq!(object.content, bytes);
         assert_eq!(std::fs::read_dir(fs.spool_root()).unwrap().count(), 0);
+    }
+
+    /// An upload left in flight by a release without the wire seal has parts
+    /// on Telegram that are plaintext. Resuming it under the seal must start
+    /// over rather than splice sealed parts onto them.
+    #[test]
+    fn an_upload_acknowledged_without_the_seal_restarts_under_it() {
+        let (mut fs, sealing, _runtime) = audit_portable_fixture();
+        // A release without the seal: what it sends is plaintext.
+        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        transport.allow_plaintext_uploads(true);
+        fs.transport = Some(transport.clone());
+        let directory = tempfile::tempdir().unwrap();
+        fs.transient_spool_root = directory.path().join("spools");
+        transport.set_file_part_window(4);
+        transport.fail_file_part_once(17);
+        let fh = fs.open_impl(2, libc::O_RDWR, 1000).unwrap();
+        let bytes = vec![0x53; 20 * 1024 * 1024];
+        fs.write_impl(2, fh, 1000, 0, &bytes).unwrap();
+        fs.killed_in_the_save(2, fh);
+        let held = fs.handles.spool(true, fh).unwrap();
+        let spool = held.lock().unwrap();
+        assert!(!spool.intent.sealed);
+        assert!(spool.intent.acknowledged.contains(&0));
+        let parts = spool
+            .intent
+            .plan
+            .as_ref()
+            .unwrap()
+            .wire_len()
+            .div_ceil(512 * 1024) as usize;
+        let before = transport.file_upload_metrics().2;
+        drop(spool);
+        drop(held);
+        fs.handles.remove_spool(true, fh);
+        // The next release has the volume's seal.
+        let keys = sealing.wire_keys().unwrap();
+        transport.install_wire_keys(keys.as_ref().clone()).unwrap();
+        assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
+        assert!(
+            transport.file_upload_metrics().2 - before >= parts,
+            "every part is sent again under the seal"
+        );
+        assert_eq!(transport.message_count(), 1);
+        transport.assert_sealed(1);
+        let object = teagarden_core::sdo::SdoFileObjectV3::decode(
+            &transport.get_document(1).unwrap(),
+            uuid::Uuid::from_bytes([0x61; 16]),
+            0,
+            &fs.meta_key,
+        )
+        .unwrap();
+        assert_eq!(object.content, bytes);
     }
 
     #[test]
@@ -7837,7 +8542,7 @@ mod tests {
         fs.write_impl(2, fh, 1000, 0, b"durable local bytes")
             .unwrap();
         transport.fail_file_part_once(0);
-        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        fs.killed_in_the_save(2, fh);
         fs.handles.remove_spool(true, fh);
         let before = transport.bytes_served();
         assert_eq!(fs.retry_pending_sdo_writes().unwrap(), 1);
@@ -7990,10 +8695,13 @@ mod tests {
         assert_eq!(writes[0].bytes, b"base durable bytes");
         assert!(writes[0].clock_ms > 0);
         let retry_id = writes[0].version_id;
-        let retry_clock = (writes[0].clock_ms, writes[0].clock_counter);
+        let begun_at = (writes[0].clock_ms, writes[0].clock_counter);
         transport.withhold_upload_acks(1);
         assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
         let after_lost_ack = fs.test_pending_get(&retry_id).unwrap().unwrap();
+        // A save counts from its end. Tried again, it stays the same save.
+        let retry_clock = (after_lost_ack.clock_ms, after_lost_ack.clock_counter);
+        assert!(retry_clock > begun_at);
         let exact_retry_wire = after_lost_ack
             .wire
             .expect("ciphertext is reproducible from the spool and small immutable plan");
@@ -8016,7 +8724,7 @@ mod tests {
         );
         assert!(fs.test_pending_get(&retry_id).unwrap().is_none());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &fs.meta_key,
@@ -8028,7 +8736,7 @@ mod tests {
             retry_clock
         );
         assert_eq!(object.metadata.previous_version_id, Some(predecessor));
-        assert_eq!(transport.get_raw(2).unwrap(), exact_retry_wire);
+        assert_eq!(transport.get_document(2).unwrap(), exact_retry_wire);
     }
 
     #[test]
@@ -8185,7 +8893,7 @@ mod tests {
         fs.apply_remote_sdo_batch(vec![(30, replacement_header)], 30)
             .unwrap();
         rt.block_on(transport.delete_message(17)).unwrap();
-        assert!(transport.get_raw(17).is_none());
+        assert!(transport.get_document(17).is_none());
         assert_eq!(
             fs.sdo_version_store()
                 .get(version_id.as_bytes())
@@ -8212,7 +8920,7 @@ mod tests {
         let schema_key = SymmetricKey::from_bytes([0x42; 32]);
         let meta_key = SymmetricKey::from_bytes([0x43; 32]);
         let data_key = SymmetricKey::from_bytes([0x44; 32]);
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let conn = Connection::open(&db_path).unwrap();
         let schema = OpaqueSchema::new(schema_key.clone(), &logical_tables());
@@ -8253,7 +8961,7 @@ mod tests {
             .open_pinned_sdo(2, libc::O_RDWR, 1000, predecessor);
         fs.write_impl(2, fh, 1000, 4, b" edit").unwrap();
         transport.fail_file_part_once(0);
-        assert_eq!(fs.flush_impl(2, fh), Err(libc::EIO));
+        fs.killed_in_the_save(2, fh);
         let retry = fs.test_pending_writes().unwrap().pop().unwrap();
         assert!(retry.wire.is_some(), "recovery requires the synced plan");
         drop(fs);
@@ -8279,7 +8987,7 @@ mod tests {
             .unwrap()
             .is_none());
         let object = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             uuid::Uuid::from_bytes([0x61; 16]),
             0,
             &meta_key,
@@ -8323,7 +9031,7 @@ mod tests {
                 .unwrap();
             if prepared {
                 transport.fail_file_part_once(0);
-                assert_eq!(fs.flush_impl(inode.ino, handle), Err(libc::EIO));
+                fs.killed_in_the_save(inode.ino, handle);
             }
             let pending = fs.test_pending_writes().unwrap().pop().unwrap();
             assert_eq!(pending.wire.is_some(), prepared);
@@ -8525,7 +9233,6 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let mut fs = fs.with_sdo_poll_inbox(
             receiver,
-            Arc::new(Mutex::new(None)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(tokio::sync::Notify::new()),
         );
@@ -8534,6 +9241,7 @@ mod tests {
             .blocking_send(SdoPollBatch {
                 high_water_id: 50,
                 objects: Vec::new(),
+                unsealed: Default::default(),
                 generation_update: Some(SdoGenerationUpdate {
                     active_generation: 1,
                     object_envelope: None,
@@ -8553,7 +9261,7 @@ mod tests {
         // Flush succeeds in the already-mounted process; it has not been given a
         // password or recovery sentence for the new generation.
         fs.flush_impl(2, fh).unwrap();
-        let uploaded = transport.get_raw(2).unwrap();
+        let uploaded = transport.get_document(2).unwrap();
         let object =
             teagarden_core::sdo::SdoFileObjectV3::decode(&uploaded, volume_id, 1, &new_meta)
                 .unwrap();
@@ -8589,7 +9297,16 @@ mod tests {
         let start = 1024 * 1024 + 17;
         let got = fs.read_sdo_range(2, start as u64, 83).unwrap();
         assert_eq!(got, content[start..start + 83]);
-        assert_eq!(transport.bytes_served(), 1024 * 1024 + 16);
+        // The touched segment and its tag, plus the document's 128-byte seal
+        // prefix and 8-byte length field, fetched once to learn its keystream
+        // and padding. The padding itself is never fetched.
+        assert_eq!(
+            transport.bytes_served(),
+            1024 * 1024
+                + 16
+                + teagarden_core::wire::SEAL_PREFIX_LEN as u64
+                + teagarden_core::wire::LENGTH_FIELD_LEN
+        );
     }
 
     #[test]
@@ -8674,7 +9391,7 @@ mod tests {
 
         fs.persist_data(2, b"first").unwrap();
         let first = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8684,7 +9401,7 @@ mod tests {
 
         fs.persist_data(2, b"second").unwrap();
         let second = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8721,7 +9438,7 @@ mod tests {
             .unwrap();
         fs.persist_data(2, b"rename identity").unwrap();
         let first = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(1).unwrap(),
+            &transport.get_document(1).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8743,14 +9460,14 @@ mod tests {
             transport.message_count()
         );
         let moved = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(2).unwrap(),
+            &transport.get_document(2).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
         )
         .unwrap();
         let tombstone = teagarden_core::sdo::SdoFileObjectV3::decode(
-            &transport.get_raw(3).unwrap(),
+            &transport.get_document(3).unwrap(),
             volume_id,
             0,
             &fs.meta_key,
@@ -8802,7 +9519,7 @@ mod tests {
             .with_transport(transport.clone());
         fresh.store().insert(&Inode::root()).unwrap();
         let messages = (1..=5)
-            .map(|id| (id, transport.get_raw(id).unwrap()))
+            .map(|id| (id, transport.get_document(id).unwrap()))
             .collect();
         fresh.apply_remote_sdo_batch(messages, 5).unwrap();
         assert!(fresh.store().lookup(1, "audit.bin").unwrap().is_none());
@@ -8865,6 +9582,51 @@ mod tests {
         assert!(fs.handles.has_buffer(2), "failed save retains dirty bytes");
     }
 
+    /// close(2) on an ordinary (non-portable-object) file whose block upload
+    /// fails must reach the writer as EIO, keep the dirty bytes, and let a later
+    /// flush succeed once the transport is healthy. Before the fix, `flush` was
+    /// not implemented (ENOSYS reads as success) and `cp` exited 0 with the data
+    /// gone. This in-process test needs no mount; the same property is checked
+    /// through `cp` on a real mount in `tests/real_mount.rs`.
+    #[test]
+    fn close_reports_upload_failure_keeps_bytes_and_a_retry_saves() {
+        let (fs, transport, _rt) = setup_cryptfs_with_transport();
+        fs.store().insert(&Inode::root()).unwrap();
+        fs.store()
+            .insert(&Inode::new_file(
+                2,
+                1,
+                "close.txt".into(),
+                0o600,
+                1000,
+                1000,
+            ))
+            .unwrap();
+        let fh = fs.handles.open(2, libc::O_WRONLY, 1000);
+        fs.handles.insert_buffer(2, vec![0x5a; 4096]);
+        transport.set_fail_uploads_after(0);
+
+        assert_eq!(
+            fs.flush_impl(2, fh),
+            Err(libc::EIO),
+            "close(2) must report the failed upload"
+        );
+        assert!(fs.handles.has_buffer(2), "the failed save keeps the bytes");
+        assert_eq!(
+            transport.message_count(),
+            0,
+            "nothing reached the transport"
+        );
+
+        transport.set_fail_uploads_after(usize::MAX);
+        assert_eq!(
+            fs.flush_impl(2, fh),
+            Ok(()),
+            "a retry on a healthy transport saves"
+        );
+        assert!(transport.message_count() > 0, "the data was uploaded");
+    }
+
     #[test]
     fn portable_backfill_emits_only_missing_current_file_versions() {
         let (fs, transport, _rt) = setup_cryptfs_with_transport();
@@ -8903,7 +9665,7 @@ mod tests {
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let head_path = dir.path().join("journal_head.json");
@@ -8963,7 +9725,7 @@ mod tests {
 
         // 3) Fetch + decrypt the delta and replay its changeset into a fresh DB.
         let blob = transport
-            .get_raw(head.parent_msg_id)
+            .get_document(head.parent_msg_id)
             .expect("delta message present in the channel");
         let (hdr, changeset) =
             teagarden_core::volume::metadata_journal::decrypt_delta(&data_key, &blob).unwrap();
@@ -9081,7 +9843,7 @@ mod tests {
                 .unwrap();
         }
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         // Publish the base snapshot (DB-with-root) to the channel + write HEAD.
@@ -9128,7 +9890,7 @@ mod tests {
         // Rebuild from the channel alone.
         let t2 = transport.clone();
         let recovered = recover_from_head(&data_key, final_head, &db_path, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -9178,7 +9940,7 @@ mod tests {
                 .unwrap();
         }
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         // Base snapshot (DB-with-root) + HEAD.
@@ -9243,7 +10005,7 @@ mod tests {
         // Rebuild from the channel alone.
         let t2 = transport.clone();
         recover_from_head(&data_key, final_head, &db_path, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -9332,7 +10094,7 @@ mod tests {
             c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         }
 
-        let tx = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let tx = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let base = encrypt_snapshot(&data, 1, &std::fs::read(&db).unwrap()).unwrap();
         let base_msg = rt.block_on(tx.sync_metadata(&base)).unwrap();
@@ -9522,7 +10284,7 @@ mod tests {
 
         let t2 = tx.clone();
         recover_from_head(&data, final_head, &db, |id| {
-            t2.get_raw(id)
+            t2.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("msg {id} gone")))
         })
         .unwrap();
@@ -10213,7 +10975,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let fs = CryptFs::new(
             conn,
@@ -10436,7 +11198,7 @@ mod tests {
         assert_eq!(transport.message_count(), 1);
 
         // Transport stores ciphertext — it must not equal plaintext
-        let raw = transport.get_raw(block.message_id).unwrap();
+        let raw = transport.get_document(block.message_id).unwrap();
         assert_ne!(raw, data, "transport should hold ciphertext, not plaintext");
 
         // Round-trip via download_block returns the original plaintext
@@ -10519,7 +11281,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -10567,7 +11329,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let schema = OpaqueSchema::new(SymmetricKey::from_bytes([0x42; 32]), &logical_tables());
         initialize_database(&conn, &schema).unwrap();
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let fs = CryptFs::new(
             conn,
@@ -10663,7 +11425,7 @@ mod tests {
         let schema = OpaqueSchema::new(schema_key, &logical_tables());
         initialize_database(&conn, &schema).unwrap();
 
-        let transport = Arc::new(teagarden_telegram::mock::MockTransport::new());
+        let transport = Arc::new(sealed_mock());
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let fs = CryptFs::new(conn, schema, meta_key, data_key, 1000, 1000)
@@ -10813,7 +11575,9 @@ mod tests {
         let records = fs.flush_chunks_to_transport(5, &data).unwrap();
         assert_eq!(records.len(), 1);
 
-        let raw = transport.get_raw(records[0].record.message_id).unwrap();
+        let raw = transport
+            .get_document(records[0].record.message_id)
+            .unwrap();
         assert_ne!(raw, data, "stored bytes must be encrypted, not plaintext");
     }
 
@@ -11544,7 +12308,7 @@ mod journal_chain_tests {
                 Some((real, served)) if id == real => served,
                 _ => id,
             };
-            mock.get_raw(id)
+            mock.get_document(id)
                 .ok_or_else(|| teagarden_core::error::CoreError::Snapshot(format!("{id} gone")))
         })
     }
@@ -11576,7 +12340,7 @@ mod journal_chain_tests {
         );
         let orphan = (0..100_000)
             .rev()
-            .find(|i| mock.get_raw(*i).is_some())
+            .find(|i| mock.get_document(*i).is_some())
             .unwrap();
         let g = Inode::new_file(new_ino, 1, "notes.txt".into(), 0o644, 1000, 1000);
         fs.journaled_txn(|| fs.store().insert(&g).map_err(|_| libc::EIO))

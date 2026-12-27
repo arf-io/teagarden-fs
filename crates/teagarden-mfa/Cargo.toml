@@ -14,9 +14,18 @@ readme = "../../README.md"
 # Software factor injection for command-path tests; never enabled by product defaults.
 test-util = []
 key-rotation = ["teagarden-core/key-rotation"]
+# Open volumes written before the HKDF labels were renamed (see teagarden-core).
+# ON by default. The switch that matters is teagarden-core's default feature:
+# cargo unifies features, so turning it off here alone does not remove it from a
+# build that also depends on core with defaults.
+legacy-volumes = ["teagarden-core/legacy-volumes"]
+# Threshold policy, one-slot proofs and rotation (`slot_ops`): `keyslot policy`,
+# `keyslot setup`, `keyslot rotate`. Complete and tested, so ON by default. The
+# durable-opener check in `SlotVault::remove_slot` is not behind this feature.
+slot-policy = []
 # All device factors ship in a default build (operator directive 2026-07-27):
 # every factor built into the product must be reachable from a stock install.
-default = ["tpm2", "factor-fido2", "factor-pkcs11"]
+default = ["tpm2", "factor-fido2", "factor-pkcs11", "legacy-volumes", "slot-policy"]
 tpm2 = []
 # K1: real FIDO2 hmac-secret slots via a physical authenticator. The shipped
 # protector delegates to the external `age-plugin-fido2-hmac` binary (libfido2)
@@ -76,6 +85,9 @@ ctap-hid-fido2 = { version = "3.5.11", optional = true }
 cryptoki = { version = "0.10.0", optional = true }
 
 [dev-dependencies]
+# Turn on the software-factor hook for this crate's own tests (policy and
+# rotation need a device-typed protector, and no device exists in CI).
+teagarden-mfa = { path = ".", features = ["test-util"] }
 rpassword = { workspace = true } # masked PIN entry in the k1_fido2_e2e example
 
 [package.metadata.docs.rs]

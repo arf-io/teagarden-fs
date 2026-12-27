@@ -27,7 +27,7 @@ pub mod types;
 /// The slot-vault core (create / enroll / unlock / persist).
 pub mod vault;
 
-pub use policy::{Policy, PolicyEntry};
+pub use policy::{group_has_durable_quorum, Policy, PolicyEntry};
 pub use protector::{Enrollment, KekTransport, SlotProtector};
 #[cfg(feature = "factor-pkcs11")]
 pub use protectors::Pkcs11Protector;
@@ -36,4 +36,4 @@ pub use protectors::{
     Tpm2SealProtector,
 };
 pub use types::{Kek, MasterKey, PayloadKind, SlotId, SlotType};
-pub use vault::{SlotInfo, SlotVault, MAX_SLOTS};
+pub use vault::{EntryInfo, SlotInfo, SlotVault, MAX_SLOTS};

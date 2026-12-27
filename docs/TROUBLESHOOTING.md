@@ -7,9 +7,63 @@
   authorizations for concurrent mounts.
 - **Stale mount after a killed process:** run `teagarden volume unmount <mountpoint>`
   and mount again.
+- **An empty file after a crash:** when the program or the computer stops while a
+  new file is being copied into the volume, the file can be left there with
+  length 0. The copy was not reported as finished: copy it again. If the original
+  is gone, keep what the next entry describes; it may hold what was written so far.
+  The next mount sends the empty file too, so every computer of the volume shows
+  it. A file that was being replaced is not left empty; it keeps its old content
+  until the new one is saved.
+- **Warning "set aside in volume", "refused or interrupted":** a mount first finishes the saves that a
+  crash interrupted. One that it cannot finish safely, because the program stopped
+  before the file was completely saved or because the upload was refused for good,
+  is set aside, and the mount goes on without it. A save that failed with an error,
+  for example "Input/output error" without a connection, is set aside too: the program
+  that saved knows that it failed, so it is never sent later by itself. The same goes for an unsent save
+  that version 1.0.0 or older left behind. If the connection broke just as the save arrived, the
+  program is told of an error, but the save is in the volume and is not set aside. Each is kept in a folder of its
+  own on the computer that wrote it. Every mount names them until they are deleted, as
+  does the mount that sets one aside while it runs. `teagarden status` shows how many
+  there are, their size and the age of the oldest; it asks for no password and so names
+  no file. A mount in the background (`--daemonize`, also from fstab) shows no messages.
+  On that computer:
+
+  ```bash
+  teagarden volume quarantine VOLUME                    # list: id, time, path, size, cause
+  teagarden volume quarantine VOLUME --save-to FOLDER   # write out what can still be read
+  teagarden volume quarantine VOLUME --delete ID        # delete this one for good, after asking
+  ```
+
+  What was written out can end early or hold a gap of zero bytes; the command says
+  so for each file. Compare it with what is in the volume before you copy it back.
+  Nothing is ever deleted by itself: one of these saves can be the only copy of
+  what was being written. They lie under
+  `VOLUMES/<volume id>/outbox/<installation id>/write-spools/quarantine/`,
+  encrypted with keys of the volume, with the cause in `reason.txt`. `VOLUMES` is
+  `~/.local/share/teagarden/volumes` on Linux and
+  `~/Library/Application Support/teagarden/volumes` on macOS, unless
+  `TEAGARDEN_VOLUMES_DIR` names another place.
+- **Warning "held back in volume":** a computer of this volume still runs 1.0.0,
+  although the volume has been sealed. Update it and run `teagarden volume seal
+  VOLUME` on it. What it saved in the meantime is kept: `teagarden volume held-back
+  VOLUME` lists it and can make it the current version. See
+  [USER_GUIDE.md](USER_GUIDE.md#if-a-computer-was-left-on-100).
+- **A computer does not see what the others save, without any error:** it still runs
+  1.0.0 and the volume has been sealed. Update it, then run `teagarden volume seal
+  VOLUME` on it.
+- **"is a volume from before 1.0.0" or "is a block volume from before 1.0.0":** this
+  version does not mount it, and nothing was changed. The message says how to get
+  the files out. See [USER_GUIDE.md](USER_GUIDE.md#volumes-from-before-100).
+- **The folder `mount-instances` grows:** each mount works on a copy of the volume's
+  index in `VOLUMES/<volume id>/mount-instances/` and leaves it there. Do not
+  delete these folders by hand while `teagarden volume repair` may be needed: they
+  tell it which files were in a topic that was deleted from Telegram. A mount
+  gathers what the copies of earlier mounts know in `known-versions.db` beside
+  them, and keeps the version before it as `known-versions.previous.db`. The copies
+  stay for now, and there is no command yet that clears them.
 - **Write fails with EIO:** check connectivity and Telegram access, then retry the
-  write. The supported new-save plaintext maximum is 2,092,860,184 bytes on ordinary
-  accounts or 4,189,980,184 bytes with Premium.
+  write. The supported new-save plaintext maximum is 2,092,843,656 bytes on ordinary
+  accounts or 4,189,963,656 bytes with Premium.
 - **Volume not found on this computer:** attach it using the Telegram group and
   topic, the credential and the owner public key. See [USER_GUIDE.md](USER_GUIDE.md).
 - **Owner capability does not match:** use the owner signing capability associated
@@ -27,6 +81,25 @@
 - **Revoke without a terminal:** supply `--password-file PATH` or
   `--recovery-file PATH`. For a broad session reset, supply the exact confirmation
   `YES` and use a separate credential file if stdin carries that confirmation.
+- **A topic of the volume was deleted from Telegram:** the log says "topic N of
+  volume V was deleted from Telegram". If it is an *extra* topic, the volume
+  carries on without it: attach, mount and the watcher skip it, new files go to
+  the other topics, and the mount log lists the files whose newest version this
+  computer had seen only there. Run `teagarden volume repair VOLUME` on the
+  owner's computer (volume unmounted) to publish the retirement, make a
+  replacement topic if none is left, and upload again what has no content
+  (directories, deletions, empty files). File content that was only in the
+  deleted topic cannot be recovered by anything teagarden keeps; repair lists
+  those files by name, so restore them from a backup. If the *home* topic was
+  deleted ("the home topic N of V does not exist on Telegram"), the volume
+  cannot be attached, mounted or read: the headers were in it. No command can
+  bring it back. Deleting a topic cannot be prevented from the owner's own
+  Telegram app; `volume create` hides the group (Archive and mute) to make a
+  slip less likely, and `volume hide VOLUME` does the same for an older volume.
+- **`volume add-topic` stopped part-way:** run it again. It finishes the topics
+  it made, makes none twice, and names a topic that may exist in the group
+  without being recorded; delete that one in Telegram. It refuses while the
+  volume is mounted, and on a computer that does not hold the owner key.
 - **Legacy snapshot recovery:** `volume restore` downloads a remote snapshot and
   replaces local metadata; `volume republish --from-local-db` publishes local
   metadata. Neither is the default TGFV attach workflow.

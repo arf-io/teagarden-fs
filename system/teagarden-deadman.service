@@ -1,0 +1,64 @@
+# teagarden deadman heartbeat writer -- systemd user service
+#
+# This service only records a heartbeat (`teagarden deadman checkin`). It arms
+# nothing and destroys nothing: it resets the timer a Heartbeat trigger watches,
+# for a switch you armed yourself with `teagarden deadman arm --volume <name>`
+# (run that as its own foreground process or service). With no armed switch the
+# check-ins have no effect.
+#
+# Install (with companion timer):
+#   mkdir -p ~/.config/systemd/user/
+#   cp teagarden-deadman.service ~/.config/systemd/user/
+#   cp teagarden-deadman.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now teagarden-deadman.timer
+#
+# Manual check-in:
+#   systemctl --user start teagarden-deadman.service
+#
+# Logs:
+#   journalctl --user -u teagarden-deadman.service
+
+[Unit]
+Description=teagarden deadman heartbeat writer (check-ins only; the armed daemon is `deadman arm`, run separately)
+Documentation=https://github.com/arf-io/teagarden-fs
+After=network.target
+ConditionPathExists=%h/.config/teagarden/deadman.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/teagarden deadman checkin
+EnvironmentFile=%h/.config/teagarden/.env
+WorkingDirectory=%h
+
+# Timeout: if the check-in hangs, fail after 60 seconds
+TimeoutStartSec=60
+
+# -- Security hardening -------------------------------------------------------
+
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/teagarden %h/.local/share/teagarden
+PrivateTmp=true
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+# Not installed directly; activated by teagarden-deadman.timer
+WantedBy=default.target

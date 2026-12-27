@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  teagarden API server - macOS launchd user agent
+
+  Install:
+    mkdir -p ~/Library/LaunchAgents
+    cp io.arf.teagarden-api.plist ~/Library/LaunchAgents/
+    launchctl load ~/Library/LaunchAgents/io.arf.teagarden-api.plist
+
+  Uninstall:
+    launchctl unload ~/Library/LaunchAgents/io.arf.teagarden-api.plist
+    rm ~/Library/LaunchAgents/io.arf.teagarden-api.plist
+
+  Logs:
+    tail -f ~/Library/Logs/teagarden/api-stdout.log
+    tail -f ~/Library/Logs/teagarden/api-stderr.log
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.arf.teagarden-api</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/teagarden</string>
+        <string>serve</string>
+        <string>--bind</string>
+        <string>127.0.0.1:8080</string>
+        <!-- Created (mode 0600) on first start; keeps the bearer token stable. Without it
+             the server refuses to start under launchd rather than log the token. -->
+        <string>--token-file</string>
+        <string>/Users/REPLACE_WITH_USERNAME/.config/teagarden/api.token</string>
+    </array>
+
+    <!-- Restart on crash, but not on clean exit -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <!-- Do not start at load; start manually or on demand -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- Throttle restarts: wait 5 seconds between launch attempts -->
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <!-- Working directory -->
+    <key>WorkingDirectory</key>
+    <string>/tmp</string>
+
+    <!-- Log output -->
+    <key>StandardOutPath</key>
+    <string>/Users/REPLACE_WITH_USERNAME/Library/Logs/teagarden/api-stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/REPLACE_WITH_USERNAME/Library/Logs/teagarden/api-stderr.log</string>
+
+    <!-- Environment variables (credentials loaded from .env by the binary) -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TEAGARDEN_CONFIG_DIR</key>
+        <string>/Users/REPLACE_WITH_USERNAME/.config/teagarden</string>
+    </dict>
+
+    <!-- Resource limits -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>8192</integer>
+    </dict>
+
+    <!-- Process settings -->
+    <key>Nice</key>
+    <integer>0</integer>
+
+    <key>ProcessType</key>
+    <string>Standard</string>
+</dict>
+</plist>

@@ -5,6 +5,21 @@ use crate::block::compress::CompressionAlgorithm;
 use crate::crypto::keys::Argon2Params;
 use crate::error::CoreError;
 
+/// A topic `volume add-topic` is adding. The intent is saved before Telegram is
+/// asked to create the topic, and the id right after it answers, so an
+/// interrupted run can be finished (or its topic named for deletion) by the next
+/// one instead of leaving a topic nothing records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingTopic {
+    /// The title the topic is (to be) created with.
+    pub title: String,
+    /// The topic's id once Telegram has created it; absent before that, and
+    /// when the run died while the create call was in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<i64>,
+}
+
 /// Volume configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeConfig {
@@ -25,6 +40,27 @@ pub struct VolumeConfig {
     /// group. Unique per volume; mixed into the key hierarchy alongside the group id.
     #[serde(default)]
     pub telegram_topic_id: i64,
+    /// The volume's other forum topics (see `crate::topics`), strictly
+    /// ascending. Absent from the file when empty: `compute_config_integrity`
+    /// hashes the serialized config, so a field that always serialized would
+    /// change the MAC of every config written before extra topics existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_topic_ids: Vec<i64>,
+    /// Extra topics `volume delete` has already deleted from Telegram, so a
+    /// retry after a partial failure skips them. Absent from the file when
+    /// empty, for the same reason as `extra_topic_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_extra_topic_ids: Vec<i64>,
+    /// Extra topics this computer found gone from Telegram (see
+    /// `HeaderDocument::retired_topics`), strictly ascending. It skips them
+    /// before the owner has published them in a header. Absent when empty, for
+    /// the same reason as `extra_topic_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_topic_ids: Vec<i64>,
+    /// Topics `volume add-topic` has begun to add and not yet published in a
+    /// header; absent when none. See [`PendingTopic`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_topics: Vec<PendingTopic>,
     /// Message ID of the latest metadata snapshot in the channel (for disaster recovery)
     #[serde(default)]
     pub metadata_snapshot_id: Option<i64>,
@@ -281,6 +317,16 @@ impl Default for CacheConfig {
 }
 
 impl VolumeConfig {
+    /// The volume's topics: home plus the recorded extras. Fails when the
+    /// recorded extras are not in canonical form.
+    pub fn topic_set(&self) -> Result<crate::topics::TopicSet, CoreError> {
+        crate::topics::TopicSet::with_retired(
+            self.telegram_topic_id,
+            &self.extra_topic_ids,
+            &self.retired_topic_ids,
+        )
+    }
+
     /// The version the next snapshot publish must use: above both the restore
     /// floor and every version an earlier attempt may already have uploaded.
     pub fn next_snapshot_version(&self) -> u64 {
@@ -319,6 +365,10 @@ impl VolumeConfig {
             telegram_group_id: 0,
             telegram_channel_access_hash: 0,
             telegram_topic_id: 0,
+            extra_topic_ids: Vec::new(),
+            deleted_extra_topic_ids: Vec::new(),
+            retired_topic_ids: Vec::new(),
+            pending_topics: Vec::new(),
             metadata_snapshot_id: None,
             current_epoch: 0,
             salt,

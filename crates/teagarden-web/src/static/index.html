@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>teagarden</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #1a1b1e; --surface: #25262b; --border: #373a40;
+    --text: #c1c2c5; --text-dim: #868e96; --accent: #4dabf7;
+    --danger: #ff6b6b; --success: #51cf66; --mono: 'Courier New', monospace;
+  }
+  body { background: var(--bg); color: var(--text); font-family: var(--mono); font-size: 14px; }
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 18px; color: var(--accent); letter-spacing: 1px; }
+  header .sub { color: var(--text-dim); font-size: 12px; }
+  #auth-btn { margin-left: auto; background: none; border: 1px solid var(--border); color: var(--text-dim); padding: 4px 10px; cursor: pointer; border-radius: 3px; font-family: var(--mono); }
+  #auth-btn:hover { border-color: var(--accent); color: var(--accent); }
+  main { padding: 16px 20px; }
+  #breadcrumb { margin-bottom: 12px; color: var(--text-dim); }
+  #breadcrumb span { cursor: pointer; color: var(--accent); }
+  #breadcrumb span:hover { text-decoration: underline; }
+  #breadcrumb .sep { margin: 0 4px; color: var(--text-dim); cursor: default; }
+  #toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
+  #upload-form { display: flex; gap: 6px; align-items: center; }
+  input[type="file"] { color: var(--text); background: var(--surface); border: 1px solid var(--border); padding: 3px 6px; border-radius: 3px; font-family: var(--mono); font-size: 13px; }
+  button { background: var(--surface); border: 1px solid var(--border); color: var(--text); padding: 5px 12px; cursor: pointer; border-radius: 3px; font-family: var(--mono); font-size: 13px; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.danger:hover { border-color: var(--danger); color: var(--danger); }
+  #status { font-size: 12px; color: var(--text-dim); }
+  #status.ok { color: var(--success); }
+  #status.err { color: var(--danger); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); color: var(--text-dim); font-weight: normal; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  tr:hover td { background: var(--surface); }
+  .key-cell { cursor: pointer; color: var(--accent); word-break: break-all; }
+  .key-cell:hover { text-decoration: underline; }
+  .dir-cell { cursor: pointer; color: var(--text); }
+  .dir-cell::before { content: '📁 '; }
+  .dir-cell:hover { color: var(--accent); }
+  .size-cell, .date-cell { color: var(--text-dim); white-space: nowrap; }
+  .act-cell { display: flex; gap: 4px; }
+  .act-cell button { padding: 2px 7px; font-size: 12px; }
+  #overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 100; align-items: center; justify-content: center; }
+  #overlay.show { display: flex; }
+  .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 24px; min-width: 300px; max-width: 480px; width: 90%; }
+  .modal h2 { margin-bottom: 16px; font-size: 15px; color: var(--accent); }
+  .modal label { display: block; margin-bottom: 12px; color: var(--text-dim); font-size: 12px; }
+  .modal input, .modal select { width: 100%; margin-top: 4px; background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 6px 8px; font-family: var(--mono); font-size: 13px; border-radius: 3px; }
+  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+  #token-result { margin-top: 12px; padding: 8px; background: var(--bg); border: 1px solid var(--border); word-break: break-all; font-size: 12px; display: none; }
+  #token-result.show { display: block; }
+  @media (max-width: 600px) { td, th { padding: 5px 6px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="site-title">teagarden</h1>
+  <span class="sub">encrypted volume browser</span>
+  <button id="auth-btn" onclick="showAuthModal()">login</button>
+</header>
+<main>
+  <div id="breadcrumb"></div>
+  <div id="toolbar">
+    <div id="upload-form">
+      <input type="file" id="file-input" multiple>
+      <button onclick="uploadFiles()">upload</button>
+    </div>
+    <button onclick="showShareModal()">share</button>
+    <button onclick="loadFiles()">refresh</button>
+    <span id="status"></span>
+  </div>
+  <table id="file-table">
+    <thead><tr>
+      <th>name</th><th>size</th><th>modified</th><th>actions</th>
+    </tr></thead>
+    <tbody id="file-tbody"></tbody>
+  </table>
+</main>
+
+<!-- Auth modal -->
+<div id="overlay" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modal-content"></div>
+</div>
+
+<script>
+var currentPath = '';
+var adminPassword = sessionStorage.getItem('adminPassword') || '';
+var shareToken = new URLSearchParams(location.search).get('token') || '';
+
+function setStatus(msg, type) {
+  var el = document.getElementById('status');
+  el.textContent = msg;
+  el.className = type || '';
+}
+
+function authHeaders() {
+  var h = {};
+  if (adminPassword) h['Authorization'] = 'Bearer ' + adminPassword;
+  else if (shareToken) h['X-Share-Token'] = shareToken;
+  return h;
+}
+
+function formatSize(bytes) {
+  if (bytes == null) return '-';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes/1024).toFixed(1) + ' KB';
+  if (bytes < 1073741824) return (bytes/1048576).toFixed(1) + ' MB';
+  return (bytes/1073741824).toFixed(2) + ' GB';
+}
+
+function formatDate(iso) {
+  if (!iso) return '-';
+  return iso.replace('T', ' ').slice(0, 16);
+}
+
+function breadcrumbPath(path) {
+  var bc = document.getElementById('breadcrumb');
+  var parts = path ? path.split('/').filter(Boolean) : [];
+  var html = '<span onclick="navigate(\'\')">root</span>';
+  var acc = '';
+  for (var i = 0; i < parts.length; i++) {
+    acc += (acc ? '/' : '') + parts[i];
+    var p = acc;
+    html += '<span class="sep">/</span><span onclick="navigate(\'' + p + '\')">' + parts[i] + '</span>';
+  }
+  bc.innerHTML = html;
+}
+
+function navigate(path) {
+  currentPath = path;
+  loadFiles();
+}
+
+function loadFiles() {
+  setStatus('loading...', '');
+  var url = '/api/files' + (currentPath ? '?prefix=' + encodeURIComponent(currentPath) : '');
+  fetch(url, { headers: authHeaders() })
+    .then(function(r) { return r.ok ? r.json() : r.json().then(function(e) { throw new Error(e.error || r.status); }); })
+    .then(renderFiles)
+    .catch(function(e) { setStatus('error: ' + e.message, 'err'); });
+}
+
+function renderFiles(data) {
+  var files = data.files || [];
+  breadcrumbPath(currentPath);
+  var tbody = document.getElementById('file-tbody');
+  tbody.innerHTML = '';
+
+  // Collect subdirectory prefixes
+  var prefix = currentPath ? currentPath + '/' : '';
+  var dirs = {};
+  var directFiles = [];
+  files.forEach(function(f) {
+    var rel = f.key.startsWith(prefix) ? f.key.slice(prefix.length) : f.key;
+    var slash = rel.indexOf('/');
+    if (slash !== -1) {
+      dirs[rel.slice(0, slash)] = true;
+    } else {
+      f._rel = rel;
+      directFiles.push(f);
+    }
+  });
+
+  Object.keys(dirs).sort().forEach(function(d) {
+    var tr = document.createElement('tr');
+    var dirPath = (currentPath ? currentPath + '/' : '') + d;
+    tr.innerHTML = '<td class="dir-cell" onclick="navigate(\'' + dirPath + '\')">' + escHtml(d) + '</td>' +
+      '<td class="size-cell">-</td><td class="date-cell">-</td><td class="act-cell"></td>';
+    tbody.appendChild(tr);
+  });
+
+  directFiles.sort(function(a,b){return a._rel.localeCompare(b._rel);}).forEach(function(f) {
+    var tr = document.createElement('tr');
+    var key = f.key;
+    tr.innerHTML =
+      '<td class="key-cell" onclick="downloadFile(\'' + escAttr(key) + '\')">' + escHtml(f._rel || key) + '</td>' +
+      '<td class="size-cell">' + formatSize(f.size) + '</td>' +
+      '<td class="date-cell">' + formatDate(f.last_modified) + '</td>' +
+      '<td class="act-cell">' +
+        '<button onclick="downloadFile(\'' + escAttr(key) + '\')">dl</button>' +
+        '<button class="danger" onclick="deleteFile(\'' + escAttr(key) + '\')">del</button>' +
+      '</td>';
+    tbody.appendChild(tr);
+  });
+
+  setStatus(files.length + ' object(s)', 'ok');
+}
+
+function downloadFile(key) {
+  var url = '/api/files/' + encodeURIComponent(key);
+  if (shareToken) url += (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(shareToken);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = key.split('/').pop();
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function deleteFile(key) {
+  if (!confirm('Delete ' + key + '?')) return;
+  fetch('/api/files/' + encodeURIComponent(key), { method: 'DELETE', headers: authHeaders() })
+    .then(function(r) {
+      if (r.ok) { setStatus('deleted', 'ok'); loadFiles(); }
+      else { r.json().then(function(e) { setStatus('error: ' + (e.error || r.status), 'err'); }); }
+    })
+    .catch(function(e) { setStatus('error: ' + e.message, 'err'); });
+}
+
+function uploadFiles() {
+  var input = document.getElementById('file-input');
+  var files = input.files;
+  if (!files.length) { setStatus('no files selected', 'err'); return; }
+  var promises = [];
+  for (var i = 0; i < files.length; i++) {
+    (function(file) {
+      var key = (currentPath ? currentPath + '/' : '') + file.name;
+      var p = file.arrayBuffer().then(function(buf) {
+        var h = Object.assign({ 'Content-Type': 'application/octet-stream' }, authHeaders());
+        return fetch('/api/files/' + encodeURIComponent(key), { method: 'POST', headers: h, body: buf });
+      }).then(function(r) {
+        if (!r.ok) return r.json().then(function(e) { throw new Error(e.error || r.status); });
+      });
+      promises.push(p);
+    })(files[i]);
+  }
+  Promise.all(promises)
+    .then(function() { setStatus('uploaded ' + files.length + ' file(s)', 'ok'); input.value = ''; loadFiles(); })
+    .catch(function(e) { setStatus('upload error: ' + e.message, 'err'); });
+}
+
+function showAuthModal() {
+  document.getElementById('modal-content').innerHTML =
+    '<h2>admin login</h2>' +
+    '<label>password<input type="password" id="pw-input" placeholder="admin password"></label>' +
+    '<div class="modal-actions">' +
+      '<button onclick="closeModal()">cancel</button>' +
+      '<button onclick="saveAuth()">login</button>' +
+    '</div>';
+  document.getElementById('overlay').classList.add('show');
+  document.getElementById('pw-input').focus();
+}
+
+function saveAuth() {
+  var pw = document.getElementById('pw-input').value;
+  adminPassword = pw;
+  sessionStorage.setItem('adminPassword', pw);
+  closeModal();
+  loadFiles();
+}
+
+function showShareModal() {
+  document.getElementById('modal-content').innerHTML =
+    '<h2>create share token</h2>' +
+    '<label>path prefix<input type="text" id="share-path" value="' + escAttr(currentPath) + '" placeholder="e.g. docs/"></label>' +
+    '<label>scope<select id="share-scope"><option value="read">read-only</option><option value="read-write">read-write</option></select></label>' +
+    '<label>expires in (hours, 0=never)<input type="number" id="share-expiry" value="0" min="0"></label>' +
+    '<div class="modal-actions">' +
+      '<button onclick="closeModal()">cancel</button>' +
+      '<button onclick="createShare()">create</button>' +
+    '</div>' +
+    '<div id="token-result"></div>';
+  document.getElementById('overlay').classList.add('show');
+}
+
+function createShare() {
+  var path = document.getElementById('share-path').value;
+  var scope = document.getElementById('share-scope').value;
+  var expiry = parseInt(document.getElementById('share-expiry').value, 10) || 0;
+  fetch('/api/shares', {
+    method: 'POST',
+    headers: Object.assign({'Content-Type': 'application/json'}, authHeaders()),
+    body: JSON.stringify({ path: path, scope: scope, expiry_hours: expiry })
+  })
+  .then(function(r) { return r.ok ? r.json() : r.json().then(function(e) { throw new Error(e.error || r.status); }); })
+  .then(function(data) {
+    var url = location.origin + '?token=' + encodeURIComponent(data.token);
+    var el = document.getElementById('token-result');
+    el.textContent = 'Share URL: ' + url;
+    el.classList.add('show');
+  })
+  .catch(function(e) { setStatus('share error: ' + e.message, 'err'); });
+}
+
+function closeModal() {
+  document.getElementById('overlay').classList.remove('show');
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function escAttr(s) {
+  return String(s).replace(/'/g,'&#39;').replace(/"/g,'&quot;');
+}
+
+// Keyboard: escape closes modal
+document.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeModal(); });
+
+// Set site title from server config (best-effort)
+fetch('/api/config')
+  .then(function(r) { return r.ok ? r.json() : null; })
+  .then(function(d) { if (d && d.site_title) { document.getElementById('site-title').textContent = d.site_title; document.title = d.site_title; } })
+  .catch(function() {});
+
+loadFiles();
+</script>
+</body>
+</html>

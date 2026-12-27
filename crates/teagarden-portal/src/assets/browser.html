@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>teagarden — File Browser</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface2: #21262d;
+    --border: #30363d;
+    --accent: #58a6ff;
+    --accent-hover: #79c0ff;
+    --text: #c9d1d9;
+    --text-muted: #8b949e;
+    --danger: #f85149;
+    --success: #3fb950;
+    --warn: #d29922;
+    --icon-dir: #e3b341;
+    --icon-file: #58a6ff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    font-size: 14px;
+    min-height: 100vh;
+  }
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  header .logo {
+    font-weight: 700;
+    font-size: 16px;
+    color: var(--accent);
+    text-decoration: none;
+    letter-spacing: -0.5px;
+  }
+  header .spacer { flex: 1; }
+  header .admin-link {
+    font-size: 12px;
+    color: var(--text-muted);
+    text-decoration: none;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  header .admin-link:hover { color: var(--text); border-color: var(--accent); }
+
+  .toolbar {
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+  .breadcrumb a {
+    color: var(--accent);
+    text-decoration: none;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+  .breadcrumb a:hover { background: var(--surface2); }
+  .breadcrumb .sep { color: var(--text-muted); }
+  .breadcrumb .current { color: var(--text); }
+
+  .search-box {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 6px;
+    width: 220px;
+    outline: none;
+    font-size: 13px;
+  }
+  .search-box:focus { border-color: var(--accent); }
+  .search-box::placeholder { color: var(--text-muted); }
+
+  .btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface2);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #000; font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); color: #000; }
+  .btn-danger:hover { border-color: var(--danger); color: var(--danger); }
+
+  main { padding: 24px; }
+
+  .drop-zone {
+    border: 2px dashed var(--border);
+    border-radius: 8px;
+    padding: 20px;
+    text-align: center;
+    color: var(--text-muted);
+    margin-bottom: 20px;
+    transition: border-color 0.2s, color 0.2s;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .drop-zone.drag-over {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(88, 166, 255, 0.05);
+  }
+  .drop-zone input[type=file] { display: none; }
+
+  #upload-progress {
+    display: none;
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  #message {
+    display: none;
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+  }
+  #message.success { background: rgba(63,185,80,0.1); border: 1px solid var(--success); color: var(--success); }
+  #message.error { background: rgba(248,81,73,0.1); border: 1px solid var(--danger); color: var(--danger); }
+
+  .file-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 12px;
+  }
+
+  .file-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+    position: relative;
+  }
+  .file-card:hover { border-color: var(--accent); background: var(--surface2); }
+  .file-card .icon { font-size: 36px; line-height: 1; }
+  .file-card .name {
+    font-size: 12px;
+    word-break: break-all;
+    text-align: center;
+    max-width: 100%;
+    color: var(--text);
+  }
+  .file-card .meta {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .file-card .actions {
+    display: none;
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    gap: 4px;
+  }
+  .file-card:hover .actions { display: flex; }
+  .action-btn {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    border-radius: 4px;
+    padding: 2px 6px;
+    cursor: pointer;
+    font-size: 11px;
+    line-height: 1.5;
+    text-decoration: none;
+  }
+  .action-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .action-btn.del:hover { border-color: var(--danger); color: var(--danger); }
+
+  #empty { color: var(--text-muted); text-align: center; padding: 48px 0; font-size: 14px; }
+  #loading { color: var(--text-muted); text-align: center; padding: 48px 0; }
+
+  .spinner {
+    display: inline-block;
+    width: 18px; height: 18px;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* list view for large dirs */
+  .file-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .file-table th, .file-table td {
+    padding: 8px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .file-table th { color: var(--text-muted); font-weight: 600; background: var(--surface); }
+  .file-table tr:hover td { background: var(--surface2); }
+  .file-table .fname { color: var(--accent); cursor: pointer; }
+  .file-table .fname:hover { text-decoration: underline; }
+
+  /* auth: login modal + header identity */
+  header .userbox { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-muted); }
+  header .userbox .who { color: var(--text); }
+  .modal-overlay {
+    display: none;
+    position: fixed; inset: 0;
+    background: rgba(1, 4, 9, 0.75);
+    z-index: 1000;
+    align-items: center; justify-content: center;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 28px;
+    width: 340px;
+    max-width: 90vw;
+  }
+  .modal h2 { font-size: 18px; color: var(--accent); margin-bottom: 6px; }
+  .modal p.sub { font-size: 12px; color: var(--text-muted); margin-bottom: 18px; }
+  .modal label { display: block; font-size: 12px; color: var(--text-muted); margin: 12px 0 4px; }
+  .modal input {
+    width: 100%;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 9px 12px;
+    border-radius: 6px;
+    outline: none;
+    font-size: 14px;
+  }
+  .modal input:focus { border-color: var(--accent); }
+  .modal .modal-actions { margin-top: 20px; display: flex; gap: 8px; }
+  .modal .modal-actions .btn { flex: 1; justify-content: center; }
+  .modal .err { color: var(--danger); font-size: 12px; margin-top: 12px; min-height: 16px; }
+  .modal .divider { text-align: center; color: var(--text-muted); font-size: 11px; margin: 16px 0 4px; }
+</style>
+</head>
+<body>
+
+<header>
+  <a class="logo" href="/browse/">&#128274; teagarden</a>
+  <div class="spacer"></div>
+  <div class="userbox" id="userbox" style="display:none">
+    <span class="who" id="who"></span>
+    <a class="admin-link" id="admin-link" href="/admin" style="display:none">Admin</a>
+    <button class="btn" id="logout-btn" style="padding:4px 10px;font-size:12px">Sign out</button>
+  </div>
+</header>
+
+<div class="modal-overlay" id="login-modal">
+  <div class="modal">
+    <h2>&#128274; Sign in</h2>
+    <p class="sub">Authenticate to browse this encrypted volume.</p>
+    <form id="login-form" autocomplete="on">
+      <label for="login-username">Username</label>
+      <input id="login-username" type="text" autocomplete="username" autofocus>
+      <label for="login-password">Password</label>
+      <input id="login-password" type="password" autocomplete="current-password">
+      <div class="modal-actions">
+        <button class="btn btn-primary" type="submit">Sign in</button>
+      </div>
+      <div class="err" id="login-err"></div>
+    </form>
+    <div class="divider">— or —</div>
+    <div class="modal-actions">
+      <button class="btn" id="magic-btn" type="button" style="flex:1;justify-content:center">Email me a magic link</button>
+    </div>
+  </div>
+</div>
+
+<div class="toolbar">
+  <div class="breadcrumb" id="breadcrumb">
+    <a href="/browse/">&#127968; root</a>
+  </div>
+  <input class="search-box" id="search" type="search" placeholder="&#128269; filter files…">
+  <button class="btn" id="new-folder-btn">&#128193; New folder</button>
+  <label class="btn btn-primary" style="cursor:pointer">
+    &#8593; Upload
+    <input type="file" id="file-input" multiple>
+  </label>
+</div>
+
+<main>
+  <div class="drop-zone" id="drop-zone">
+    Drop files here to upload, or click <strong>Upload</strong> above
+  </div>
+
+  <div id="upload-progress"></div>
+  <div id="message"></div>
+  <div id="loading"><span class="spinner"></span> Loading…</div>
+  <div class="file-grid" id="file-grid" style="display:none"></div>
+  <div id="empty" style="display:none">&#128193; This directory is empty.</div>
+</main>
+
+<script>
+// ── state ──────────────────────────────────────────────────────────────────
+let currentPath = '';
+let authToken = sessionStorage.getItem('portal_token') || '';
+
+// ── auth ───────────────────────────────────────────────────────────────────
+// All API calls carry the session token as a Bearer header. Browser downloads
+// navigate via <a href> / window.location and CANNOT send a header, so those
+// URLs instead carry the token as ?access_token= (the middleware accepts both).
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+function withToken(url) {
+  if (!authToken) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'access_token=' + encodeURIComponent(authToken);
+}
+async function apiFetch(url, opts) {
+  opts = opts || {};
+  opts.headers = authHeaders(opts.headers);
+  const res = await fetch(url, opts);
+  if (res.status === 401) { clearAuth(); showLogin(); throw new Error('Session expired — please sign in.'); }
+  return res;
+}
+function clearAuth() {
+  authToken = '';
+  sessionStorage.removeItem('portal_token');
+  document.getElementById('userbox').style.display = 'none';
+}
+function showLogin() {
+  document.getElementById('login-modal').classList.add('open');
+  const u = document.getElementById('login-username');
+  if (u) u.focus();
+}
+function hideLogin() {
+  document.getElementById('login-modal').classList.remove('open');
+}
+async function refreshIdentity() {
+  // Fetch the current user; reveal the admin link only for admins.
+  try {
+    const res = await fetch('/auth/me', { headers: authHeaders() });
+    if (!res.ok) return false;
+    const me = await res.json();
+    document.getElementById('who').textContent = me.username;
+    document.getElementById('admin-link').style.display = (me.role === 'admin') ? '' : 'none';
+    document.getElementById('userbox').style.display = 'flex';
+    return true;
+  } catch (e) { return false; }
+}
+async function doLogin(username, password) {
+  const res = await fetch('/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  if (!res.ok) throw new Error('Incorrect username or password.');
+  const { token } = await res.json();
+  authToken = token;
+  sessionStorage.setItem('portal_token', token);
+}
+async function logout() {
+  try { await fetch('/auth/session', { method: 'DELETE', headers: authHeaders() }); } catch (e) {}
+  clearAuth();
+  showLogin();
+}
+
+// ── init ───────────────────────────────────────────────────────────────────
+(function init() {
+  // derive path from URL: /browse/some/path
+  const m = location.pathname.match(/^\/browse\/(.*)/);
+  currentPath = m ? decodeURIComponent(m[1]).replace(/^\/+|\/+$/g, '') : '';
+  renderBreadcrumb(currentPath);
+
+  // Auth gate: with a stored token, verify it and load; otherwise prompt.
+  (async function gate() {
+    if (authToken && await refreshIdentity()) {
+      hideLogin();
+      loadDirectory(currentPath);
+    } else {
+      clearAuth();
+      showLogin();
+    }
+  })();
+
+  // login form
+  document.getElementById('login-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
+    const errEl = document.getElementById('login-err');
+    errEl.textContent = '';
+    const u = document.getElementById('login-username').value.trim();
+    const p = document.getElementById('login-password').value;
+    try {
+      await doLogin(u, p);
+      await refreshIdentity();
+      hideLogin();
+      document.getElementById('login-password').value = '';
+      loadDirectory(currentPath);
+    } catch (err) {
+      errEl.textContent = err.message;
+    }
+  });
+  // magic-link request
+  document.getElementById('magic-btn').addEventListener('click', async function() {
+    const email = prompt('Enter your email — we will send a sign-in link:');
+    if (!email) return;
+    const errEl = document.getElementById('login-err');
+    try {
+      await fetch('/auth/magic', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email })
+      });
+      errEl.style.color = 'var(--success)';
+      errEl.textContent = 'If that address has an account, a sign-in link is on its way.';
+    } catch (e) { errEl.textContent = 'Could not request a magic link.'; }
+  });
+  // logout
+  document.getElementById('logout-btn').addEventListener('click', logout);
+
+  // search filter
+  document.getElementById('search').addEventListener('input', function() {
+    filterGrid(this.value.toLowerCase());
+  });
+
+  // new folder button
+  document.getElementById('new-folder-btn').addEventListener('click', newFolder);
+
+  // file picker upload
+  document.getElementById('file-input').addEventListener('change', function() {
+    uploadFiles(this.files);
+    this.value = '';
+  });
+
+  // drag-and-drop
+  const dz = document.getElementById('drop-zone');
+  dz.addEventListener('click', () => document.getElementById('file-input').click());
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag-over'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault();
+    dz.classList.remove('drag-over');
+    uploadFiles(e.dataTransfer.files);
+  });
+
+  // popstate for back/forward
+  window.addEventListener('popstate', () => {
+    const m2 = location.pathname.match(/^\/browse\/(.*)/);
+    currentPath = m2 ? decodeURIComponent(m2[1]).replace(/^\/+|\/+$/g, '') : '';
+    renderBreadcrumb(currentPath);
+    loadDirectory(currentPath);
+  });
+})();
+
+// ── navigation ─────────────────────────────────────────────────────────────
+function navigate(path) {
+  currentPath = path.replace(/^\/+|\/+$/g, '');
+  const url = '/browse/' + (currentPath ? currentPath + '/' : '');
+  history.pushState(null, '', url);
+  renderBreadcrumb(currentPath);
+  loadDirectory(currentPath);
+}
+
+function renderBreadcrumb(path) {
+  const el = document.getElementById('breadcrumb');
+  const parts = path ? path.split('/') : [];
+  let html = '<a href="/browse/">&#127968; root</a>';
+  let acc = '';
+  for (let i = 0; i < parts.length; i++) {
+    acc += (acc ? '/' : '') + parts[i];
+    html += '<span class="sep">/</span>';
+    if (i === parts.length - 1) {
+      html += '<span class="current">' + esc(parts[i]) + '</span>';
+    } else {
+      html += '<a href="/browse/' + encodeURI(acc) + '/">' + esc(parts[i]) + '</a>';
+    }
+  }
+  el.innerHTML = html;
+}
+
+// ── API calls ──────────────────────────────────────────────────────────────
+async function loadDirectory(path) {
+  show('loading', true);
+  show('file-grid', false);
+  show('empty', false);
+  document.getElementById('file-grid').innerHTML = '';
+
+  const apiPath = path ? '/' + path : '/';
+  try {
+    const res = await apiFetch('/api/files' + apiPath);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const items = await res.json();
+    renderGrid(items);
+  } catch(e) {
+    showMsg('Failed to load directory: ' + e.message, 'error');
+    show('loading', false);
+  }
+}
+
+async function deleteItem(path, name) {
+  if (!confirm('Delete "' + name + '"?')) return;
+  try {
+    const res = await apiFetch('/api/file/' + encodeURIComponent(path), { method: 'DELETE' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showMsg('"' + name + '" deleted.', 'success');
+    loadDirectory(currentPath);
+  } catch(e) {
+    showMsg('Delete failed: ' + e.message, 'error');
+  }
+}
+
+async function shareItem(path) {
+  try {
+    const res = await apiFetch('/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, scope: 'read', ttl_secs: 86400 })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const { url } = await res.json();
+    await navigator.clipboard.writeText(url);
+    showMsg('Share link copied to clipboard!', 'success');
+  } catch(e) {
+    showMsg('Share failed: ' + e.message, 'error');
+  }
+}
+
+async function newFolder() {
+  const name = prompt('New folder name:');
+  if (!name) return;
+  const path = currentPath ? currentPath + '/' + name : name;
+  try {
+    const res = await apiFetch('/api/file/' + encodeURIComponent(path) + '/.keep', {
+      method: 'PUT',
+      body: new Uint8Array(0)
+    });
+    if (!res.ok && res.status !== 201) throw new Error('HTTP ' + res.status);
+    showMsg('Folder "' + name + '" created.', 'success');
+    loadDirectory(currentPath);
+  } catch(e) {
+    showMsg('Failed to create folder: ' + e.message, 'error');
+  }
+}
+
+async function uploadFiles(files) {
+  if (!files || files.length === 0) return;
+  const prog = document.getElementById('upload-progress');
+  prog.style.display = 'block';
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const dest = (currentPath ? currentPath + '/' : '') + file.name;
+    prog.textContent = 'Uploading ' + (i+1) + '/' + files.length + ': ' + file.name + '…';
+    try {
+      const res = await apiFetch('/api/file/' + encodeURIComponent(dest), {
+        method: 'PUT',
+        body: file,
+        headers: { 'Content-Type': file.type || 'application/octet-stream' }
+      });
+      if (!res.ok && res.status !== 201) throw new Error('HTTP ' + res.status);
+    } catch(e) {
+      showMsg('Upload failed for ' + file.name + ': ' + e.message, 'error');
+      prog.style.display = 'none';
+      return;
+    }
+  }
+  prog.style.display = 'none';
+  showMsg('Upload complete (' + files.length + ' file' + (files.length > 1 ? 's' : '') + ').', 'success');
+  loadDirectory(currentPath);
+}
+
+// ── rendering ──────────────────────────────────────────────────────────────
+function renderGrid(items) {
+  show('loading', false);
+  const grid = document.getElementById('file-grid');
+  grid.innerHTML = '';
+
+  if (!items || items.length === 0) {
+    show('empty', true);
+    return;
+  }
+
+  // Sort: dirs first, then files, both alphabetical.
+  items.sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  items.forEach(item => {
+    const card = document.createElement('div');
+    card.className = 'file-card';
+    card.dataset.name = item.name.toLowerCase();
+
+    const icon = item.is_dir ? '&#128193;' : fileIcon(item.name);
+    const meta = item.is_dir ? 'directory' : formatBytes(item.size || 0);
+
+    card.innerHTML =
+      '<div class="icon">' + icon + '</div>' +
+      '<div class="name" title="' + esc(item.name) + '">' + esc(item.name) + '</div>' +
+      '<div class="meta">' + meta + '</div>' +
+      '<div class="actions">' +
+        (item.is_dir ? '' :
+          '<a class="action-btn" href="' + esc(withToken('/api/file/' + encodeURIComponent(item.path))) + '" download title="Download">&#8595;</a>' +
+          '<button class="action-btn" onclick="event.stopPropagation();shareItem(\'' + escJs(item.path) + '\')" title="Share">&#128279;</button>'
+        ) +
+        '<button class="action-btn del" onclick="event.stopPropagation();deleteItem(\'' + escJs(item.path) + '\',\'' + escJs(item.name) + '\')" title="Delete">&#128465;</button>' +
+      '</div>';
+
+    card.addEventListener('click', function() {
+      if (item.is_dir) {
+        navigate(item.path);
+      } else {
+        window.location.href = withToken('/api/file/' + encodeURIComponent(item.path));
+      }
+    });
+
+    grid.appendChild(card);
+  });
+
+  show('file-grid', true);
+}
+
+function filterGrid(q) {
+  const cards = document.querySelectorAll('.file-card');
+  let visible = 0;
+  cards.forEach(c => {
+    const match = !q || c.dataset.name.includes(q);
+    c.style.display = match ? '' : 'none';
+    if (match) visible++;
+  });
+  document.getElementById('empty').style.display = visible === 0 ? 'block' : 'none';
+}
+
+// ── helpers ────────────────────────────────────────────────────────────────
+function show(id, visible) {
+  document.getElementById(id).style.display = visible ? '' : 'none';
+}
+
+function showMsg(text, type) {
+  const el = document.getElementById('message');
+  el.textContent = text;
+  el.className = type;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+function formatBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
+  if (n < 1024*1024*1024) return (n/1024/1024).toFixed(1) + ' MB';
+  return (n/1024/1024/1024).toFixed(2) + ' GB';
+}
+
+function fileIcon(name) {
+  const ext = name.split('.').pop().toLowerCase();
+  const map = {
+    pdf: '&#128196;', txt: '&#128203;', md: '&#128203;',
+    jpg: '&#128247;', jpeg: '&#128247;', png: '&#128247;', gif: '&#128247;', svg: '&#128247;',
+    mp4: '&#127916;', mkv: '&#127916;', avi: '&#127916;', mov: '&#127916;',
+    mp3: '&#127925;', wav: '&#127925;', ogg: '&#127925;',
+    zip: '&#128230;', tar: '&#128230;', gz: '&#128230;', '7z': '&#128230;',
+    rs: '&#9881;', py: '&#9881;', js: '&#9881;', ts: '&#9881;',
+    sh: '&#9881;', toml: '&#9881;', json: '&#9881;', yaml: '&#9881;',
+  };
+  return map[ext] || '&#128196;';
+}
+
+function esc(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+          .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+function escJs(s) {
+  return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+[package]
+name = "teagarden-deadman"
+description = "Deadman option system with configurable triggers and destruction sequences"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+teagarden-core = { workspace = true }
+teagarden-telegram = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+libc = { workspace = true }
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+dirs = { workspace = true }
+fs2 = { workspace = true }
+hex = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+teagarden-telegram = { workspace = true, features = ["test-util"] }

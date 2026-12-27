@@ -1,0 +1,40 @@
+# PARKED: not a workspace member yet. This crate builds on `teagarden-s3`
+# (`VolumeHandle`, `LocalFsVolumeHandle`, `stream_into_object`), which the
+# restore/gateways branch brings back and which is Linux-only (openat2). Once
+# that lands, add the member and `teagarden-web` workspace dependency lines
+# marked "restore/api-services" in the root Cargo.toml and the `web` feature of
+# teagarden-cli, then run this crate's tests. Until then it is source only and
+# has never been compiled in this tree.
+[package]
+name = "teagarden-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Web GUI for teagarden — browse and share encrypted volumes via browser"
+
+[dependencies]
+teagarden-s3 = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
+rcgen = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64ct = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }

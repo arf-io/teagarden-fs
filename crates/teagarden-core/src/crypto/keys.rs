@@ -93,6 +93,106 @@ pub mod labels {
     pub const MANIFEST: &[u8] = b"teagarden.v1:manifest-id";
 }
 
+/// One complete set of HKDF `info` labels for deriving a key hierarchy from a
+/// root, plus the label that turns a key-slot vault's master key into a root.
+///
+/// Volumes keep the keys they were created with: a volume's data is encrypted
+/// under keys derived with the label set in force when it was written, so a
+/// label rename orphans every volume written before it unless the old labels
+/// stay derivable. [`CURRENT`] is what new volumes use. The `legacy-volumes`
+/// feature adds the two older sets in [`legacy_labels`], which open volumes
+/// written before the labels were renamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabelSet {
+    /// Short name used in messages and tests.
+    pub name: &'static str,
+    /// Data encryption key label.
+    pub data: &'static [u8],
+    /// Metadata encryption key label.
+    pub meta: &'static [u8],
+    /// Schema obfuscation key label.
+    pub schema: &'static [u8],
+    /// Integrity key label.
+    pub integrity: &'static [u8],
+    /// Key-wrapping key label.
+    pub wrapping: &'static [u8],
+    /// Block identity base key label.
+    pub block_id: &'static [u8],
+    /// Filename base key label.
+    pub filename: &'static [u8],
+    /// Manifest identity base key label.
+    pub manifest: &'static [u8],
+    /// Label deriving the hierarchy root of a key-protected (master-key-rooted)
+    /// volume from its vault master key.
+    pub mk_root: &'static [u8],
+}
+
+/// The labels every new volume is created with.
+pub const CURRENT: LabelSet = LabelSet {
+    name: "teagarden.v1",
+    data: labels::DATA,
+    meta: labels::META,
+    schema: labels::SCHEMA,
+    integrity: labels::INTEGRITY,
+    wrapping: labels::WRAPPING,
+    block_id: labels::BLOCK_ID,
+    filename: labels::FILENAME,
+    manifest: labels::MANIFEST,
+    mk_root: b"teagarden.v2:mk-hierarchy-root",
+};
+
+/// Label sets of volumes written before the labels were renamed. Sources:
+/// the `SentenceRefs.v1:*` names are in every tgcryptfs tree from the first
+/// import (8ed07ab) to the rename (8af4a97); cd8ed08 replaced them with
+/// `teagarden.v1:*`.
+#[cfg(feature = "legacy-volumes")]
+pub mod legacy_labels {
+    use super::LabelSet;
+
+    /// Written by builds after the project rename (8af4a97) and before the
+    /// hierarchy labels were renamed (cd8ed08, 2026-11-15): the five hierarchy
+    /// labels still read `SentenceRefs.v1:*`, the rest already `teagarden.*`.
+    pub const SENTENCE_REFS_RENAMED: LabelSet = LabelSet {
+        name: "SentenceRefs.v1 + teagarden",
+        data: b"SentenceRefs.v1:data",
+        meta: b"SentenceRefs.v1:meta",
+        schema: b"SentenceRefs.v1:schema",
+        integrity: b"SentenceRefs.v1:ih",
+        wrapping: b"SentenceRefs.v1:wrapping",
+        block_id: b"teagarden.v1:block-id",
+        filename: b"teagarden.v1:filename",
+        manifest: b"teagarden.v1:manifest-id",
+        mk_root: b"teagarden.v2:mk-hierarchy-root",
+    };
+
+    /// Written by the `tgcryptfs` builds, before the project rename (8af4a97).
+    pub const TGCRYPTFS: LabelSet = LabelSet {
+        name: "SentenceRefs.v1 + tgcryptfs",
+        data: b"SentenceRefs.v1:data",
+        meta: b"SentenceRefs.v1:meta",
+        schema: b"SentenceRefs.v1:schema",
+        integrity: b"SentenceRefs.v1:ih",
+        wrapping: b"SentenceRefs.v1:wrapping",
+        block_id: b"tgcryptfs.v1:block-id",
+        filename: b"tgcryptfs.v1:filename",
+        manifest: b"tgcryptfs.v1:manifest-id",
+        mk_root: b"tgcryptfs.v2:mk-hierarchy-root",
+    };
+
+    /// Every legacy set, newest first.
+    pub const ALL: [LabelSet; 2] = [SENTENCE_REFS_RENAMED, TGCRYPTFS];
+}
+
+/// The label sets an open will try, in order: [`CURRENT`] first, then (with the
+/// `legacy-volumes` feature) the older sets.
+pub fn label_sets() -> Vec<LabelSet> {
+    #[allow(unused_mut)]
+    let mut sets = vec![CURRENT];
+    #[cfg(feature = "legacy-volumes")]
+    sets.extend(legacy_labels::ALL);
+    sets
+}
+
 /// Argon2id parameters for password-based key derivation.
 ///
 /// Defaults are tuned for encrypted filesystem data-at-rest protection:

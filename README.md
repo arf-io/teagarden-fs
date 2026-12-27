@@ -13,8 +13,8 @@ device. The Apple silicon build and non-mount tests have passed. The
 status of native macOS mounts, physical FIDO2 and live Telegram revocation.
 
 Each saved file version is one self-describing encrypted Telegram document (TGFV),
-with a supported new-save plaintext maximum of 2,092,860,184 bytes on ordinary
-accounts or 4,189,980,184 bytes with Telegram Premium. Segmented encryption allows
+with a supported new-save plaintext maximum of 2,092,843,656 bytes on ordinary
+accounts or 4,189,963,656 bytes with Telegram Premium. Segmented encryption allows
 partial reads. A downloaded new-format document can be decrypted with
 `teagarden decrypt` and its password or recovery sentence alone. The volume
 header (TGHD2) is signed by the owner. See [the object format](docs/OBJECT_FORMAT.md).
@@ -45,7 +45,8 @@ To use the volume on another computer, transfer or establish a Telegram login an
 run `volume attach GROUP_ID:TOPIC_ID --owner-public-key OWNER_HEX`. Copy the owner
 public key from the creating computer over a trusted channel. Attach prints the
 owner fingerprint and reconstructs the volume from Telegram. Computers can mount
-read-write at the same time; each polls the topic. The last write wins, every
+read-write at the same time; each is told of new documents by Telegram's pushed
+updates. The last write wins, every
 version is kept, and no conflict copies are made. See the [user guide](docs/USER_GUIDE.md).
 
 `volume history` shows versions from all computers, with full UUIDs, including
@@ -74,9 +75,10 @@ has no earlier observation, so establish policy freshness separately.
 Directory decrypt restores files and explicit visible empty directories, including
 nested directories and their modes and modification times. Keep independent
 backups: Telegram can remove account data, and losing all usable
-credentials makes encrypted data inaccessible. Telegram can see account, network,
-message timing and object sizes; TGHD has a public framing and TGFV has a public
-prefix. See the [security model](docs/SECURITY_MODEL.md). Symbolic links are
+credentials makes encrypted data inaccessible. Every document is sealed and named
+with a random UUID, so Telegram sees no product name, format marker or volume
+identifier; it can still see account, network, message timing and object sizes.
+See the [security model](docs/SECURITY_MODEL.md). Symbolic links are
 refused with `ENOTSUP` on portable volumes.
 
 Key-protected volumes support recovery sentences and hardware-factor slots.
@@ -86,3 +88,9 @@ See [key slots](docs/USER_GUIDE.md#key-slots) and [documentation](docs/README.md
 ## Releases
 
 Every push to `main` reads the version in the workspace `Cargo.toml`; if the tag `v<version>` does not exist yet, the release workflow runs the tests, builds Linux and macOS archives with SHA-256 files plus a source archive, and publishes the tag and a GitHub release with notes from the commit subjects since the previous tag. If the tag exists, nothing happens, so raising the version number cuts a release.
+
+## License
+
+Apache License, Version 2.0 ([LICENSE](LICENSE)), from the first release after
+1.0.0. Tea Garden FS 1.0.0 and earlier were released under the MIT License; see
+[NOTICE](NOTICE).

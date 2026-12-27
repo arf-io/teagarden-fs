@@ -35,7 +35,9 @@ use teagarden_core::crypto::aead;
 use crate::error::{MfaError, Result};
 
 use super::aad::{mk_commitment, policy_mac, slot_aad};
-use super::policy::{combine_shares, split_master_key, Policy, PolicyEntry};
+use super::policy::{
+    combine_shares, group_has_durable_quorum, split_master_key, Policy, PolicyEntry,
+};
 use super::protector::{KekTransport, SlotProtector};
 use super::types::{zeroize_vec, MasterKey, PayloadKind, SlotId, SlotType};
 
@@ -180,6 +182,19 @@ pub struct SlotInfo {
     /// For a slot whose KEK is stored encrypted to a key pair (PKCS#11, age):
     /// the wrapping scheme recorded at enroll, e.g. `pkcs11-rsa-oaep-sha256`.
     pub kek_scheme: Option<String>,
+}
+
+/// One top-level policy entry, read-only: the vault opens when ANY entry is
+/// satisfied; an entry is satisfied by `needed` of its `members` presented
+/// together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryInfo {
+    /// How many of `members` must be presented together (1 for a standalone slot).
+    pub needed: u32,
+    /// The member slots (one for a standalone slot).
+    pub members: Vec<SlotInfo>,
+    /// `true` for a k-of-n threshold group, `false` for a standalone slot.
+    pub is_group: bool,
 }
 
 /// An in-memory key-slot vault. Mutations require MK in hand (LUKS2 semantic);
@@ -617,19 +632,7 @@ impl SlotVault {
         // needs at least k durable members — a {k:2, [passphrase, fido2]} group
         // still strands the volume when the FIDO2 key is lost, even though it
         // contains a durable slot.
-        let is_durable = |slot_id: &SlotId| {
-            self.file
-                .slots
-                .iter()
-                .any(|s| s.slot_id == *slot_id && s.slot_type.is_durable())
-        };
-        let any_durable = new_entries.iter().any(|e| match e {
-            PolicyEntry::Slot { slot_id } => is_durable(slot_id),
-            PolicyEntry::Group {
-                k, member_slot_ids, ..
-            } => member_slot_ids.iter().filter(|id| is_durable(id)).count() as u32 >= *k,
-        });
-        if !any_durable {
+        if !self.entries_have_durable_opener(&new_entries) {
             return Err(MfaError::Factor(
                 "refusing: every remaining opener would be device-bound (FIDO2 / TPM2 / \
                  HSM / Tang). Losing that one device would destroy this volume \
@@ -645,6 +648,131 @@ impl SlotVault {
         self.bump_generation();
         self.refresh_policy_mac(mk);
         Ok(())
+    }
+
+    /// True if some single entry of `entries` can be satisfied by durable slots
+    /// alone (see [`group_has_durable_quorum`]): the volume survives the loss of
+    /// every device. A standalone slot counts if it is durable; a k-of-n group
+    /// counts only if at least `k` of its members are durable.
+    pub fn entries_have_durable_opener(&self, entries: &[PolicyEntry]) -> bool {
+        let type_of = |slot_id: &SlotId| {
+            self.file
+                .slots
+                .iter()
+                .find(|s| s.slot_id == *slot_id)
+                .map(|s| s.slot_type)
+        };
+        entries.iter().any(|e| match e {
+            PolicyEntry::Slot { slot_id } => type_of(slot_id).is_some_and(|t| t.is_durable()),
+            PolicyEntry::Group {
+                k, member_slot_ids, ..
+            } => {
+                let types: Vec<SlotType> = member_slot_ids.iter().filter_map(type_of).collect();
+                group_has_durable_quorum(*k, &types)
+            }
+        })
+    }
+
+    /// Prove that `protectors` open slot `slot_id` and no other: the one slot is
+    /// opened on its own and its payload is checked, the master key against the
+    /// vault commitment (and the policy MAC) for a standalone slot, the
+    /// authenticated share's length for a group member.
+    ///
+    /// This is what `keyslot setup` and `keyslot rotate` use to show a new slot
+    /// works. [`Self::unlock_targeted`] cannot: with two slots of one kind, it
+    /// opens whichever is first, so success says nothing about the new one.
+    /// Device protectors are attempted (the caller directs them).
+    pub fn prove_slot(&self, slot_id: SlotId, protectors: &[&dyn SlotProtector]) -> Result<()> {
+        let rec = self
+            .slot(slot_id)
+            .ok_or_else(|| MfaError::Factor(format!("no such slot {slot_id}")))?;
+        let mut failures = Vec::new();
+        let plain = self
+            .open_payload(rec, protectors, true, &mut failures)?
+            .ok_or_else(|| {
+                let why = failures
+                    .iter()
+                    .find(|(id, _)| *id == slot_id)
+                    .map(|(_, why)| format!(": {why}"))
+                    .unwrap_or_default();
+                MfaError::Factor(format!("the factor did not open slot {slot_id}{why}"))
+            })?;
+        if rec.payload_is_share {
+            if plain.len() != 33 {
+                return Err(MfaError::Factor(format!(
+                    "slot {slot_id} opened but its share is malformed"
+                )));
+            }
+            return Ok(());
+        }
+        // A standalone slot must open to the real master key.
+        match self.finish_mk(&plain)? {
+            Some(_) => Ok(()),
+            None => Err(MfaError::Factor(format!(
+                "slot {slot_id} opened but does not hold this vault's master key"
+            ))),
+        }
+    }
+
+    /// Prove the threshold group that contains `member_slot_ids` opens from
+    /// `protectors`: at least `k` members open and their shares reconstruct the
+    /// master key, checked against the vault commitment and policy MAC. Fewer
+    /// than `k` working factors, or a wrong one, is an error.
+    pub fn prove_group(
+        &self,
+        member_slot_ids: &[SlotId],
+        protectors: &[&dyn SlotProtector],
+    ) -> Result<()> {
+        let first = member_slot_ids
+            .first()
+            .ok_or_else(|| MfaError::Factor("no group members to prove".into()))?;
+        let entry = self
+            .file
+            .policy
+            .entries
+            .iter()
+            .find(|e| match e {
+                PolicyEntry::Group {
+                    member_slot_ids: m, ..
+                } => m.contains(first),
+                PolicyEntry::Slot { .. } => false,
+            })
+            .ok_or_else(|| MfaError::Factor(format!("slot {first} is not in a group")))?;
+        let mut failures = Vec::new();
+        match self.try_entry(entry, protectors, true, &mut failures)? {
+            Some(_) => Ok(()),
+            None => Err(MfaError::Factor(
+                "the supplied factors do not reconstruct this group's key (a member did not \
+                 open, or fewer than the threshold were supplied)"
+                    .into(),
+            )),
+        }
+    }
+
+    /// The policy as a reader sees it: one item per top-level entry, each with
+    /// the slots that must be presented together (`needed` of `members`).
+    pub fn entry_infos(&self) -> Vec<EntryInfo> {
+        let infos = self.slots();
+        let find = |id: &SlotId| infos.iter().find(|s| s.slot_id == *id).cloned();
+        self.file
+            .policy
+            .entries
+            .iter()
+            .map(|e| match e {
+                PolicyEntry::Slot { slot_id } => EntryInfo {
+                    needed: 1,
+                    members: find(slot_id).into_iter().collect(),
+                    is_group: false,
+                },
+                PolicyEntry::Group {
+                    k, member_slot_ids, ..
+                } => EntryInfo {
+                    needed: *k,
+                    members: member_slot_ids.iter().filter_map(find).collect(),
+                    is_group: true,
+                },
+            })
+            .collect()
     }
 
     /// Speculative auto-try unlock: recover MK from any policy entry the supplied

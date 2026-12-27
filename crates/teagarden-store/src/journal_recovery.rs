@@ -238,6 +238,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    // The migration-drop tests below are compiled without `deadman-store`; with it
+    // their helpers and imports have no user.
+    #![cfg_attr(feature = "deadman-store", allow(dead_code, unused_imports))]
     use super::*;
     use crate::inode_store::InodeStore;
     use crate::migrations::initialize_database;
@@ -701,6 +704,9 @@ mod tests {
         assert_eq!(db, PRE_MIGRATION_DB);
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn pre_migration_snapshot_restore_then_open_migrates() {
         let dir = tempfile::tempdir().unwrap();
@@ -724,6 +730,9 @@ mod tests {
         open_migrated_and_check(&db_path, &[1, 2]);
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn pre_migration_base_snapshot_plus_new_build_deltas_rebuilds_and_migrates() {
         // The upgrade path: the chain's base snapshot was uploaded by an older
@@ -784,6 +793,9 @@ mod tests {
         open_migrated_and_check(&db_path, &[1, 2, 3]);
     }
 
+    // The legacy table is the deadman table: with `deadman-store` it is kept, not dropped.
+
+    #[cfg(not(feature = "deadman-store"))]
     #[test]
     fn old_build_delta_touching_the_legacy_table_replays_onto_a_migrated_base() {
         // A journal entry written by an older build may in principle carry a row

@@ -141,18 +141,27 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Build
+        env:
+          # The bare version number is for what this run publishes. The tag does not
+          # exist yet, so the build cannot find that out itself.
+          TEAGARDEN_RELEASE: ${{ needs.plan.outputs.publish }}
         run: cargo build --locked --release -p teagarden-cli
       - name: Package
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           TARGET: ${{ matrix.target }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
         run: |
           set -euo pipefail
-          test "$("target/release/$PROJECT" --version)" = "$PROJECT $VERSION"
+          line="$("target/release/$PROJECT" --version)"
+          echo "$line"
+          # A dry run names its commit after the number.
+          if [ "$PUBLISH" != true ]; then line="${line%% (*}"; fi
+          test "$line" = "$PROJECT $VERSION"
           name="$PROJECT-$VERSION-$TARGET"
           mkdir -p "dist/$name"
           install -m 755 "target/release/$PROJECT" "dist/$name/$PROJECT"
-          install -m 644 LICENSE README.md "dist/$name/"
+          install -m 644 LICENSE NOTICE README.md "dist/$name/"
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/${name:?}"
           cd dist

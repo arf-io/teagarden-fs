@@ -106,13 +106,14 @@ fn auth_service_session_lifecycle() {
 #[test]
 fn system_service_status() {
     let sys = SystemService::new();
-    let status = sys.status(true, 2, 3, 5, 100, 1048576);
+    let status = sys.status(true, 2, 3, 5, 100, 1048576, false);
 
     assert!(status.telegram_connected);
     assert_eq!(status.volumes_mounted, 2);
     assert_eq!(status.volumes_open, 3);
     assert_eq!(status.total_volumes, 5);
     assert_eq!(status.cache_entries, 100);
+    assert!(!status.deadman_armed);
 }
 
 /// A legacy create response must not claim to provide a recovery artifact.

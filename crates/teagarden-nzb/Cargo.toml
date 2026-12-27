@@ -1,0 +1,24 @@
+[package]
+name = "teagarden-nzb"
+description = "Usenet/NZB downloader for teagarden — fetch NZB content directly into a mounted encrypted volume"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+quick-xml = "0.41"
+# Pure-Rust TLS for the NNTP client (no OpenSSL) so the whole binary is statically
+# linkable and cross-compiles cleanly (musl, aarch64, etc.).
+rustls = "0.23"
+rustls-pki-types = "1"
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }

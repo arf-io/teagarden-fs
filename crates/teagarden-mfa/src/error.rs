@@ -49,8 +49,8 @@ pub enum MfaError {
     #[error("PKCS#11 error: {0}")]
     Pkcs11(String),
 
-    /// A macOS Secure Enclave / Touch ID operation failed.
-    #[error("macOS SEP/Touch ID error: {0}")]
+    /// An operation on the macOS Keychain item of `factors::sep` failed.
+    #[error("macOS Keychain error: {0}")]
     Sep(String),
 
     /// A wrapped `teagarden-core` volume error surfaced while unlocking or
@@ -62,3 +62,15 @@ pub enum MfaError {
 
 /// Convenience alias for fallible MFA operations returning `MfaError`.
 pub type Result<T> = std::result::Result<T, MfaError>;
+
+#[cfg(test)]
+mod keychain_name_tests {
+    use super::MfaError;
+
+    /// The factor is a Keychain item. No key of it is in the Secure Enclave.
+    #[test]
+    fn a_keychain_item_is_not_called_the_secure_enclave() {
+        let shown = MfaError::Sep("no such item".into()).to_string();
+        assert_eq!(shown, "macOS Keychain error: no such item");
+    }
+}

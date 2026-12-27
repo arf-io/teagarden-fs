@@ -2,7 +2,7 @@
 //! one `nbd_e2e.rs` uses) and a TeaGarden block device over the test transport.
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -139,6 +139,11 @@ impl NbdClient {
         self.s.flush().await.unwrap();
     }
 
+    /// Vanish with a TCP reset instead of an orderly end.
+    pub fn reset(self) {
+        self.s.set_zero_linger().unwrap();
+    }
+
     pub async fn disconnect(mut self) {
         self.handle += 1;
         self.s.write_u32(NBD_REQUEST_MAGIC).await.unwrap();
@@ -149,6 +154,69 @@ impl NbdClient {
         self.s.write_u32(0).await.unwrap();
         self.s.flush().await.unwrap();
     }
+}
+
+/// What the server logs on the thread that made this. In a test whose runtime has that
+/// one thread, a line seen here means that the server's task has run past it.
+#[derive(Clone, Default)]
+pub struct ServerLog(Arc<Mutex<Vec<String>>>);
+
+impl ServerLog {
+    pub fn listen() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let guard = tracing::subscriber::set_default(log.clone());
+        (log, guard)
+    }
+
+    /// Wait for a line that contains `part`, and return it.
+    pub async fn line_with(&self, part: &str) -> String {
+        let found = async {
+            loop {
+                let line = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l.contains(part))
+                    .cloned();
+                match line {
+                    Some(line) => return line,
+                    None => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), found)
+            .await
+            .unwrap_or_else(|_| panic!("the server never logged {part:?}: {:?}", self.0))
+    }
+}
+
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for ServerLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("teagarden_nbd")
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().unwrap().push(message.0);
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 pub fn keys() -> DeviceKeys {

@@ -22,6 +22,8 @@ impl AuthService {
                 api_id,
                 api_hash,
                 session_path: session_path.to_string_lossy().into_owned(),
+                client_profile:
+                    teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
                 ..Default::default()
             },
         }

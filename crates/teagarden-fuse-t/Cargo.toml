@@ -1,0 +1,26 @@
+[package]
+name = "teagarden-fuse-t"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Experimental fuser mount-option adapter for FUSE-T-compatible macOS builds"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+fuser = { workspace = true }
+
+[features]
+# Emit FUSE-T-specific mount options. The actual libfuse implementation is
+# selected externally by pkg-config and must be verified by the caller.
+# https://www.fuse-t.org/
+fuse-t = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macFUSE: fuser's pure-Rust mount is Linux-only; enable libfuse (links macFUSE).
+fuser = { workspace = true, features = ["libfuse"] }

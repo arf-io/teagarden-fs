@@ -5,12 +5,12 @@
 //! that has published a snapshot, a missing DB means "lost, rebuild it", and a
 //! freshly created one is an EMPTY filesystem that a later unmount would
 //! publish over the real one. So every opener of an existing volume's DB goes
-//! through [`open_existing`] or [`open_read_only`] (no `SQLITE_OPEN_CREATE`) and
-//! first asks [`local_db_state`] whether the DB is usable: for a volume with a
-//! published snapshot, only when it carries the lineage stamp ([`DbStamp`])
+//! through [`crate::local_db::open_existing`] or [`crate::local_db::open_read_only`] (no `SQLITE_OPEN_CREATE`) and
+//! first asks [`crate::local_db::local_db_state`] whether the DB is usable: for a volume with a
+//! published snapshot, only when it carries the lineage stamp ([`crate::local_db::DbStamp`])
 //! the journal HEAD records. Only the first mount of a volume without a
-//! published snapshot ([`manager::has_published_snapshot`]) creates the file
-//! ([`create_db_atomically`]).
+//! published snapshot ([`teagarden_core::volume::manager::has_published_snapshot`]) creates the file
+//! ([`crate::local_db::create_db_atomically`]).
 
 use std::path::Path;
 
@@ -601,12 +601,12 @@ pub fn stamp_db_file(
 }
 
 /// What the volume's own records say its local metadata DB must be, for
-/// [`local_db_state`].
+/// [`crate::local_db::local_db_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     /// The volume's id: a stamp naming another volume is not this volume's DB.
     pub volume_id: String,
-    /// [`manager::has_published_snapshot`]: there is a snapshot on Telegram to
+    /// [`teagarden_core::volume::manager::has_published_snapshot`]: there is a snapshot on Telegram to
     /// rebuild the DB from, so the DB is checked against [`Self::lineage`].
     pub published_snapshot: bool,
     /// The lineage the journal HEAD records ([`JournalHead::lineage`]); `None`
@@ -672,7 +672,7 @@ pub enum LocalDb {
     /// volume's snapshot and journal on Telegram first; the text says why.
     NeedsRebuild(String),
     /// It cannot be used, and the volume has no published snapshot to rebuild
-    /// it from (and no user data: see [`manager::has_published_snapshot`]).
+    /// it from (and no user data: see [`teagarden_core::volume::manager::has_published_snapshot`]).
     /// The next mount sets it aside ([`set_aside`]) and creates a new one; the
     /// text says why.
     Unusable(String),
@@ -821,7 +821,7 @@ pub const SET_ASIDE_PREFIX: &str = "metadata.db.unusable.";
 /// Rename the DB at `db_path` (then its `-wal`/`-shm`/`-journal`) aside as
 /// `metadata.db.unusable.<unix time>` in the same directory, and fsync the
 /// directory: the DB is then absent. The main file goes first; a crash after
-/// it leaves only sidecars without a main file, which [`create_db_atomically`]
+/// it leaves only sidecars without a main file, which [`crate::local_db::create_db_atomically`]
 /// removes before it installs a new DB. Returns the new path. Nothing removes
 /// the renamed files.
 pub fn set_aside(db_path: &Path) -> Result<std::path::PathBuf, CoreError> {
@@ -1058,9 +1058,57 @@ impl std::fmt::Display for CheckpointRefused {
     }
 }
 
+/// The page of the main file that holds the session's record: its random nonce
+/// and the journal position. No copy of the DB from before the session has the
+/// nonce, and none from before a later change has the position.
+///
+/// Read from the file itself, since a query would answer from the WAL. The file
+/// stays open as long as the session: closing any handle of it would drop the
+/// locks SQLite holds on it in this process.
+struct SessionPage {
+    file: std::fs::File,
+    offset: u64,
+    len: usize,
+    nonce: [u8; 16],
+}
+
+impl SessionPage {
+    fn find(conn: &Connection, db_path: &Path, schema: &OpaqueSchema) -> Result<Self, CoreError> {
+        let find = || -> rusqlite::Result<_> {
+            let table = schema.require_table("db_session")?;
+            let page: u32 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let root: u32 = conn.query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )?;
+            Ok((page, root, read_session(conn, schema)?))
+        };
+        let failed = |e: String| file_err("find the session's record in", db_path, e);
+        let (page, root, record) = find().map_err(|e| failed(e.to_string()))?;
+        Ok(SessionPage {
+            file: std::fs::File::open(db_path).map_err(|e| failed(e.to_string()))?,
+            offset: u64::from(root.saturating_sub(1)) * u64::from(page),
+            len: page as usize,
+            nonce: record
+                .and_then(|r| r.nonce)
+                .ok_or_else(|| failed("no session has begun".into()))?,
+        })
+    }
+
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt as _;
+        let mut bytes = vec![0; self.len];
+        self.file.read_exact_at(&mut bytes, self.offset)?;
+        Ok(bytes)
+    }
+}
+
 struct CheckpointState {
     /// The main file as the session last left it.
     fingerprint: DbFingerprint,
+    /// The bytes of its [`SessionPage`] then.
+    page: Vec<u8>,
     /// Set once another writer was seen: never cleared.
     foreign: Option<String>,
 }
@@ -1071,12 +1119,16 @@ struct CheckpointState {
 /// it checkpoints explicitly ([`SessionCheckpoints::checkpoint`]: when the
 /// WAL grows past [`SESSION_CHECKPOINT_PAGES`], before its connection
 /// closes, and before a publish), recording the main file's
-/// [`DbFingerprint`] after each of its own writes. Before each checkpoint,
-/// and first of all when it publishes, it compares the fingerprint: a
-/// mismatch means another writer touched the main file, and the session
-/// never checkpoints over it, nor publishes it.
+/// [`DbFingerprint`] and the page with its own record after each of its own
+/// writes. Before each checkpoint, and first of all when it publishes, it
+/// compares both: a mismatch means another writer touched the main file, and
+/// the session never checkpoints over it, nor publishes it.
+///
+/// The page is compared because the fingerprint alone misses a copy of the same
+/// size that arrives within one step of the clock that stamps files.
 pub struct SessionCheckpoints {
     db_path: std::path::PathBuf,
+    page: SessionPage,
     state: std::sync::Mutex<CheckpointState>,
 }
 
@@ -1091,20 +1143,28 @@ impl std::fmt::Debug for SessionCheckpoints {
 impl SessionCheckpoints {
     /// Start owning the checkpoints of the DB `conn` has open at `db_path`:
     /// [`own_checkpoints`] on `conn`, checkpoint everything into the main
-    /// file, record its fingerprint.
+    /// file, record how it was left. The session must have begun
+    /// ([`begin_session`]).
     pub fn start(
         conn: &Connection,
         db_path: &Path,
+        schema: &OpaqueSchema,
     ) -> Result<std::sync::Arc<SessionCheckpoints>, CoreError> {
         own_checkpoints(conn).map_err(|e| file_err("own the checkpoints of", db_path, e))?;
         checkpoint_fully(conn, db_path)?;
-        Ok(std::sync::Arc::new(SessionCheckpoints {
+        let started = SessionCheckpoints {
             db_path: db_path.to_path_buf(),
+            page: SessionPage::find(conn, db_path, schema)?,
             state: std::sync::Mutex::new(CheckpointState {
                 fingerprint: DbFingerprint::of(db_path)?,
+                page: Vec::new(),
                 foreign: None,
             }),
-        }))
+        };
+        started
+            .record(&mut started.lock())
+            .map_err(|e| file_err("start a session on", db_path, e))?;
+        Ok(std::sync::Arc::new(started))
     }
 
     /// The DB file the session owns.
@@ -1132,8 +1192,16 @@ impl SessionCheckpoints {
         if let Some(why) = &state.foreign {
             return Err(why.clone());
         }
+        let page = self.page.read();
         let why = match DbFingerprint::of(&self.db_path) {
-            Ok(now) if now == state.fingerprint => return Ok(()),
+            Ok(now) if now == state.fingerprint => match page {
+                Ok(page) if page == state.page => return Ok(()),
+                Ok(_) => self.not_this_sessions(),
+                Err(e) => format!(
+                    "the main metadata database file cannot be checked against what the session \
+                     left there ({e})"
+                ),
+            },
             Ok(now) => format!(
                 "the main metadata database file {} was written by another program while the \
                  session had it open (the session left it as {}; it is now {}): for example \
@@ -1151,6 +1219,31 @@ impl SessionCheckpoints {
         Err(why)
     }
 
+    fn not_this_sessions(&self) -> String {
+        format!(
+            "the main metadata database file {} was written by another program while the session \
+             had it open (it does not hold what the session last recorded in it): for example \
+             `cp` of a backup over it, a sync tool, or a restore from a backup",
+            self.db_path.display()
+        )
+    }
+
+    /// Record the main file as the session's own write left it. A file without
+    /// the session's nonce is not what it wrote.
+    fn record(&self, state: &mut CheckpointState) -> Result<(), CheckpointRefused> {
+        state.fingerprint = DbFingerprint::of(&self.db_path).map_err(CheckpointRefused::Failed)?;
+        state.page = self.page.read().map_err(|e| {
+            CheckpointRefused::Failed(file_err("read back what was written to", &self.db_path, e))
+        })?;
+        let nonce = &self.page.nonce;
+        if state.page.windows(nonce.len()).any(|bytes| bytes == nonce) {
+            return Ok(());
+        }
+        let why = self.not_this_sessions();
+        state.foreign = Some(why.clone());
+        Err(CheckpointRefused::Foreign(why))
+    }
+
     /// Compare the main file with what the session last left there. `Err`
     /// says what changed; once it fails it always fails.
     pub fn verify(&self) -> Result<(), String> {
@@ -1159,8 +1252,8 @@ impl SessionCheckpoints {
     }
 
     /// Checkpoint the WAL of `conn` (the session's connection) into the
-    /// main file, after comparing the main file's fingerprint; then record
-    /// the new fingerprint. A mismatch checkpoints nothing
+    /// main file, after comparing the main file with what the session
+    /// left there; then record it again. A mismatch checkpoints nothing
     /// ([`CheckpointRefused::Foreign`]).
     pub fn checkpoint(&self, conn: &Connection) -> Result<(), CheckpointRefused> {
         let mut state = self.lock();
@@ -1168,10 +1261,7 @@ impl SessionCheckpoints {
             .map_err(CheckpointRefused::Foreign)?;
         let done = checkpoint_fully(conn, &self.db_path);
         // Even an incomplete checkpoint may have written the main file.
-        match DbFingerprint::of(&self.db_path) {
-            Ok(fp) => state.fingerprint = fp,
-            Err(e) => return Err(CheckpointRefused::Failed(e)),
-        }
+        self.record(&mut state)?;
         done.map_err(CheckpointRefused::Failed)
     }
 
@@ -1193,8 +1283,8 @@ impl SessionCheckpoints {
 
     /// The session's own write to the main file outside
     /// [`SessionCheckpoints::checkpoint`] (a publish's restamp, or putting
-    /// the replaced stamp back): compare the fingerprint, and only then
-    /// write and record the new one, all under the session's lock.
+    /// the replaced stamp back): compare the file, and only then
+    /// write and record it again, all under the session's lock.
     pub fn own_write<T>(
         &self,
         write: impl FnOnce() -> Result<T, CoreError>,
@@ -1203,10 +1293,7 @@ impl SessionCheckpoints {
         self.compare(&mut state)
             .map_err(CheckpointRefused::Foreign)?;
         let out = write();
-        match DbFingerprint::of(&self.db_path) {
-            Ok(fp) => state.fingerprint = fp,
-            Err(e) => return Err(CheckpointRefused::Failed(e)),
-        }
+        self.record(&mut state)?;
         out.map_err(CheckpointRefused::Failed)
     }
 
@@ -1218,8 +1305,7 @@ impl SessionCheckpoints {
         if let Some(why) = &state.foreign {
             return Err(why.clone());
         }
-        state.fingerprint = DbFingerprint::of(&self.db_path).map_err(|e| e.to_string())?;
-        Ok(())
+        self.record(&mut state).map_err(|e| e.to_string())
     }
 }
 
@@ -2018,7 +2104,8 @@ mod tests {
         let db = dir.path().join("metadata.db");
         db_with_a_file(&db);
         let c = open_existing(&db).unwrap();
-        let ck = SessionCheckpoints::start(&c, &db).unwrap();
+        begin_session(&c, &schema(), [7; 16], 0).unwrap();
+        let ck = SessionCheckpoints::start(&c, &db, &schema()).unwrap();
         let main = std::fs::read(&db).unwrap();
         insert_filler(&c, 1500);
         let frames = wal_frames(&c, &db).unwrap();
@@ -2073,7 +2160,8 @@ mod tests {
         let db = dir.path().join("metadata.db");
         db_with_a_file(&db);
         let c = open_existing(&db).unwrap();
-        let ck = SessionCheckpoints::start(&c, &db).unwrap();
+        begin_session(&c, &schema(), [7; 16], 0).unwrap();
+        let ck = SessionCheckpoints::start(&c, &db, &schema()).unwrap();
         let backup = std::fs::read(&db).unwrap();
         insert_filler(&c, 3);
         // File-system timestamps may be coarse (one clock tick): the
@@ -2103,6 +2191,90 @@ mod tests {
         ));
     }
 
+    /// Files are stamped in steps of the kernel's clock, 4 ms on many systems. A
+    /// copy of the same size put over the main file within the step of the
+    /// session's last write leaves size, mtime and ctime as they were: it is
+    /// recognised by its content.
+    #[test]
+    fn a_copy_that_leaves_the_same_fingerprint_is_still_another_writers() {
+        struct Session {
+            before: Vec<u8>,
+            db: std::path::PathBuf,
+            conn: Connection,
+            ck: std::sync::Arc<SessionCheckpoints>,
+            _dir: tempfile::TempDir,
+        }
+        impl Session {
+            fn begin() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let (db, sch) = (dir.path().join("metadata.db"), schema());
+                db_with_a_file(&db);
+                restamp_db_file(&db, &sch, Some(&stamp(Lineage::new(1))), Some(0)).unwrap();
+                let before = std::fs::read(&db).unwrap();
+                let conn = open_existing(&db).unwrap();
+                begin_session(&conn, &sch, [5; 16], 0).unwrap();
+                let ck = SessionCheckpoints::start(&conn, &db, &sch).unwrap();
+                Session {
+                    before,
+                    db,
+                    conn,
+                    ck,
+                    _dir: dir,
+                }
+            }
+            fn put(&self, copy: &[u8]) {
+                use std::io::Write as _;
+                assert_eq!(
+                    copy.len() as u64,
+                    std::fs::metadata(&self.db).unwrap().len()
+                );
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.db)
+                    .unwrap();
+                f.write_all(copy).unwrap();
+            }
+            /// What the clock's step does to a copy that comes right afterwards.
+            fn put_in_the_same_step(&self, copy: &[u8]) {
+                self.put(copy);
+                self.ck.lock().fingerprint = DbFingerprint::of(&self.db).unwrap();
+            }
+        }
+
+        // A copy from before the session.
+        let s = Session::begin();
+        s.ck.verify().unwrap();
+        s.put_in_the_same_step(&s.before);
+        insert_filler(&s.conn, 1);
+        let refused = s.ck.checkpoint(&s.conn);
+        assert!(matches!(refused, Err(CheckpointRefused::Foreign(_))));
+        assert!(std::fs::read(&s.db).unwrap() == s.before, "written over it");
+        let refused =
+            s.ck.own_write(|| -> Result<(), CoreError> { panic!("wrote into it") });
+        assert!(matches!(refused, Err(CheckpointRefused::Foreign(_))));
+
+        // A copy from earlier in the same session.
+        let s = Session::begin();
+        let earlier = std::fs::read(&s.db).unwrap();
+        set_session_seq(&s.conn, &schema(), 1).unwrap();
+        s.ck.checkpoint(&s.conn).unwrap();
+        s.ck.verify().unwrap();
+        s.put_in_the_same_step(&earlier);
+        assert!(s.ck.verify().unwrap_err().contains("another program"));
+
+        // A copy that arrives while the session itself writes.
+        let s = Session::begin();
+        let during = s.ck.own_write(|| {
+            s.put(&s.before);
+            Ok(())
+        });
+        assert!(matches!(during, Err(CheckpointRefused::Foreign(_))));
+        assert!(s.ck.foreign().is_some());
+        let s = Session::begin();
+        s.put(&s.before);
+        assert!(s.ck.record_own_write().is_err());
+    }
+
     /// FINAL REVIEW scratch: which changes that do not touch the bytes read as
     /// another writer.
     #[test]
@@ -2118,7 +2290,8 @@ mod tests {
             let db = dir.path().join("metadata.db");
             db_with_a_file(&db);
             let c = open_existing(&db).unwrap();
-            let ck = SessionCheckpoints::start(&c, &db).unwrap();
+            begin_session(&c, &schema(), [7; 16], 0).unwrap();
+            let ck = SessionCheckpoints::start(&c, &db, &schema()).unwrap();
             let bytes = std::fs::read(&db).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
             match how {

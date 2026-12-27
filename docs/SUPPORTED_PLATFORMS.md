@@ -32,9 +32,23 @@ It needs Rust 1.89 or newer. The results behind the table are in
   with `FUSE mount failed: Unspecified Error`.
 - `volume unmount` uses the system `umount`.
 
-## No built-in network server
+## Network servers
 
-TeaGarden 1.0.0 contains no network server for volumes. Use `volume attach` to open a volume on another computer; see the
-[user guide](USER_GUIDE.md). The listening socket for the separate block device is the
-NBD export of `dev serve nbd`, which is unauthenticated (see
-[BLOCK_DEVICE.md](BLOCK_DEVICE.md)).
+TeaGarden has no network server that is open to other computers by default. Use
+`volume attach` to open a volume on another computer; see the
+[user guide](USER_GUIDE.md).
+
+Two gateways re-export a volume that is already mounted through FUSE. They are
+**Linux only**: their path safety is built on `openat2(2)` with
+`RESOLVE_BENEATH`, which macOS does not have, so the `nfs` and `s3` cargo
+features compile nothing there and the commands do not exist.
+
+| Gateway | Command | Cargo feature | Listens on (default) | Document |
+|---|---|---|---|---|
+| NFSv3 | `teagarden nfs serve` | `nfs` (default on Linux) | 127.0.0.1:2049, local clients of the same user only | [NFS_COMPATIBILITY.md](NFS_COMPATIBILITY.md) |
+| S3 | `teagarden s3 serve` | `s3` (default on Linux) | 127.0.0.1:9000, SigV4 | [S3_COMPATIBILITY.md](S3_COMPATIBILITY.md) |
+
+SMB is served by pointing Samba at the mounted directory
+([SAMBA_GATEWAY.md](SAMBA_GATEWAY.md)); there is no SMB server in TeaGarden.
+The listening socket for the separate block device is the NBD export of
+`dev serve nbd`, which is unauthenticated (see [BLOCK_DEVICE.md](BLOCK_DEVICE.md)).

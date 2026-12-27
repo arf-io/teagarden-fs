@@ -29,7 +29,7 @@ use teagarden_core::crypto::kdf;
 use teagarden_core::crypto::keys::Argon2Params;
 use teagarden_dev::cache::CacheConfig;
 use teagarden_dev::device::{DeviceConfig, DeviceKeys, ReadConfig, TeaGardenDevice};
-use teagarden_telegram::client::TelegramClient;
+use teagarden_telegram::client::{BlockTransport as _, TelegramClient};
 use teagarden_telegram::types::{AuthState, ChannelRef, TelegramConfig};
 
 const BS: u64 = 4096;
@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
             access_hash: group_hash,
             topic_id,
         }),
+        client_profile: teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
     };
 
     // Throwaway topic (channel_ref is immutable, so create with a placeholder then
@@ -79,7 +80,7 @@ async fn main() -> Result<()> {
     }
     // Random words, like every real topic: a title is visible to Telegram and a
     // readable one would say what this probe is.
-    let title = teagarden_core::volume::names::generate_group_name();
+    let title = teagarden_core::volume::names::generate_three_word_name();
     let topic_id = c0
         .create_topic(group_id, group_hash, &title)
         .await
@@ -108,6 +109,11 @@ async fn main() -> Result<()> {
         .context("derive root key")?;
     let hierarchy = kdf::derive_hierarchy_v1(root, &salt, 0, 0).context("derive hierarchy")?;
     let keys = DeviceKeys::from_hierarchy(&hierarchy).context("derive device keys")?;
+    // Seal and pad what the device uploads, as `teagarden dev` does: an
+    // unsealed run would send fixed-size segments.
+    transport
+        .install_wire_keys(teagarden_core::wire::device_keys(hierarchy.root.as_bytes()))
+        .context("install the device's seal keys")?;
     // Small segments so the live round-trip is quick but still multi-segment.
     let cfg = || DeviceConfig {
         segment_target: 2 * 1024 * 1024, // 2 MiB

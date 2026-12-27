@@ -27,6 +27,11 @@ pub enum TelegramError {
     #[error("delete failed: {0}")]
     Delete(String),
 
+    /// The forum topic does not exist: it was deleted, or never was. Telegram
+    /// reports `TOPIC_ID_INVALID` for a topic that is gone.
+    #[error("forum topic {0} does not exist")]
+    TopicNotFound(i64),
+
     /// A block exceeds the maximum allowed upload size.
     #[error("block too large: {size} bytes (max {max})")]
     BlockTooLarge {
@@ -58,6 +63,16 @@ pub enum TelegramError {
     /// The transport operation exceeded its time budget.
     #[error("transport timed out")]
     Timeout,
+
+    /// The dialog with @BotFather could not continue. The text never contains
+    /// a bot token: replies are redacted before they are quoted.
+    #[error("BotFather: {0}")]
+    BotFather(String),
+
+    /// @BotFather refuses to create another bot: the account owns the most
+    /// bots it may (20, or more with Telegram Premium).
+    #[error("BotFather will not create another bot: this account has reached its bot limit")]
+    BotLimit,
 }
 
 impl TelegramError {
@@ -91,6 +106,9 @@ impl TelegramError {
                 "The block may have been deleted from the Telegram group"
             }
             TelegramError::Delete(_) => "You may lack admin permissions in the storage group",
+            TelegramError::TopicNotFound(_) => {
+                "The topic was deleted from the Telegram group, or this account cannot see it"
+            }
             TelegramError::BlockTooLarge { .. } => "Reduce the volume's block size configuration",
             TelegramError::Session(_) => {
                 "Try `teagarden auth logout` then `teagarden auth login` to reset the session"
@@ -107,6 +125,12 @@ impl TelegramError {
             }
             TelegramError::Io(_) => "Check file permissions and available disk space",
             TelegramError::Timeout => "Transport timed out; check network connectivity",
+            TelegramError::BotFather(_) => {
+                "Open @BotFather in Telegram to see where the dialog stands, then run the command again"
+            }
+            TelegramError::BotLimit => {
+                "Delete a bot you no longer use in @BotFather (/mybots), or use bots you already have with `volume add-bot`"
+            }
         }
     }
 }
@@ -127,11 +151,14 @@ mod tests {
             TelegramError::Download("test".into()),
             TelegramError::MessageNotFound(42),
             TelegramError::Delete("test".into()),
+            TelegramError::TopicNotFound(7),
             TelegramError::BlockTooLarge { size: 100, max: 50 },
             TelegramError::Session("test".into()),
             TelegramError::RateLimited { seconds: 30 },
             TelegramError::Api("test".into()),
             TelegramError::Timeout,
+            TelegramError::BotFather("test".into()),
+            TelegramError::BotLimit,
         ];
 
         for err in &errors {

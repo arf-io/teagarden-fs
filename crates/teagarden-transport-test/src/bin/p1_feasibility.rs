@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
             access_hash: group_hash,
             topic_id,
         }),
+        client_profile: teagarden_telegram::client_profile::ClientProfileOverrides::from_env(),
     };
 
     // ── Phase 1: create a throwaway topic (config.channel_ref is immutable, so
@@ -85,7 +86,7 @@ async fn main() -> Result<()> {
     }
     // Random words, like every real topic: a title is visible to Telegram and a
     // readable one would say what this probe is.
-    let title = teagarden_core::volume::names::generate_group_name();
+    let title = teagarden_core::volume::names::generate_three_word_name();
     let topic_id = c0
         .create_topic(group_id, group_hash, &title)
         .await
@@ -113,7 +114,8 @@ async fn main() -> Result<()> {
     rand::thread_rng().fill_bytes(&mut doc);
     let doc_sha = hex::encode(Sha256::digest(&doc));
 
-    // Upload.
+    // Upload. Random bytes of no volume: there are no keys to seal them with.
+    client.allow_unsealed_uploads()?;
     let t = Instant::now();
     let up = client
         .upload_block(&doc, "p1-spike.bin")

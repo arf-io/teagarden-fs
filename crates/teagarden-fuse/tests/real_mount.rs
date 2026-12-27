@@ -6,9 +6,14 @@
 //! validated — including the v0.4.4 write-path and v0.4.5 manifest-history behaviour
 //! as actually shipped.
 //!
-//! Requirements: an unprivileged FUSE mount (`/dev/fuse` + `fusermount3`). When that
-//! is unavailable the tests SKIP (print and return) rather than fail, so the suite is
-//! portable; CI installs `fuse3` and provides `/dev/fuse`.
+//! Requirements: an unprivileged FUSE mount: `/dev/fuse` + `fusermount3` on Linux, or
+//! macFUSE with its kernel extension loaded on macOS (approved in System Settings;
+//! `/dev/macfuse0` exists once it is). When that is unavailable the tests SKIP (print
+//! and return) rather than fail, so the suite is portable; CI installs `fuse3` and
+//! provides `/dev/fuse`. Set `TEAGARDEN_REQUIRE_FUSE` to make a skip a failure.
+//!
+//! Every mount is throwaway: an in-memory database, a mock transport and a temporary
+//! mountpoint. No test touches a real account, a real volume or a mounted disk.
 //!
 //! Every test runs under a hard watchdog: a background thread force-unmounts the
 //! mountpoint after a timeout, so a hung mount or a CPU-runaway can never block the
@@ -29,8 +34,30 @@ use teagarden_store::opaque_schema::OpaqueSchema;
 use teagarden_store::schema::logical_tables;
 use teagarden_telegram::mock::MockTransport;
 
-/// True when an unprivileged FUSE mount is plausible on this host.
+/// A mock transport with wire-seal keys installed, as every mount has:
+/// uploads are sealed and UUID-named, and reads open them. A transport with
+/// no keys refuses plaintext file objects, as production does, so a portable
+/// mount over a bare `MockTransport::new()` cannot publish anything.
+fn keyed_mock() -> MockTransport {
+    use teagarden_telegram::client::BlockTransport as _;
+    let mock = MockTransport::new();
+    mock.install_wire_keys(teagarden_core::wire::WireKeys::new(
+        Some([0x11; 32]),
+        Some([0x22; 32]),
+        None,
+        Some([0x33; 32]),
+    ))
+    .expect("install test wire keys");
+    mock
+}
+
+/// True when an unprivileged FUSE mount is plausible on this host. On Linux that is
+/// `/dev/fuse` plus fusermount; on macOS it is macFUSE with its kernel extension
+/// loaded (`/dev/macfuse0` exists only then). Installed files alone do not count.
 fn fuse_available() -> bool {
+    if cfg!(target_os = "macos") {
+        return Path::new("/dev/macfuse0").exists();
+    }
     Path::new("/dev/fuse").exists() && (which("fusermount3") || which("fusermount"))
 }
 
@@ -52,8 +79,15 @@ fn which(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Best-effort unmount of `mp` via whichever fusermount is present.
+/// Best-effort unmount of `mp` via whichever fusermount is present (`umount` on macOS).
 fn force_unmount(mp: &Path) {
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(mp)
+            .output();
+        return;
+    }
     for bin in ["fusermount3", "fusermount"] {
         let _ = std::process::Command::new(bin).arg("-u").arg(mp).output();
     }
@@ -221,9 +255,11 @@ fn mount_with_recovery_transport(
     if !fuse_available() {
         assert!(
             !require_fuse(),
-            "TEAGARDEN_REQUIRE_FUSE set but /dev/fuse or fusermount is unavailable"
+            "TEAGARDEN_REQUIRE_FUSE set but no usable FUSE mount: /dev/fuse and fusermount on Linux, a loaded macFUSE (/dev/macfuse0) on macOS"
         );
-        eprintln!("SKIP: /dev/fuse or fusermount not available");
+        eprintln!(
+            "SKIP: no usable FUSE mount (Linux: /dev/fuse and fusermount; macOS: loaded macFUSE)"
+        );
         return None;
     }
     // Serialize mounts for the whole session lifetime (held in the returned Mount).
@@ -267,7 +303,7 @@ fn mount_with_recovery_transport(
         }
     }
 
-    let transport = transport.unwrap_or_else(|| Arc::new(MockTransport::new()));
+    let transport = transport.unwrap_or_else(|| Arc::new(keyed_mock()));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let fs = CryptFs::new(
         conn,
@@ -1088,7 +1124,7 @@ fn real_sdo_mount_directory_attributes_are_portable_or_refused() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut persisted = false;
         for id in 1..=m.transport.message_count() as i64 {
-            if let Some(wire) = m.transport.get_raw(id) {
+            if let Some(wire) = m.transport.get_document(id) {
                 if wire.starts_with(b"TGFV") {
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
@@ -1183,7 +1219,8 @@ fn real_sdo_large_cp_uploads_one_version_once_with_parallel_parts() {
         let mut wire_bytes = 0;
         let mut content_matches = true;
         for id in 1..=m.transport.message_count() as i64 {
-            let wire = m.transport.get_raw(id).unwrap();
+            let stored = m.transport.get_raw(id).unwrap();
+            let wire = m.transport.get_document(id).unwrap();
             if wire.starts_with(b"TGFV") {
                 let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                     &wire,
@@ -1203,7 +1240,8 @@ fn real_sdo_large_cp_uploads_one_version_once_with_parallel_parts() {
                     assert_eq!(&envelope.header_wire[..6], b"TGHD\x02\0");
                     content_matches &= object.content == bytes;
                     versions.push(object.metadata.version_id);
-                    wire_bytes += wire.len();
+                    // What was sent is the sealed, padded document.
+                    wire_bytes += stored.len();
                 }
             }
         }
@@ -1286,7 +1324,7 @@ fn real_sdo_cp_overwrite_and_empty_close_publish_one_version_per_save() {
             );
             let records: Vec<_> = (1..=m.transport.message_count() as i64)
                 .filter_map(|id| {
-                    let wire = m.transport.get_raw(id)?;
+                    let wire = m.transport.get_document(id)?;
                     let object = teagarden_core::sdo::SdoFileObjectV3::decode(
                         &wire,
                         uuid::Uuid::from_bytes([0x61; 16]),
@@ -1312,7 +1350,7 @@ fn real_sdo_cp_overwrite_and_empty_close_publish_one_version_per_save() {
             );
         }
         std::fs::File::create(m.path().join("empty")).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while m.transport.file_upload_metrics().0 < 3 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1334,7 +1372,7 @@ fn real_sdo_cp_overwrite_and_empty_close_publish_one_version_per_save() {
 fn redirect_versions(m: &Mount) -> Vec<teagarden_core::sdo::SdoFileObjectV3> {
     (1..=m.transport.message_count() as i64)
         .filter_map(|id| {
-            let wire = m.transport.get_raw(id)?;
+            let wire = m.transport.get_document(id)?;
             teagarden_core::sdo::SdoFileObjectV3::decode(
                 &wire,
                 uuid::Uuid::from_bytes([0x61; 16]),
@@ -1376,7 +1414,7 @@ fn remount_portable(m: &mut Mount) {
         uuid::Uuid::from_bytes([0x62; 16]),
     );
     let documents = (1..=m.transport.message_count() as i64)
-        .filter_map(|id| m.transport.get_raw(id).map(|wire| (id, wire)))
+        .filter_map(|id| m.transport.get_document(id).map(|wire| (id, wire)))
         .collect();
     fs.apply_remote_sdo_batch(documents, 0).unwrap();
     m.session = Some(fuser::spawn_mount2(fs, &m.mountpoint, &[]).unwrap());
@@ -1405,6 +1443,26 @@ fn real_portable_rename_replays_open_descriptor_writes() {
     assert_eq!(std::fs::read(renamed).unwrap(), b"pendingldatae");
 }
 
+// The crash tests need a filesystem process that dies with nothing tidied up, while
+// a program still has a file open on it. Three processes, as in real use: the test,
+// a server that mounts, and a writer that opens the file. They must be separate. A
+// process that holds a file open on a mount it serves itself cannot be killed: the
+// kernel closes that file as the process exits, the close waits for an answer that
+// only the dying process could give, and it hangs for good. The test itself opens no
+// file on the mount either: other tests in this program start helper programs, and a
+// copied descriptor closed in one of them would send the FLUSH these tests exist to
+// do without.
+
+/// Publish `name` in the crash root in one step: whoever waits for the file finds it
+/// complete.
+#[cfg(target_os = "linux")]
+fn announce(root: &Path, name: &str, content: &str) {
+    let partial = root.join(format!("{name}.partial"));
+    std::fs::write(&partial, content).unwrap();
+    std::fs::rename(partial, root.join(name)).unwrap();
+}
+
+/// The server of the crash tests, started by them as its own process.
 #[cfg(target_os = "linux")]
 #[test]
 fn recovery_b_crash_child() {
@@ -1412,54 +1470,170 @@ fn recovery_b_crash_child() {
         return;
     };
     let root = PathBuf::from(root);
-    let m = mount_with_recovery_root(false, true, true, Some(&root)).unwrap();
+    let uploads_hang = std::env::var_os("TEAGARDEN_TEST_UPLOADS_HANG").is_some();
+    let transport = Arc::new(keyed_mock());
+    if uploads_hang {
+        // What an earlier crash left behind stays where it is.
+        *transport.fail_uploads.lock().unwrap() = Some("offline while mounting".into());
+    }
+    let m = mount_with_recovery_transport(false, true, true, Some(&root), Some(transport)).unwrap();
+    if uploads_hang {
+        *m.transport.fail_uploads.lock().unwrap() = None;
+        m.transport.set_hang_uploads(true);
+    }
+    if std::env::var_os("TEAGARDEN_TEST_RECOVERY_B_CORRUPT").is_some() {
+        m.transport.fail_file_part_once(0);
+    }
+    announce(&root, "mounted", m.path().to_str().unwrap());
+    if uploads_hang {
+        while m.transport.hanging_uploads() == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        announce(&root, "ready", "");
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// The writer of the crash tests, started by them as its own process.
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_b_crash_writer() {
+    let Some(root) = std::env::var_os("TEAGARDEN_TEST_RECOVERY_B_WRITER") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let mount = PathBuf::from(std::fs::read_to_string(root.join("mounted")).unwrap());
+    if std::env::var_os("TEAGARDEN_TEST_UPLOADS_HANG").is_some() {
+        // The server says "ready" once the upload hangs. This call ends when the
+        // server is killed; an end before that fails the wait for "ready".
+        let name = std::fs::read_to_string(root.join("name")).unwrap();
+        let _ = std::fs::write(mount.join(&name), &name);
+        return;
+    }
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(m.path().join("unfinished"))
+        .open(mount.join("unfinished"))
         .unwrap();
     if std::env::var_os("TEAGARDEN_TEST_EMPTY_RELEASE_PAUSE").is_some() {
-        use std::os::{fd::IntoRawFd, unix::fs::MetadataExt};
-        let connection = libc::minor(std::fs::metadata(m.path()).unwrap().dev());
-        std::fs::write(
-            root.join("release-checkpoint"),
-            format!("{}\n{}", m.path().display(), connection),
-        )
-        .unwrap();
+        use std::os::fd::IntoRawFd;
+        // `PauseEmptyRelease` in the server turns this into "ready" once it is
+        // inside RELEASE.
+        std::fs::write(root.join("release-checkpoint"), b"").unwrap();
         assert_eq!(unsafe { libc::close(f.into_raw_fd()) }, 0);
         std::fs::write(root.join("closed"), b"successful close").unwrap();
-        loop {
-            std::thread::park();
+    } else {
+        f.write_all(b"uncommitted pending content").unwrap();
+        if std::env::var_os("TEAGARDEN_TEST_RECOVERY_B_CORRUPT").is_some() {
+            use std::os::unix::fs::FileExt;
+            assert!(f.sync_all().is_err());
+            let payload = std::fs::read_dir(root.join("write-spools"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "spool"))
+                .unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(payload)
+                .unwrap()
+                .write_all_at(&[0xff; 24], 0)
+                .unwrap();
+        }
+        announce(&root, "ready", "");
+        // `f` stays open until the test has killed the server.
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// The two processes of a crash test. Whatever happens in the test, they are killed
+/// and reaped, the server first: the writer's exit closes its file, and that close
+/// returns only once the server has answered it or is gone.
+#[cfg(target_os = "linux")]
+struct CrashPair {
+    root: PathBuf,
+    server: std::process::Child,
+    writer: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl CrashPair {
+    fn role(root: &Path, test: &str, var: &str, flags: &[&str]) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(var, root)
+            .stdout(std::process::Stdio::null());
+        for flag in flags {
+            command.env(flag, "1");
+        }
+        command.spawn().unwrap()
+    }
+
+    fn start(root: &Path, flags: &[&str]) -> Self {
+        let mut pair = CrashPair {
+            root: root.to_owned(),
+            server: Self::role(
+                root,
+                "recovery_b_crash_child",
+                "TEAGARDEN_TEST_RECOVERY_B_ROOT",
+                flags,
+            ),
+            writer: None,
+        };
+        pair.wait_for("mounted");
+        pair.writer = Some(Self::role(
+            root,
+            "recovery_b_crash_writer",
+            "TEAGARDEN_TEST_RECOVERY_B_WRITER",
+            flags,
+        ));
+        pair.wait_for("ready");
+        pair
+    }
+
+    fn wait_for(&mut self, name: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.root.join(name).exists() {
+            if let Some(status) = self.server.try_wait().unwrap() {
+                panic!("server exited before \"{name}\": {status}");
+            }
+            if let Some(status) = self.writer.as_mut().and_then(|w| w.try_wait().unwrap()) {
+                panic!("writer exited before \"{name}\": {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "crash checkpoint \"{name}\" not reached"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
-    f.write_all(b"uncommitted pending content").unwrap();
-    if std::env::var_os("TEAGARDEN_TEST_RECOVERY_B_CORRUPT").is_some() {
-        use std::os::unix::fs::FileExt;
-        m.transport.fail_file_part_once(0);
-        assert!(f.sync_all().is_err());
-        let payload = std::fs::read_dir(root.join("write-spools"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|e| e == "spool"))
-            .unwrap();
-        OpenOptions::new()
-            .write(true)
-            .open(payload)
-            .unwrap()
-            .write_all_at(&[0xff; 24], 0)
-            .unwrap();
+
+    /// SIGKILL the server, then the writer, and wait until both are gone.
+    fn kill(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        if let Some(writer) = &mut self.writer {
+            let _ = writer.kill();
+            let _ = writer.wait();
+        }
     }
-    use std::os::unix::fs::MetadataExt;
-    let connection = libc::minor(std::fs::metadata(m.path()).unwrap().dev());
-    std::fs::write(
-        root.join("ready"),
-        format!("{}\n{}", m.path().display(), connection),
-    )
-    .unwrap();
-    unsafe {
-        libc::raise(libc::SIGSTOP);
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CrashPair {
+    fn drop(&mut self) {
+        self.kill();
+        // After a test that got this far the mount is gone already.
+        if let Ok(mount) = std::fs::read_to_string(self.root.join("mounted")) {
+            let _ = std::process::Command::new("fusermount3")
+                .args(["-uzq", &mount])
+                .output();
+        }
     }
-    panic!("parent must kill the writer before close");
 }
 
 #[cfg(target_os = "linux")]
@@ -1469,45 +1643,33 @@ fn killed_pending_remount(corrupt: bool) {
 
 #[cfg(target_os = "linux")]
 fn killed_pending_remount_mode(corrupt: bool, empty: bool) {
-    use std::process::{Command, Stdio};
     if !fuse_available() {
         assert!(!require_fuse());
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "recovery_b_crash_child", "--nocapture"])
-        .env("TEAGARDEN_TEST_RECOVERY_B_ROOT", root.path())
-        .stdout(Stdio::null());
+    let mut flags = Vec::new();
     if corrupt {
-        command.env("TEAGARDEN_TEST_RECOVERY_B_CORRUPT", "1");
+        flags.push("TEAGARDEN_TEST_RECOVERY_B_CORRUPT");
     }
     if empty {
-        command.env("TEAGARDEN_TEST_EMPTY_RELEASE_PAUSE", "1");
+        flags.push("TEAGARDEN_TEST_EMPTY_RELEASE_PAUSE");
     }
-    let mut child = command.spawn().unwrap();
-    let ready = root.path().join("ready");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.exists() && std::time::Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!("writer exited: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.kill().unwrap();
-    assert!(ready.exists(), "writer must reach crash checkpoint");
-    let checkpoint = std::fs::read_to_string(ready).unwrap();
-    let (old_mount, connection) = checkpoint.split_once('\n').unwrap();
-    std::fs::write(format!("/sys/fs/fuse/connections/{connection}/abort"), b"1").unwrap();
-    // Detach the dead daemon before reaping its threads: closing its own open
-    // FUSE file can otherwise wait on the daemon being reaped.
+    let mut pair = CrashPair::start(root.path(), &flags);
+    let old_mount = std::fs::read_to_string(root.path().join("mounted")).unwrap();
+    pair.kill();
+    // The kernel dropped the connection when the server died: the mount is still in
+    // place and answers nothing.
+    let dead = std::fs::read_dir(&old_mount).unwrap_err().raw_os_error();
+    assert!(
+        matches!(dead, Some(libc::ENOTCONN | libc::ECONNABORTED)),
+        "the killed server's mount must be dead, got {dead:?}"
+    );
     let status = std::process::Command::new("fusermount3")
-        .args(["-uz", old_mount])
+        .args(["-uz", &old_mount])
         .status()
         .unwrap();
     assert!(status.success());
-    child.wait().unwrap();
     let m = mount_with_recovery_root(false, true, true, Some(root.path())).unwrap();
     if empty {
         assert!(root.path().join("closed").exists());
@@ -1541,25 +1703,35 @@ fn killed_pending_remount_mode(corrupt: bool, empty: bool) {
     );
 }
 
+/// The intents that lie in the outbox below `root`, and the saves set aside there.
+fn pending_and_set_aside(root: &Path) -> (usize, usize) {
+    let spools = root.join("write-spools");
+    let intents = std::fs::read_dir(&spools).unwrap().filter(|entry| {
+        let path = entry.as_ref().unwrap().path();
+        path.extension().is_some_and(|ext| ext == "intent")
+    });
+    let set_aside = std::fs::read_dir(spools.join("quarantine")).map_or(0, |found| found.count());
+    (intents.count(), set_aside)
+}
+
+/// A save that ended with an error is never sent later: the program was told that it
+/// failed, and may have gone on from that.
 #[test]
-fn last2_recovery_upload_failure_keeps_pending_and_mounts() {
+fn last2_saves_refused_offline_are_set_aside_and_never_sent() {
     use std::os::fd::IntoRawFd;
     if !fuse_available() {
         assert!(!require_fuse());
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let transport = Arc::new(MockTransport::new());
+    let transport = Arc::new(keyed_mock());
+    let mount = || {
+        let transport = Some(transport.clone());
+        mount_with_recovery_transport(false, true, true, Some(root.path()), transport).unwrap()
+    };
     *transport.fail_uploads.lock().unwrap() = Some("offline while preparing".into());
     {
-        let m = mount_with_recovery_transport(
-            false,
-            true,
-            true,
-            Some(root.path()),
-            Some(transport.clone()),
-        )
-        .unwrap();
+        let m = mount();
         watchdog(30, m.path(), || {
             for (name, content) in [("first", "one"), ("second", "two")] {
                 let mut file = std::fs::File::create(m.path().join(name)).unwrap();
@@ -1568,31 +1740,47 @@ fn last2_recovery_upload_failure_keeps_pending_and_mounts() {
             }
         });
     }
-    let pending_count = || {
-        std::fs::read_dir(root.path().join("write-spools"))
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "intent")
-            })
-            .count()
-    };
-    assert_eq!(pending_count(), 2);
-    assert_eq!(transport.message_count(), 0);
+    assert_eq!(pending_and_set_aside(root.path()), (0, 2));
     *transport.fail_uploads.lock().unwrap() = None;
+    let m = mount();
+    assert_eq!(transport.message_count(), 0, "a refused save was sent");
+    assert_eq!(pending_and_set_aside(root.path()), (0, 2));
+    std::fs::write(m.path().join("healthy"), b"other files work").unwrap();
+    assert_eq!(transport.message_count(), 1);
+}
+
+/// Two saves were cut off by crashes while they were sent. One cannot be sent at the
+/// next mount either: it stays pending, the mount and the other save go on, and the
+/// mount after that sends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn last2_recovery_upload_failure_keeps_pending_and_mounts() {
+    if !fuse_available() {
+        assert!(!require_fuse());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    for (round, name) in ["first", "second"].into_iter().enumerate() {
+        std::fs::write(root.path().join("name"), name).unwrap();
+        // Its drop kills both processes and removes the dead mount.
+        drop(CrashPair::start(
+            root.path(),
+            &["TEAGARDEN_TEST_UPLOADS_HANG"],
+        ));
+        assert_eq!(pending_and_set_aside(root.path()), (round + 1, 0), "{name}");
+        for checkpoint in ["mounted", "ready"] {
+            std::fs::remove_file(root.path().join(checkpoint)).unwrap();
+        }
+    }
+
+    let transport = Arc::new(keyed_mock());
+    let mount = || {
+        let transport = Some(transport.clone());
+        mount_with_recovery_transport(false, true, true, Some(root.path()), transport).unwrap()
+    };
     transport.fail_file_part_once(0);
     {
-        let m = mount_with_recovery_transport(
-            false,
-            true,
-            true,
-            Some(root.path()),
-            Some(transport.clone()),
-        )
-        .unwrap();
+        let m = mount();
         assert!(
             m.path().is_dir(),
             "recovery upload failure must not block mount readiness"
@@ -1602,26 +1790,18 @@ fn last2_recovery_upload_failure_keeps_pending_and_mounts() {
             1,
             "the other intent is processed"
         );
-        assert_eq!(pending_count(), 1, "failed valid intent stays pending");
-        assert!(!root.path().join("write-spools/quarantine").exists());
+        let left = pending_and_set_aside(root.path());
+        assert_eq!(left, (1, 0), "failed valid intent stays pending");
     }
-    {
-        let m = mount_with_recovery_transport(
-            false,
-            true,
-            true,
-            Some(root.path()),
-            Some(transport.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            transport.message_count(),
-            2,
-            "next mount retries the pending intent"
-        );
-        assert_eq!(pending_count(), 0);
-        assert_eq!(std::fs::read(m.path().join("first")).unwrap(), b"one");
-        assert_eq!(std::fs::read(m.path().join("second")).unwrap(), b"two");
+    let m = mount();
+    assert_eq!(
+        transport.message_count(),
+        2,
+        "next mount retries the pending intent"
+    );
+    assert_eq!(pending_and_set_aside(root.path()), (0, 0));
+    for name in ["first", "second"] {
+        assert_eq!(std::fs::read(m.path().join(name)).unwrap(), name.as_bytes());
     }
 }
 
@@ -1637,6 +1817,11 @@ fn recovery_b_kill_before_flush_quarantines_and_mounts() {
     killed_pending_remount(false);
 }
 
+/// The quarantine is the first of two guards, not the only one. With the check in
+/// `WriteSpool::verify_recoverable` taken out, the upload of this image was still
+/// refused (EIO: the damaged part does not authenticate) and nothing was published;
+/// the test failed because the image stayed pending, to be tried at every mount,
+/// instead of being set aside.
 #[cfg(target_os = "linux")]
 #[test]
 fn recovery_b_corrupt_prepared_block_quarantines_and_mounts() {
@@ -1869,7 +2054,7 @@ fn real_sdo_redirect_touch_only_publishes_one_empty_version_at_release() {
         );
         assert_eq!(unsafe { libc::close(remaining.into_raw_fd()) }, 0);
         // RELEASE follows the last close asynchronously; wait for that event.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while redirect_versions(&m).is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::crypto::kdf;
-use crate::crypto::keys::{KeyHierarchy, SymmetricKey};
+use crate::crypto::keys::{KeyHierarchy, LabelSet, SymmetricKey, CURRENT};
 use crate::error::{CoreError, Result};
 use crate::volume::config::VolumeConfig;
 use crate::volume::lockout::LockoutState;
@@ -19,6 +19,61 @@ fn compute_verification_hash(hierarchy: &KeyHierarchy) -> String {
     let verification_key = kdf::hkdf_derive(&hierarchy.root, b"password-verification").unwrap();
     let hash = blake3::keyed_hash(hierarchy.integrity.as_bytes(), verification_key.as_bytes());
     hex::encode(hash.as_bytes())
+}
+
+/// Derive the hierarchy a volume's keys belong to.
+///
+/// Derives under the current labels first. If the config's verification hash
+/// does not match and the `legacy-volumes` feature is on, each legacy label set
+/// is tried in turn ([`crate::crypto::keys::label_sets`]); the first whose hash
+/// matches wins. When none matches (a wrong password or key, or a config with no
+/// hash), the current-label hierarchy is returned so the caller's own mismatch
+/// handling runs exactly as it did before: this function never accepts
+/// anything, it only picks which labels the caller then verifies.
+///
+/// The cost of trying more sets is one HKDF per key; the Argon2 root is
+/// computed once by the caller.
+fn derive_matching_hierarchy(
+    config: &VolumeConfig,
+    derive: impl Fn(&LabelSet) -> Result<KeyHierarchy>,
+) -> Result<KeyHierarchy> {
+    let current = derive(&CURRENT)?;
+    #[cfg(feature = "legacy-volumes")]
+    if let Some(expected) = config.password_verification_hash.as_ref() {
+        if !ct_eq(
+            compute_verification_hash(&current).as_bytes(),
+            expected.as_bytes(),
+        ) {
+            for set in crate::crypto::keys::legacy_labels::ALL.iter() {
+                let candidate = derive(set)?;
+                if ct_eq(
+                    compute_verification_hash(&candidate).as_bytes(),
+                    expected.as_bytes(),
+                ) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "legacy-volumes"))]
+    let _ = config;
+    Ok(current)
+}
+
+/// Derive the hierarchy of a key-protected (master-key-rooted) volume from its
+/// recovered master key, under whichever label set the volume was written with.
+/// Slot changes use this so a volume written by an older build can have slots
+/// enrolled, rotated and removed without changing its keys.
+pub fn derive_master_key_hierarchy(config: &VolumeConfig, mk: &[u8; 32]) -> Result<KeyHierarchy> {
+    derive_matching_hierarchy(config, |labels| {
+        kdf::derive_hierarchy_from_master_key_with(
+            mk,
+            &config.salt,
+            config.telegram_group_id,
+            config.telegram_topic_id,
+            labels,
+        )
+    })
 }
 
 /// Compute a BLAKE3-keyed HMAC over the cryptographic fields of the volume
@@ -614,8 +669,8 @@ fn new_volume_config(
 ) -> Result<(VolumeConfig, VolumePaths)> {
     let display_name = name
         .map(std::string::ToString::to_string)
-        .unwrap_or_else(names::generate_group_name);
-    let group_name = names::generate_group_name();
+        .unwrap_or_else(names::generate_three_word_name);
+    let group_name = names::generate_three_word_name();
     let mut config = VolumeConfig::new(display_name, group_name);
 
     // Optional per-volume block size override (default is BlockConfig::default()).
@@ -871,12 +926,15 @@ pub fn open_volume(
     }
 
     let root_key = kdf::derive_root_key(password, &config.salt, &config.kdf_params)?;
-    let hierarchy = kdf::derive_hierarchy_v1(
-        root_key,
-        &config.salt,
-        config.telegram_group_id,
-        config.telegram_topic_id,
-    )?;
+    let hierarchy = derive_matching_hierarchy(&config, |labels| {
+        kdf::derive_hierarchy_v1_with(
+            root_key.clone(),
+            &config.salt,
+            config.telegram_group_id,
+            config.telegram_topic_id,
+            labels,
+        )
+    })?;
 
     // Both anchors are mandatory in 1.0. Treating their *presence* as optional
     // let an attacker delete config_integrity, lower an HMAC-covered security
@@ -980,12 +1038,7 @@ pub fn open_volume_with_master_key(
     })?;
 
     // (1) Derive the hierarchy from the MASTER KEY (not the password).
-    let hierarchy = kdf::derive_hierarchy_from_master_key(
-        mk,
-        &config.salt,
-        config.telegram_group_id,
-        config.telegram_topic_id,
-    )?;
+    let hierarchy = derive_master_key_hierarchy(&config, mk)?;
 
     // (2a) Verify the verification hash. A vault-SWAP (an attacker's own valid
     // vault carrying a DIFFERENT master key) recovers a wrong mk → wrong
@@ -1104,12 +1157,15 @@ pub fn open_volume_shared(
     // Exhaustive match so a future SharedDerivation variant forces a decision here
     // rather than silently mis-deriving.
     let hierarchy = match derivation {
-        SharedDerivation::HierarchyRootV1 => kdf::derive_hierarchy_v1(
-            SymmetricKey::from_bytes(*root),
-            &config.salt,
-            config.telegram_group_id,
-            config.telegram_topic_id,
-        )?,
+        SharedDerivation::HierarchyRootV1 => derive_matching_hierarchy(&config, |labels| {
+            kdf::derive_hierarchy_v1_with(
+                SymmetricKey::from_bytes(*root),
+                &config.salt,
+                config.telegram_group_id,
+                config.telegram_topic_id,
+                labels,
+            )
+        })?,
     };
 
     // Both anchors are mandatory. The verification hash authenticates the
@@ -1745,6 +1801,133 @@ mod tests {
             dir.path(),
         );
         assert!(result.is_err(), "a wrong root must be refused, not opened");
+    }
+
+    /// `compute_config_integrity` hashes the serialized config. A config
+    /// written before extra topics existed has no such field, and must still
+    /// open; a config with extras must not open if the list is edited.
+    #[test]
+    fn config_without_extra_topics_keeps_its_bytes_and_still_opens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let created = create_volume(
+            Some("old-vol"),
+            b"password123",
+            dir.path(),
+            1234567890,
+            -9876543210,
+            777,
+            None,
+        )
+        .unwrap();
+        // The file a build without this field wrote: no member at all.
+        let on_disk = std::fs::read_to_string(&created.paths.config_path).unwrap();
+        assert!(!on_disk.contains("extra_topic_ids"), "{on_disk}");
+        let reopened = open_volume(
+            &created.config.volume_id.to_string(),
+            b"password123",
+            dir.path(),
+        )
+        .unwrap();
+        assert!(reopened.config.extra_topic_ids.is_empty());
+        assert_eq!(reopened.config.topic_set().unwrap().all(), vec![777]);
+
+        // With extras the list is covered by the integrity MAC.
+        let mut config = reopened.config.clone();
+        config.extra_topic_ids = vec![800, 900];
+        assert!(verify_config_anchors(&config, &created.hierarchy).is_err());
+        restore_config_anchors(&mut config, &created.hierarchy);
+        verify_config_anchors(&config, &created.hierarchy).unwrap();
+        assert_eq!(config.topic_set().unwrap().all(), vec![777, 800, 900]);
+        let mut edited = config.clone();
+        edited.extra_topic_ids = vec![800, 901];
+        assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
+    }
+
+    /// `volume delete` records the extra topics it has deleted. The field is
+    /// absent while empty (so no earlier config changes its bytes) and covered
+    /// by the integrity MAC once present.
+    #[test]
+    fn deleted_extra_topics_are_absent_when_empty_and_covered_by_the_mac() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let created = create_volume(
+            Some("del-vol"),
+            b"password123",
+            dir.path(),
+            1234567890,
+            -9876543210,
+            777,
+            None,
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&created.paths.config_path).unwrap();
+        assert!(!on_disk.contains("deleted_extra_topic_ids"), "{on_disk}");
+        let mut config = open_volume(
+            &created.config.volume_id.to_string(),
+            b"password123",
+            dir.path(),
+        )
+        .unwrap()
+        .config;
+        config.extra_topic_ids = vec![800, 900];
+        save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path).unwrap();
+        config.deleted_extra_topic_ids = vec![800];
+        save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path).unwrap();
+        let reopened = open_volume(
+            &created.config.volume_id.to_string(),
+            b"password123",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(reopened.config.deleted_extra_topic_ids, vec![800]);
+        // Editing the record by hand, without the key, does not open.
+        let mut edited = reopened.config.clone();
+        edited.deleted_extra_topic_ids = Vec::new();
+        assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
+    }
+
+    /// Retired topics and an add-topic intent are config fields absent while
+    /// empty (no earlier config changes its bytes) and covered by the MAC.
+    #[test]
+    fn retired_and_pending_topics_are_absent_when_empty_and_covered_by_the_mac() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let created = create_volume(
+            Some("ret-vol"),
+            b"password123",
+            dir.path(),
+            1234567890,
+            -9876543210,
+            777,
+            None,
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&created.paths.config_path).unwrap();
+        assert!(!on_disk.contains("retired_topic_ids"), "{on_disk}");
+        assert!(!on_disk.contains("pending_topics"), "{on_disk}");
+        let id = created.config.volume_id.to_string();
+        let mut config = open_volume(&id, b"password123", dir.path()).unwrap().config;
+        config.extra_topic_ids = vec![800, 900];
+        config.retired_topic_ids = vec![800];
+        config.pending_topics = vec![
+            crate::volume::config::PendingTopic {
+                title: "quiet lake road".into(),
+                topic_id: Some(950),
+            },
+            crate::volume::config::PendingTopic {
+                title: "red barn hill".into(),
+                topic_id: None,
+            },
+        ];
+        save_config_resealed(&mut config, &created.hierarchy, &created.paths.config_path).unwrap();
+        let reopened = open_volume(&id, b"password123", dir.path()).unwrap();
+        assert_eq!(reopened.config.retired_topic_ids, vec![800]);
+        assert_eq!(reopened.config.pending_topics, config.pending_topics);
+        assert_eq!(reopened.config.topic_set().unwrap().all(), vec![777, 900]);
+        let mut edited = reopened.config.clone();
+        edited.retired_topic_ids = Vec::new();
+        assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
+        let mut edited = reopened.config.clone();
+        edited.pending_topics.pop();
+        assert!(verify_config_anchors(&edited, &created.hierarchy).is_err());
     }
 
     #[test]

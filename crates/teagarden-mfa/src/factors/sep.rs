@@ -1,16 +1,15 @@
-//! macOS Secure Enclave Processor (SEP) / Touch ID factor.
+//! macOS Keychain factor, opened with Touch ID or the login password.
+//!
+//! **This is not a Secure Enclave key**, whatever the names `sep`, `SepFactor` and
+//! `sep_macos` say; they are kept because they are stored in descriptors. No command
+//! offers this factor.
 //!
 //! # How it works
 //!
-//! A random 32-byte secret is generated and stored in the macOS Keychain
-//! protected by an Access Control that requires user presence (Touch ID,
-//! or the system password as a fallback). The secret is **never written to
-//! disk** outside of the Keychain — the vault descriptor only stores a
-//! BLAKE3 commitment so retrieval can be verified.
-//!
-//! On Apple Silicon the Keychain encryption keys are managed by the SEP;
-//! on Intel Macs with T2 chip the T2 plays the same role. Intel Macs
-//! without T2 use software-backed Keychain and provide no hardware binding.
+//! A random 32-byte secret is generated and stored in the macOS Keychain as a
+//! generic password item, with an access control that asks for user presence
+//! (Touch ID, or the login password instead). The vault descriptor only stores a
+//! BLAKE3 commitment, so that what comes back can be checked.
 //!
 //! # Requirements
 //!
@@ -20,11 +19,12 @@
 //!
 //! # Security properties
 //!
-//! - **Hardware binding** (Apple Silicon / T2): The secret is sealed inside
-//!   the SEP and cannot be extracted without user presence.
-//! - **Confidentiality**: The secret never appears in the descriptor file.
-//! - **Tamper detection**: The stored BLAKE3 commitment catches truncation or
-//!   substitution attacks on the descriptor.
+//! - **The secret leaves the Keychain at every unlock**: macOS hands the 32 bytes to
+//!   the helper script, which prints them to this process. A key made in the Secure
+//!   Enclave (`kSecAttrTokenIDSecureEnclave`) would never leave it; none is made here.
+//! - How the item is protected while it is stored is up to macOS and the kind of
+//!   Mac. This crate does not check it and promises nothing about it.
+//! - The descriptor does not hold the secret, only its commitment.
 //!
 //! # Limitations
 //!
@@ -45,8 +45,8 @@ use crate::factor::{FactorDescriptor, KeyFactor};
 const FACTOR_TYPE: &str = "sep_macos";
 const KEYCHAIN_SERVICE: &str = "dev.teagarden.sep";
 
-/// MFA key factor backed by the macOS Secure Enclave (SEP), accessed via the
-/// Keychain / Touch ID. Holds the Keychain key tag and a BLAKE3 commitment to the
+/// MFA key factor kept as a macOS Keychain item, opened with Touch ID or the login
+/// password. Holds the item's tag and a BLAKE3 commitment to the
 /// derived factor material so the descriptor can detect substitution of the
 /// Keychain entry. macOS-only.
 pub struct SepFactor {
@@ -55,7 +55,7 @@ pub struct SepFactor {
 }
 
 impl SepFactor {
-    /// Provision a new SEP secret: generates a random 32-byte secret, stores it
+    /// Provision a new secret: generates a random 32-byte secret, stores it
     /// in the macOS Keychain with Touch ID / user presence ACL, and returns a
     /// factor whose descriptor holds only the tag and a BLAKE3 commitment.
     pub fn provision() -> Result<Self> {
@@ -145,7 +145,8 @@ impl KeyFactor for SepFactor {
 
     fn derive_contribution(&self) -> Result<[u8; 32]> {
         let script_path = write_script()?;
-        let reason = "TeaGarden requires Touch ID to unlock your encrypted volume.";
+        let reason =
+            "TeaGarden asks for Touch ID or your login password to unlock your encrypted volume.";
         let out = Command::new("xcrun")
             .args(["swift", &script_path, "retrieve", &self.key_tag, reason])
             .output()
@@ -154,7 +155,7 @@ impl KeyFactor for SepFactor {
 
         if !out.status.success() {
             return Err(MfaError::Sep(format!(
-                "Touch ID authentication failed or key not provisioned: {}",
+                "not confirmed with Touch ID or the login password, or there is no such item: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
@@ -166,7 +167,8 @@ impl KeyFactor for SepFactor {
         let actual = *blake3::hash(&secret).as_bytes();
         if !constant_time_eq_32(&actual, &self.commitment) {
             return Err(MfaError::Sep(
-                "SEP commitment mismatch — Keychain entry may have been tampered".into(),
+                "the Keychain item is not the one that was stored; it may have been tampered with"
+                    .into(),
             ));
         }
 

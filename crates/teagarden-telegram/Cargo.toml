@@ -11,11 +11,18 @@ categories.workspace = true
 readme = "../../README.md"
 
 [features]
-# In-memory MockTransport test double. OFF by default so no product build can
-# link it; dependents enable it only from [dev-dependencies].
-test-util = []
+# Test doubles: the in-memory MockTransport and the local MTProto server
+# (fake_telegram). OFF by default so no product build can link them; dependents
+# enable it only from [dev-dependencies].
+test-util = [
+    "dep:flate2",
+    "dep:grammers-mtproto",
+    "dep:sha2",
+    "grammers-tl-types/deserializable-functions",
+]
 
 [dependencies]
+teagarden-core = { workspace = true }
 grammers-client = { workspace = true }
 grammers-crypto = "0.10"
 grammers-session = { workspace = true }
@@ -37,7 +44,16 @@ futures = { workspace = true }
 # for sendDocument and json for response parsing.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 serde_json = { workspace = true }
+zeroize = { workspace = true }
+# Only for the local MTProto server of `test-util`: framing, unpacking, hashing.
+flate2 = { version = "1", optional = true }
+grammers-mtproto = { version = "0.10", optional = true }
+sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+flate2 = "1"
+grammers-mtproto = "0.10"
+grammers-tl-types = { version = "0.10", features = ["deserializable-functions"] }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

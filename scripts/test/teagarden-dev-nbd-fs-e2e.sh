@@ -51,6 +51,9 @@
 
 set -uo pipefail
 
+# shellcheck source=scripts/test/nbd-device.sh
+. "$(dirname "${BASH_SOURCE[0]}")/nbd-device.sh"
+
 NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 PORT="${PORT:-10809}"
 FSES="${FSES:-ext4 xfs btrfs}"
@@ -98,10 +101,7 @@ SESSION="${TEAGARDEN_SESSION_PATH:-$CFG_HOME/teagarden/teagarden.session}"
   || fail "PASSFILE must name a non-empty device credential file"
 
 sudo modprobe nbd nbds_max=16 2>/dev/null || true
-[ -b "$NBD_DEV" ] || fail "$NBD_DEV is not a block device (nbd module loaded?)"
-if sudo nbd-client -c "$NBD_DEV" >/dev/null 2>&1; then
-  fail "$NBD_DEV is already connected; pick a free one with NBD_DEV="
-fi
+nbd_check_free || fail "$NBD_DEV cannot be used"
 
 # ── state ───────────────────────────────────────────────────────────────────
 WORK="$(mktemp -d /tmp/teagarden-dev-e2e.XXXXXX)"
@@ -116,7 +116,7 @@ RESULTS=()
 cleanup() {
   set +e
   mountpoint -q "$MNT" && sudo umount "$MNT"
-  sudo nbd-client -d "$NBD_DEV" >/dev/null 2>&1
+  nbd_detach
   [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null && wait "$SERVE_PID" 2>/dev/null
   # A failed run: delete what is left before the registry (the only record of
   # where each topic is) goes with $WORK. The server is stopped above.
@@ -153,11 +153,11 @@ stop_serve() {   # SIGTERM: no graceful close; recovery is from local staging
 }
 
 attach() {
-  sudo nbd-client -b 4096 -N "" 127.0.0.1 "$PORT" "$NBD_DEV" >/dev/null \
+  nbd_attach "$PORT" \
     || fail "nbd-client could not attach $NBD_DEV"
 }
 
-detach() { sudo nbd-client -d "$NBD_DEV" >/dev/null 2>&1; }
+detach() { nbd_detach; }
 
 mkfs_quiet() {
   case "$1" in

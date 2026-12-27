@@ -34,6 +34,7 @@ impl SystemService {
         total_volumes: usize,
         cache_entries: usize,
         cache_size_bytes: u64,
+        deadman_armed: bool,
     ) -> SystemStatus {
         SystemStatus {
             version: self.version.clone(),
@@ -43,6 +44,7 @@ impl SystemService {
             total_volumes,
             cache_entries,
             cache_size_bytes,
+            deadman_armed,
             uptime_secs: self.start_time.elapsed().as_secs(),
         }
     }
@@ -65,10 +67,11 @@ mod tests {
     #[test]
     fn system_status() {
         let svc = SystemService::new();
-        let status = svc.status(false, 0, 0, 3, 50, 1024);
+        let status = svc.status(false, 0, 0, 3, 50, 1024, false);
         assert_eq!(status.total_volumes, 3);
         assert_eq!(status.cache_entries, 50);
         assert!(!status.telegram_connected);
+        assert!(!status.deadman_armed);
     }
 
     #[test]

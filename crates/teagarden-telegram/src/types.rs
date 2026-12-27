@@ -36,6 +36,9 @@ pub struct TelegramConfig {
     pub retry_base_delay_ms: u64,
     /// Pre-existing channel reference (if the channel was already created for this volume).
     pub channel_ref: Option<ChannelRef>,
+    /// Replacements for fields of the stored client profile (see
+    /// [`crate::client_profile`]). Unset fields keep the stored value.
+    pub client_profile: crate::client_profile::ClientProfileOverrides,
 }
 
 impl Default for TelegramConfig {
@@ -50,6 +53,7 @@ impl Default for TelegramConfig {
             max_retries: 3,
             retry_base_delay_ms: 1000,
             channel_ref: None,
+            client_profile: Default::default(),
         }
     }
 }

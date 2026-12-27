@@ -48,7 +48,33 @@ const MAX_M_KIB: u32 = 4 * 1024 * 1024; // 4 GiB
 const MAX_T: u32 = 16;
 const MAX_P: u32 = 16;
 
+#[cfg(feature = "test-util")]
+thread_local! {
+    static CHEAP_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Argon2Cost {
+    /// The cost of a slot that is enrolled now: the default.
+    pub(crate) fn for_new_slots() -> Self {
+        #[cfg(feature = "test-util")]
+        if CHEAP_SLOTS.with(std::cell::Cell::get) {
+            return Self {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+            };
+        }
+        Self::default()
+    }
+
+    /// Whether slots that this thread enrolls from now on cost next to nothing.
+    /// For tests that are not about the cost. Not in the product: `test-util` is
+    /// a feature of dev-dependencies only.
+    #[cfg(feature = "test-util")]
+    pub fn cheap_slots_in_this_thread(cheap: bool) {
+        CHEAP_SLOTS.with(|cell| cell.set(cheap));
+    }
+
     /// Reject absurd (hostile) cost parameters. Called before any Argon2 run.
     pub fn validate(&self) -> Result<()> {
         if self.m_kib < 8 || self.m_kib > MAX_M_KIB {

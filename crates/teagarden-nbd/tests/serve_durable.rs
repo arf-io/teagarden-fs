@@ -73,6 +73,50 @@ async fn clean_disconnect_finalizes_and_is_recoverable() {
     );
 }
 
+/// Neither a client that closes without NBD_CMD_DISC nor one that vanishes with a TCP
+/// reset ends the serving: the next one reads what was written, and its clean
+/// disconnect finalizes.
+#[tokio::test]
+async fn a_lost_connection_does_not_end_the_serving() {
+    let (log, _guard) = ServerLog::listen();
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(MockTransport::new());
+    let device = new_device(dir.path(), transport.clone());
+    let (listener, addr) = bind().await;
+    let server = tokio::spawn(async move {
+        serve_durable(
+            device,
+            "",
+            listener,
+            std::future::pending::<()>(),
+            CheckpointPolicy::default(),
+            |_| Ok(()),
+        )
+        .await
+    });
+
+    drop(NbdClient::connect(addr).await);
+    let line = log.line_with("NBD connection closed").await;
+    assert_eq!(line, "NBD connection closed", "an orderly end is no error");
+
+    let data = pattern(2, 0x17);
+    let (mut a, _) = NbdClient::connect(addr).await;
+    assert_eq!(a.write(0, &data).await, 0);
+    a.reset();
+    let line = log.line_with("NBD connection closed: ").await;
+    assert!(line.contains("reset by peer"), "{line}");
+
+    let (mut b, _) = NbdClient::connect(addr).await;
+    assert_eq!(b.read(0, data.len() as u32).await, (0, data));
+    b.disconnect().await;
+    let report = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("serving ends after the clean disconnect")
+        .unwrap()
+        .expect("finalize succeeded");
+    assert_eq!(report.end, ServeEnd::ClientDisconnected);
+}
+
 /// While serving, checkpoints are published on their own (here: after every 2
 /// uploaded segments). The process then "crashes" (the serve task is aborted:
 /// no finalize, no final checkpoint) and the machine is lost: recovering the

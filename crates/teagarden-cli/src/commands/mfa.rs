@@ -122,7 +122,7 @@ fn ask_fido2_mode_on_tty() -> Result<Fido2Mode> {
 /// The FIDO2 mode for this enrollment: the flag, refused with its reason when it
 /// cannot be enforced, or else the operator's answer to the menu. `None` when
 /// FIDO2 is not the factor being enrolled.
-fn resolve_fido2_mode(sel: &FactorSelect) -> Result<Option<Fido2Mode>> {
+pub(crate) fn resolve_fido2_mode(sel: &FactorSelect) -> Result<Option<Fido2Mode>> {
     if !sel.fido2 {
         return Ok(None);
     }
@@ -136,48 +136,6 @@ fn resolve_fido2_mode(sel: &FactorSelect) -> Result<Option<Fido2Mode>> {
         None => ask_fido2_mode_on_tty()?,
     };
     Ok(Some(mode))
-}
-
-/// REMOVED (was fake security): the legacy `mfa setup` built an `MfaVault` that
-/// **volume open never consulted** — the password alone still opened the volume,
-/// while the command told the operator "if you lose a factor you cannot open this
-/// volume". That claim was false, so the verb is refused rather than shipped.
-///
-/// The real, enforced path is K0b: an MK-rooted volume (`volume create
-/// --key-protection`) whose data keys derive from a random master key, so a bare
-/// password fails closed — plus `mfa enroll` to add hardware factors.
-pub async fn setup(
-    volume: &str,
-    _totp: bool,
-    _hardware: bool,
-    _tpm2: bool,
-    _sep: bool,
-) -> Result<()> {
-    anyhow::bail!(
-        "`keyslot setup` (formerly `mfa setup`) has been REMOVED — it was fake security.\n\
-         \n\
-         It created a vault that volume open NEVER consulted: the password alone\n\
-         still opened the volume, yet the command claimed losing a factor would lock\n\
-         you out. Shipping that would misrepresent your security.\n\
-         \n\
-         Use key slots instead — any one enrolled slot opens the volume (like LUKS):\n\
-         \n\
-           1. Create a key-protected volume (passphrase slot + recovery slot):\n\
-                teagarden volume create --name <name> --key-protection\n\
-         \n\
-           2. Add a hardware slot (an ADDITIONAL way in, not a requirement):\n\
-                teagarden keyslot enroll {volume} --tpm2\n\
-         \n\
-           3. Verify it actually opens the volume:\n\
-                teagarden keyslot unlock {volume} --tpm2\n\
-         \n\
-           4. To make the hardware necessary, remove the passphrase slot\n\
-              (ids from `teagarden keyslot status {volume}`):\n\
-                teagarden keyslot remove-slot {volume} <SLOT> --tpm2\n\
-         \n\
-         If a legacy (non-enforcing) vault exists, delete it:\n\
-           teagarden keyslot remove {volume}"
-    );
 }
 
 /// Show a volume's key slots and what actually gates `open`.
@@ -232,6 +190,15 @@ pub async fn status(volume: &str) -> Result<()> {
                 Err(e) => println!(
                     "  WARNING: slot vault unreadable ({e}) — this volume cannot be opened!"
                 ),
+            }
+            #[cfg(feature = "slot-policy")]
+            if let Ok(v) =
+                teagarden_mfa::kslot::SlotVault::load(base_dir.join(unlock::SLOT_VAULT_FILENAME))
+            {
+                println!();
+                for line in super::keyslot_policy::policy_lines(&v, volume) {
+                    println!("  {line}");
+                }
             }
             println!();
             println!("  Add a slot:     teagarden keyslot enroll {volume} --tpm2");
@@ -320,29 +287,12 @@ pub async fn remove(volume: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// REMOVED alongside [`setup`]: re-wrapping a vault that open never consults is
-/// security theatre — it changes nothing about who can open the volume.
-pub async fn rotate(volume: &str) -> Result<()> {
-    anyhow::bail!(
-        "`keyslot rotate` (formerly `mfa rotate`) has been REMOVED — it re-wrapped the legacy vault that volume\n\
-         open NEVER consulted, so it changed nothing about who could open the volume.\n\
-         \n\
-         For a real (MK-rooted) volume, add or replace factors with:\n\
-           teagarden keyslot enroll {volume} --tpm2      # add a factor\n\
-           teagarden keyslot status {volume}             # see what actually gates open\n\
-         \n\
-         (A TPM2 slot invalidated by a PCR change is replaced by enrolling a new one\n\
-          with your passphrase or recovery sentence — the recovery co-slot exists\n\
-          precisely for that.)"
-    );
-}
-
 // ── K5: slot-vault (K0b) device-factor enrollment / unlock ──────────────────
 
 /// Read the "existing factor" that unlocks the current vault so a NEW slot can be
 /// added: the recovery sentence from `recovery_file` if given, else prompt for the
 /// passphrase.
-fn read_existing_factor(
+pub(crate) fn read_existing_factor(
     password_file: Option<&str>,
     recovery_file: Option<&str>,
 ) -> Result<(Option<utils::SecretString>, Option<utils::SecretString>)> {
@@ -453,7 +403,10 @@ thread_local! {
     pub(crate) static TEST_ENROLL_FACTOR: std::cell::RefCell<Option<EnrollFactor>> = const { std::cell::RefCell::new(None) };
 }
 
-fn build_enroll_factor(sel: &FactorSelect, fido2_mode: Option<Fido2Mode>) -> Result<EnrollFactor> {
+pub(crate) fn build_enroll_factor(
+    sel: &FactorSelect,
+    fido2_mode: Option<Fido2Mode>,
+) -> Result<EnrollFactor> {
     #[cfg(test)]
     if let Some(factor) = TEST_ENROLL_FACTOR.with(|factor| factor.borrow_mut().take()) {
         return Ok(factor);
@@ -606,6 +559,115 @@ pub async fn enroll(
     Ok(())
 }
 
+/// `keyslot enroll-password`: another password for a key-protected volume,
+/// usable on a computer that has nothing of the volume yet.
+pub async fn enroll_password(
+    volume: &str,
+    label: Option<&str>,
+    new_password_file: Option<&str>,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(
+        new_password_file != Some("-")
+            || (password_file != Some("-") && recovery_file != Some("-")),
+        "the existing and the new credential cannot both be read from stdin; \
+         use a separate --new-password-file"
+    );
+    let volumes_dir = manager::default_volumes_dir();
+    let volume_id = resolve_volume_id(volume, &volumes_dir)?;
+    let admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
+    let (password, recovery) = read_existing_factor(password_file, recovery_file)?;
+    let new_password = match new_password_file {
+        Some(path) => utils::read_password_input(Some(path))?,
+        None => {
+            let first = utils::prompt_password("Enter the NEW password for the other computer: ")?;
+            let again = utils::prompt_password("Confirm the new password: ")?;
+            anyhow::ensure!(first.as_str() == again.as_str(), "Passwords do not match");
+            first
+        }
+    };
+    let inputs = UnlockInputs {
+        password: password.as_deref().map(String::as_bytes),
+        recovery_sentence: recovery.as_ref().map(|secret| secret.as_str()),
+        ..Default::default()
+    };
+    let client = super::volume::connect_user_session().await?;
+    let done = super::wire_bootstrap::enroll_password(
+        &volumes_dir,
+        &volume_id,
+        &inputs,
+        new_password.as_bytes(),
+        label.unwrap_or("password"),
+        &client,
+        &admin,
+    )
+    .await?;
+    match done.slot_id {
+        Some(slot) => println!("Enrolled password slot {slot} into volume {volume_id}."),
+        None => println!(
+            "That password was already enrolled in volume {volume_id}; published its bootstrap \
+             copy again."
+        ),
+    }
+    println!("A computer with nothing of this volume can now attach with that password:");
+    println!(
+        "  teagarden volume attach {}:{} --owner-public-key {}",
+        done.target.group_id, done.target.topic_id, done.target.owner_public_key
+    );
+    println!(
+        "  The slot opens the volume on its own; the other passwords and the recovery sentence \
+         still open it. Removing the slot (`keyslot remove-slot`) stops new attaches with the \
+         password, but the volume's keys do not change: only `key rotate` cuts off a password \
+         someone already used."
+    );
+    Ok(())
+}
+
+/// `keyslot replace-recovery`: a new recovery sentence in place of the old one.
+pub async fn replace_recovery(
+    volume: &str,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+) -> Result<()> {
+    let volumes_dir = manager::default_volumes_dir();
+    let volume_id = resolve_volume_id(volume, &volumes_dir)?;
+    let admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
+    let (password, recovery) = read_existing_factor(password_file, recovery_file)?;
+    let inputs = UnlockInputs {
+        password: password.as_deref().map(String::as_bytes),
+        recovery_sentence: recovery.as_ref().map(|secret| secret.as_str()),
+        ..Default::default()
+    };
+    let client = super::volume::connect_user_session().await?;
+    let done = super::wire_bootstrap::replace_recovery(
+        &volumes_dir,
+        &volume_id,
+        &inputs,
+        &client,
+        &admin,
+        |sentence| {
+            println!("New recovery sentence (save it now; it is shown once and kept nowhere):");
+            println!("  {sentence}");
+        },
+    )
+    .await?;
+    println!(
+        "Replaced {} recovery slot(s) of volume {volume_id}. The old sentence no longer attaches.",
+        done.removed
+    );
+    println!("A computer with nothing of this volume can attach with the new sentence:");
+    println!(
+        "  teagarden volume attach {}:{} --recovery-file PATH --owner-public-key {}",
+        done.target.group_id, done.target.topic_id, done.target.owner_public_key
+    );
+    println!(
+        "  The volume's keys do not change, so someone who kept the old sentence can still open \
+         what they could open before; `key rotate` replaces the keys."
+    );
+    Ok(())
+}
+
 /// The line `keyslot enroll` prints for a FIDO2 slot: the mode it recorded.
 fn fido2_mode_line(mode: Fido2Mode) -> String {
     let unlock = if mode.requires_pin() {
@@ -621,7 +683,7 @@ fn fido2_mode_line(mode: Fido2Mode) -> String {
 }
 
 /// Human name for a slot type in `mfa status` / `mfa remove-slot` output.
-fn slot_type_name(t: teagarden_mfa::kslot::SlotType) -> &'static str {
+pub(crate) fn slot_type_name(t: teagarden_mfa::kslot::SlotType) -> &'static str {
     use teagarden_mfa::kslot::SlotType;
     match t {
         SlotType::Passphrase => "passphrase",
@@ -653,13 +715,11 @@ pub async fn remove_slot(
     let volume_id = resolve_volume_id(volume, &volumes_dir)?;
     let admin = manager::OwnerAdminLock::acquire(&volumes_dir.join(&volume_id))?;
 
-    let given =
-        sel.chosen() + usize::from(password_file.is_some()) + usize::from(recovery_file.is_some());
-    if given > 1 {
-        anyhow::bail!(
-            "authorise the removal with exactly ONE remaining slot: a device flag, \
-             --recovery-file, or --password-file"
-        );
+    // The authorising factors may be several at once: a slot that sits behind a
+    // threshold policy (`keyslot policy`) opens only with the group's factors
+    // together, e.g. `--password-file` AND `--fido2`.
+    if password_file.is_some() && recovery_file.is_some() {
+        anyhow::bail!("authorise with --password-file or --recovery-file, not both");
     }
 
     // Describe the target before asking (no secret needed to read slot labels).
@@ -695,16 +755,16 @@ pub async fn remove_slot(
 
     let mut password: Option<utils::SecretString> = None;
     let mut recovery: Option<utils::SecretString> = None;
-    let inputs = if sel.chosen() == 1 {
+    let inputs = if sel.chosen() > 0 {
         build_unlock_inputs(&sel)?
     } else {
-        if let Some(rf) = recovery_file {
-            recovery = read_existing_factor(None, Some(rf))?.1;
-        } else {
-            password = Some(utils::read_password_input(password_file)?);
-        }
         UnlockInputs::default()
     };
+    if let Some(rf) = recovery_file {
+        recovery = read_existing_factor(None, Some(rf))?.1;
+    } else if password_file.is_some() || sel.chosen() == 0 {
+        password = Some(utils::read_password_input(password_file)?);
+    }
     let inputs = UnlockInputs {
         password: password.as_deref().map(String::as_bytes),
         recovery_sentence: recovery.as_ref().map(|secret| secret.as_str()),
@@ -725,11 +785,20 @@ pub async fn remove_slot(
         "  It can no longer open the volume. Remaining slots:  teagarden keyslot status {}",
         quote(volume)
     );
+    if matches!(
+        removed.slot_type,
+        teagarden_mfa::kslot::SlotType::Passphrase | teagarden_mfa::kslot::SlotType::Recovery
+    ) {
+        println!(
+            "  The volume's keys do not change: someone who kept this credential can still open \
+             older copies of the header it opened. Only `key rotate` replaces the keys."
+        );
+    }
     publish_changed_slot_header(&volume_id, &inputs, &volumes_dir, &admin).await?;
     Ok(())
 }
 
-async fn prepare_changed_slot_header(
+pub(crate) async fn prepare_changed_slot_header(
     volume_id: &str,
     inputs: &UnlockInputs<'_>,
     volumes_dir: &std::path::Path,
@@ -743,6 +812,8 @@ async fn prepare_changed_slot_header(
     if opened.config.sdo_owner_public_key.is_none() {
         return Ok(());
     }
+    // The change publishes a header: refuse before connecting without keys.
+    super::wire_seal::require_local_opened(&opened)?;
     #[cfg(test)]
     if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(std::sync::Arc::clone) {
         return super::volume::prepare_slot_header_update(client.as_ref(), &opened, admin).await;
@@ -752,7 +823,7 @@ async fn prepare_changed_slot_header(
 }
 
 /// Republish the self-describing volume header after an authenticated slot change.
-async fn publish_changed_slot_header(
+pub(crate) async fn publish_changed_slot_header(
     volume_id: &str,
     inputs: &UnlockInputs<'_>,
     volumes_dir: &std::path::Path,
@@ -761,11 +832,22 @@ async fn publish_changed_slot_header(
     let opened = unlock::open_volume(volume_id, inputs, volumes_dir).map_err(|e| {
         anyhow::anyhow!("slot change is local but header publication is pending: {e}")
     })?;
+    publish_opened_slot_header(&opened, admin).await
+}
+
+/// [`publish_changed_slot_header`] for a volume already opened after the change.
+/// `keyslot policy` and `keyslot rotate` use it: they may have removed the slot
+/// that authorised the change, so the old credential cannot open the volume again.
+#[cfg_attr(not(feature = "slot-policy"), allow(dead_code))]
+pub(crate) async fn publish_opened_slot_header(
+    opened: &manager::OpenVolumeResult,
+    admin: &manager::OwnerAdminLock,
+) -> Result<()> {
     #[cfg(test)]
     if let Ok(client) = super::key::TEST_PORTABLE_TRANSPORT.try_with(std::sync::Arc::clone) {
         return super::volume::publish_slot_header_update_in_transaction(
             client.as_ref(),
-            &opened,
+            opened,
             admin,
         )
         .await;
@@ -783,7 +865,7 @@ async fn publish_changed_slot_header(
         .map_err(|e| {
             anyhow::anyhow!("slot change is local but header publication is pending: {e}")
         })?;
-    super::volume::publish_slot_header_update_in_transaction(&client, &opened, admin).await
+    super::volume::publish_slot_header_update_in_transaction(&client, opened, admin).await
 }
 
 /// The line `keyslot enroll` prints for a PKCS#11 slot: which RSA-OAEP hash
@@ -817,25 +899,108 @@ fn pkcs11_wrap_line(
     })
 }
 
-/// K5: verify a key-protected volume opens via a device factor (offline check;
-/// does NOT mount). Proves the enrolled factor works end-to-end.
-pub async fn unlock(volume: &str, sel: FactorSelect) -> Result<()> {
-    sel.require_exactly_one()?;
+/// K5: verify a key-protected volume opens via the factors given (offline check;
+/// does NOT mount). Proves the enrolled factors work end-to-end. Several may be
+/// given together (`--password-file` with `--fido2`, ...): a volume behind a
+/// threshold policy opens only with its group's factors presented together.
+pub async fn unlock(
+    volume: &str,
+    sel: FactorSelect,
+    password_file: Option<&str>,
+    recovery_file: Option<&str>,
+) -> Result<()> {
+    if sel.chosen() == 0 && password_file.is_none() && recovery_file.is_none() {
+        anyhow::bail!(
+            "select a factor: --tpm2, --tang <URL>, --pkcs11-module <PATH>, --fido2, \
+             --password-file or --recovery-file"
+        );
+    }
     let volumes_dir = manager::default_volumes_dir();
     let volume_id = resolve_volume_id(volume, &volumes_dir)?;
 
     let inputs = build_unlock_inputs(&sel)?;
-    let label = factor_label(&sel);
+    let (password, recovery) = match (password_file, recovery_file) {
+        (None, None) => (None, None),
+        (pw, rec) => read_existing_factor(pw, rec)?,
+    };
+    let inputs = UnlockInputs {
+        password: password.as_deref().map(String::as_bytes),
+        recovery_sentence: recovery.as_ref().map(|secret| secret.as_str()),
+        ..inputs
+    };
     let _opened = unlock::open_volume(&volume_id, &inputs, &volumes_dir)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    println!("✓ volume {volume_id} unlocked via {label} — the factor works end-to-end.");
+    let mut used: Vec<&str> = Vec::new();
+    if password.is_some() {
+        used.push("passphrase");
+    }
+    if recovery.is_some() {
+        used.push("recovery sentence");
+    }
+    if sel.chosen() > 0 {
+        used.extend(factor_labels(&sel));
+    }
+    if used.len() > 1 {
+        // Several factors were presented. Without a policy the passphrase or the
+        // recovery sentence opens the volume by itself, so the device was not
+        // proved: say which it is, and never claim a factor worked when it was not
+        // needed.
+        let alone = unlock::open_volume(
+            &volume_id,
+            &UnlockInputs {
+                password: password.as_deref().map(String::as_bytes),
+                recovery_sentence: recovery.as_ref().map(|secret| secret.as_str()),
+                ..Default::default()
+            },
+            &volumes_dir,
+        )
+        .is_ok();
+        if alone && sel.chosen() > 0 {
+            println!("✓ volume {volume_id} unlocked with {}.", used.join(" + "));
+            println!(
+                "  The {} alone also opens it, so this did NOT prove the device factor. No \
+                 policy requires the factors together: see `teagarden keyslot policy {}`.",
+                used.first().copied().unwrap_or("passphrase"),
+                quote(volume)
+            );
+        } else {
+            println!(
+                "✓ volume {volume_id} unlocked with {} presented together; no one of them \
+                 opens it alone.",
+                used.join(" + ")
+            );
+        }
+        return Ok(());
+    }
+    println!(
+        "✓ volume {volume_id} unlocked via {} — the factor works end-to-end.",
+        used.join(" + ")
+    );
     Ok(())
+}
+
+/// The names of every device factor selected (for messages).
+pub(crate) fn factor_labels(sel: &FactorSelect) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if sel.tpm2 {
+        out.push("TPM2");
+    }
+    if sel.tang.is_some() {
+        out.push("Tang");
+    }
+    if sel.pkcs11_module.is_some() {
+        out.push("PKCS#11");
+    }
+    if sel.fido2 {
+        out.push("FIDO2");
+    }
+    out
 }
 
 /// Shell-quote a volume name so printed suggestions are runnable verbatim.
 /// (Multi-word display names previously produced un-runnable hints.)
-fn quote(volume: &str) -> String {
+pub(crate) fn quote(volume: &str) -> String {
     if volume.contains(char::is_whitespace) {
         format!("'{}'", volume.replace('\'', r"'\''"))
     } else {
@@ -859,7 +1024,7 @@ fn verify_flags(sel: &FactorSelect) -> String {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
-fn resolve_volume_id(volume: &str, volumes_dir: &std::path::Path) -> Result<String> {
+pub(crate) fn resolve_volume_id(volume: &str, volumes_dir: &std::path::Path) -> Result<String> {
     if volumes_dir.join(volume).join("volume.json").exists() {
         return Ok(volume.to_string());
     }

@@ -398,7 +398,7 @@ mod tests {
         assert!(c.get(2).is_some(), "staged #2 never evicted");
     }
 
-    // The Codex M2b FIX-2 edge: staged bytes reaching the budget must trip
+    // The review M2b FIX-2 edge: staged bytes reaching the budget must trip
     // backpressure even when an (evictable) confirmed segment is also present —
     // total-bytes eviction removes the confirmed, and the un-evictable staged
     // floor still exceeds the budget.

@@ -258,7 +258,7 @@ impl BlockCache {
         }
 
         // Update index
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.access_counter += 1;
 
         // If replacing an existing entry, remove old LRU index entry and subtract old size.
@@ -298,7 +298,7 @@ impl BlockCache {
         let rid_hex = hex::encode(rid);
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             if !inner.entries.contains_key(&rid_hex) {
                 inner.misses += 1;
                 return Err(CacheError::Miss(rid_hex));
@@ -313,7 +313,7 @@ impl BlockCache {
                 return Err(CacheError::Miss(rid_hex));
             }
             Err(e) => {
-                self.inner.lock().unwrap().misses += 1;
+                self.lock().misses += 1;
                 return Err(e.into());
             }
         };
@@ -331,7 +331,7 @@ impl BlockCache {
             raw
         };
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.access_counter += 1;
         let order = inner.access_counter;
         // The entry may have been evicted while the file was being read; the data
@@ -351,7 +351,7 @@ impl BlockCache {
     /// Forget a block whose file is missing or unusable and delete the file,
     /// counting the lookup that found it as a miss.
     fn drop_block(&self, rid_hex: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.misses += 1;
         if let Some(entry) = inner.entries.remove(rid_hex) {
             inner.lru_order.remove(&entry.access_order);
@@ -363,13 +363,13 @@ impl BlockCache {
     /// Check if a block is in the cache.
     pub fn contains(&self, rid: &[u8; 32]) -> bool {
         let rid_hex = hex::encode(rid);
-        self.inner.lock().unwrap().entries.contains_key(&rid_hex)
+        self.lock().entries.contains_key(&rid_hex)
     }
 
     /// Remove a block from the cache.
     pub fn remove(&self, rid: &[u8; 32]) -> Result<()> {
         let rid_hex = hex::encode(rid);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(entry) = inner.entries.remove(&rid_hex) {
             inner.lru_order.remove(&entry.access_order);
             inner.current_size -= entry.size;
@@ -381,7 +381,7 @@ impl BlockCache {
 
     /// Clear the entire cache.
     pub fn clear(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         for (rid_hex, _) in inner.entries.drain() {
             let path = self.block_path(&rid_hex);
             let _ = std::fs::remove_file(path);
@@ -393,9 +393,29 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Take the index lock. If a thread panicked while holding it, the index may no longer
+    /// match the files, so drop it and its files, clear the poison and carry on with an empty
+    /// cache: every block can be fetched again, and one panic must not become a panic on every
+    /// later read and write.
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                for (rid_hex, _) in guard.entries.drain() {
+                    let _ = std::fs::remove_file(self.block_path(&rid_hex));
+                }
+                guard.lru_order.clear();
+                guard.current_size = 0;
+                self.inner.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Get cache statistics.
     pub fn stats(&self) -> CacheStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         CacheStats {
             entries: inner.entries.len(),
             current_size: inner.current_size,
@@ -410,7 +430,7 @@ impl BlockCache {
     }
 
     fn evict_if_needed(&self, needed_size: u64) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         Self::evict_locked(&self.config, &mut inner, needed_size);
         Ok(())
     }
@@ -445,6 +465,36 @@ mod tests {
         let key = SymmetricKey::from_bytes([0x42; 32]);
         let cache = BlockCache::new(config, key).unwrap();
         (dir, cache)
+    }
+
+    /// One panic while the index lock is held must not turn every later cache call into
+    /// a panic (the 3 October review's item 6). The index is then untrustworthy, so the
+    /// cache drops it and its files and carries on empty; it is only a cache.
+    #[test]
+    fn a_poisoned_index_lock_empties_the_cache_instead_of_panicking_forever() {
+        let (dir, cache) = setup();
+        let cache = std::sync::Arc::new(cache);
+        let rid = [0x07; 32];
+        cache.put(&rid, &[0x11; 128]).unwrap();
+        let file = block_path_in(dir.path(), &hex::encode(rid));
+        assert!(file.exists(), "the block is on disk before the panic");
+        let poisoner = std::sync::Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.inner.lock().unwrap();
+            panic!("deliberately poison the cache index");
+        })
+        .join();
+
+        assert!(!cache.contains(&rid), "the uncertain index is dropped");
+        assert!(matches!(cache.get(&rid), Err(CacheError::Miss(_))));
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().current_size, 0);
+        let other = [0x08; 32];
+        cache.put(&other, &[0x22; 64]).unwrap();
+        assert_eq!(cache.get(&other).unwrap(), vec![0x22; 64]);
+        assert!(!file.exists(), "the dropped entry's file is removed too");
+        cache.remove(&other).unwrap();
+        cache.clear().unwrap();
     }
 
     #[test]

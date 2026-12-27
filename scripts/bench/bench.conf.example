@@ -1,0 +1,54 @@
+# TeaGarden benchmark configuration
+#
+# Copy this file to bench.conf and fill in the values for your environment.
+# run-all.sh sources bench.conf automatically if it is present in the same
+# directory as the benchmark scripts.
+#
+# Usage:
+#   cp scripts/bench/bench.conf.example scripts/bench/bench.conf
+#   # Edit bench.conf, then:
+#   ./scripts/bench/run-all.sh
+
+# ---------------------------------------------------------------------------
+# FUSE benchmark (bench-fuse.sh)
+# ---------------------------------------------------------------------------
+
+# Path to the already-mounted TeaGarden FUSE volume.
+# The volume must be mounted before starting benchmarks.
+MOUNTPOINT=/mnt/teagarden
+
+# ---------------------------------------------------------------------------
+# Telegram benchmark (bench-telegram.sh)
+# ---------------------------------------------------------------------------
+
+# Path to a Telegram-backed TeaGarden FUSE volume (the real thing, not a
+# local FS mock). The volume must be mounted and connected to Telegram.
+# Omit or leave blank to skip.
+#TEAGARDEN_MOUNT=/mnt/teagarden
+
+# Shared directory for cross-machine file manifests.
+# Must be accessible by all participating machines (NFS, pre-placed, etc.).
+# On a single machine this can be a local temp directory.
+COORD_DIR=/tmp/teagarden-coord
+
+# Files generated per size band (small/medium/large) per benchmark run.
+FILES_PER_BAND=3
+
+# Seconds to wait for other machines to upload their manifests before
+# giving up and proceeding with single-machine results only.
+COORD_WAIT_SECS=120
+
+# ---------------------------------------------------------------------------
+# Shared settings
+# ---------------------------------------------------------------------------
+
+# Directory where JSONL result files and summary.json are written.
+OUTPUT_DIR=/tmp/teagarden-bench-results
+
+# Label used as a prefix in output filenames (e.g. "nydc1" produces
+# nydc1-fuse.jsonl, nydc1-telegram.csv).
+# Defaults to the system hostname if not set.
+#LABEL=nydc1
+
+# Seconds to sleep between orchestrator iterations (run-all.sh only).
+BENCH_SLEEP=60

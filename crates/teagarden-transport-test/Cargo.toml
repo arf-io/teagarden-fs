@@ -17,10 +17,36 @@ path = "src/bin/p1_feasibility.rs"
 name = "p3-device-e2e"
 path = "src/bin/p3_device_e2e.rs"
 
+# The two serve bins below run the encrypted block device over the IN-MEMORY
+# MockTransport, so they are benchmark and kernel-e2e targets, not servers for
+# real data: nothing they hold survives the process. They exist for the scripts
+# in scripts/test/teagarden-dev-*-mock-*.sh and build only with `mock-serve`.
+[[bin]]
+name = "teagarden-dev-nbd-serve"
+path = "src/bin/teagarden_dev_nbd_serve.rs"
+required-features = ["mock-serve"]
+
+[[bin]]
+name = "teagarden-dev-iscsi-serve"
+path = "src/bin/teagarden_dev_iscsi_serve.rs"
+required-features = ["mock-serve"]
+
+[features]
+# In-memory MockTransport serve bins (NBD and iSCSI). Default off.
+mock-serve = [
+    "teagarden-telegram/test-util",
+    "dep:teagarden-nbd",
+    "dep:teagarden-iscsi",
+    "dep:teagarden-blockdev",
+]
+
 [dependencies]
 teagarden-telegram = { workspace = true }
 teagarden-dev = { workspace = true }
 teagarden-core = { workspace = true }
+teagarden-nbd = { workspace = true, optional = true }
+teagarden-iscsi = { workspace = true, optional = true }
+teagarden-blockdev = { workspace = true, optional = true }
 tempfile = { workspace = true }
 grammers-tl-types = "0.10"
 tokio = { workspace = true }

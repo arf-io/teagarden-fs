@@ -13,14 +13,26 @@ members = [
     "crates/teagarden-cli",
     "crates/teagarden-mfa",
     "crates/teagarden-nbd",
+    "crates/teagarden-nfs",
+    "crates/teagarden-s3",
+    "crates/teagarden-iscsi",
+    "crates/teagarden-xpc",
+    "crates/teagarden-fuse-t",
     "crates/teagarden-transport-test",
+    "crates/teagarden-bot",
+    "crates/teagarden-nzb",
+    "crates/teagarden-mcp",
+    # restore/api-services
+    "crates/teagarden-deadman",
+    "crates/teagarden-metrics",
+    "crates/teagarden-stack-test",
 ]
 
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.89"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/arf-io/teagarden-fs"
 keywords = ["encryption", "filesystem", "telegram", "fuse", "post-quantum"]
 categories = ["cryptography", "filesystem"]
@@ -38,12 +50,21 @@ teagarden-sharing = { path = "crates/teagarden-sharing", version = "1.0.0" }
 teagarden-api = { path = "crates/teagarden-api", version = "1.0.0" }
 teagarden-mfa = { path = "crates/teagarden-mfa", version = "1.0.0" }
 teagarden-nbd = { path = "crates/teagarden-nbd", version = "1.0.0" }
+teagarden-bot = { path = "crates/teagarden-bot", version = "1.0.0" }
+teagarden-nzb = { path = "crates/teagarden-nzb", version = "1.0.0" }
+teagarden-nfs = { path = "crates/teagarden-nfs", version = "1.0.0" }
+teagarden-s3 = { path = "crates/teagarden-s3", version = "1.0.0" }
+teagarden-iscsi = { path = "crates/teagarden-iscsi", version = "1.0.0" }
+# restore/api-services
+teagarden-deadman = { path = "crates/teagarden-deadman", version = "1.0.0" }
+teagarden-metrics = { path = "crates/teagarden-metrics", version = "1.0.0" }
 
 futures = "0.3"
 fs2 = "0.4"
 
 # Crypto
 chacha20poly1305 = "0.10"
+chacha20 = "0.9"
 totp-rs = { version = "5", features = ["gen_secret", "steam"] }
 blake3 = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
@@ -73,6 +94,7 @@ grammers-session = { version = "0.10", default-features = false }
 
 # Async
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 
 # Compression
 lz4_flex = "0.11"
@@ -101,6 +123,13 @@ base64ct = { version = "1", features = ["alloc"] }
 async-trait = "0.1"
 libc = "0.2"
 rpassword = "7"
+
+# restore/api-services: REST server, portal, web, metrics, deadman (pins from 68c48bc^)
+axum = "0.7"
+tower = { version = "0.5", features = ["limit"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "timeout"] }
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 # Testing
 proptest = "1"

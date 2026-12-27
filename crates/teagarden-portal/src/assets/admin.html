@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>teagarden — Admin</title>
+<style>
+  :root {
+    --bg: #0d1117; --surface: #161b22; --surface2: #21262d; --border: #30363d;
+    --accent: #58a6ff; --accent-hover: #79c0ff; --text: #c9d1d9; --text-muted: #8b949e;
+    --danger: #f85149; --success: #3fb950; --warn: #d29922;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; font-size: 14px; min-height: 100vh; }
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; align-items: center; gap: 16px; }
+  header .logo { font-weight: 700; font-size: 16px; color: var(--accent); text-decoration: none; letter-spacing: -0.5px; }
+  header .spacer { flex: 1; }
+  header a.nav { font-size: 12px; color: var(--text-muted); text-decoration: none; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; }
+  header a.nav:hover { color: var(--text); border-color: var(--accent); }
+  main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  h2 { font-size: 15px; color: var(--text-muted); margin: 28px 0 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface2); color: var(--text); cursor: pointer; font-size: 13px; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #000; font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); color: #000; }
+  .btn-danger { border-color: var(--border); }
+  .btn-danger:hover { border-color: var(--danger); color: var(--danger); }
+  table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: middle; }
+  th { color: var(--text-muted); font-weight: 600; background: var(--surface); }
+  tr:last-child td { border-bottom: none; }
+  select, input { background: var(--surface2); border: 1px solid var(--border); color: var(--text); padding: 5px 8px; border-radius: 6px; outline: none; font-size: 13px; }
+  select:focus, input:focus { border-color: var(--accent); }
+  .row-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .row-form input, .row-form select { flex: 1; min-width: 120px; }
+  #message { display: none; margin-bottom: 16px; padding: 10px 14px; border-radius: 6px; font-size: 13px; }
+  #message.success { background: rgba(63,185,80,0.1); border: 1px solid var(--success); color: var(--success); }
+  #message.error { background: rgba(248,81,73,0.1); border: 1px solid var(--danger); color: var(--danger); }
+  .you { color: var(--warn); font-size: 11px; }
+  #gate { text-align: center; padding: 80px 0; color: var(--text-muted); }
+  code { color: var(--text-muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <a class="logo" href="/browse/">&#128274; teagarden</a>
+  <div class="spacer"></div>
+  <span id="whoami" style="font-size:12px;color:var(--text-muted)"></span>
+  <a class="nav" href="/browse/">&#8592; Files</a>
+  <button class="btn" id="logout-btn" style="padding:4px 10px;font-size:12px">Sign out</button>
+</header>
+
+<main>
+  <div id="gate">Checking credentials…</div>
+
+  <div id="panel" style="display:none">
+    <h1>Administration</h1>
+    <div id="message"></div>
+
+    <h2>Create user</h2>
+    <div class="row-form">
+      <input id="nu-username" placeholder="username">
+      <input id="nu-email" placeholder="email (optional)">
+      <input id="nu-password" type="password" placeholder="password">
+      <select id="nu-role">
+        <option value="viewer">viewer</option>
+        <option value="editor">editor</option>
+        <option value="admin">admin</option>
+      </select>
+      <button class="btn btn-primary" id="nu-create">Create</button>
+    </div>
+
+    <h2>Users</h2>
+    <table>
+      <thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Password</th><th>Created</th><th></th></tr></thead>
+      <tbody id="users-body"></tbody>
+    </table>
+
+    <h2>Active sessions</h2>
+    <table>
+      <thead><tr><th>User</th><th>Expires</th><th></th></tr></thead>
+      <tbody id="sessions-body"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+let authToken = sessionStorage.getItem('portal_token') || '';
+let me = null;
+let usersById = {};
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+async function api(method, url, body) {
+  const opts = { method, headers: authHeaders(body ? { 'Content-Type': 'application/json' } : {}) };
+  if (body) opts.body = JSON.stringify(body);
+  const res = await fetch(url, opts);
+  return res;
+}
+function msg(text, type) {
+  const el = document.getElementById('message');
+  el.textContent = text; el.className = type; el.style.display = 'block';
+  if (type === 'success') setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+function esc(s) { return (s == null ? '' : String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function fmtTime(unix) { try { return new Date(unix * 1000).toLocaleString(); } catch(e) { return unix; } }
+
+async function gate() {
+  if (!authToken) { window.location.href = '/browse/'; return; }
+  const res = await fetch('/auth/me', { headers: authHeaders() });
+  if (!res.ok) { window.location.href = '/browse/'; return; }
+  me = await res.json();
+  if (me.role !== 'admin') {
+    document.getElementById('gate').textContent = 'You do not have administrator access.';
+    return;
+  }
+  document.getElementById('whoami').textContent = me.username + ' (admin)';
+  document.getElementById('gate').style.display = 'none';
+  document.getElementById('panel').style.display = '';
+  await loadUsers();
+  await loadSessions();
+}
+
+async function loadUsers() {
+  const res = await api('GET', '/api/admin/users');
+  if (!res.ok) { msg('Failed to load users (HTTP ' + res.status + ')', 'error'); return; }
+  const users = await res.json();
+  usersById = {};
+  const body = document.getElementById('users-body');
+  body.innerHTML = '';
+  users.forEach(u => {
+    usersById[u.id] = u;
+    const isMe = me && u.id === me.id;
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td>' + esc(u.username) + (isMe ? ' <span class="you">(you)</span>' : '') + '</td>' +
+      '<td>' + esc(u.email || '—') + '</td>' +
+      '<td><select data-role="' + u.id + '">' +
+        ['viewer','editor','admin'].map(r => '<option value="' + r + '"' + (u.role===r?' selected':'') + '>' + r + '</option>').join('') +
+      '</select></td>' +
+      '<td>' + (u.has_password ? '&#128274; set' : '<code>none</code>') + '</td>' +
+      '<td><code>' + esc((u.created_at || '').slice(0,10)) + '</code></td>' +
+      '<td style="text-align:right;white-space:nowrap">' +
+        '<button class="btn" data-pw="' + u.id + '">Reset pw</button> ' +
+        '<button class="btn btn-danger" data-del="' + u.id + '">Delete</button>' +
+      '</td>';
+    body.appendChild(tr);
+  });
+  body.querySelectorAll('select[data-role]').forEach(s => s.addEventListener('change', onRoleChange));
+  body.querySelectorAll('button[data-del]').forEach(b => b.addEventListener('click', onDelete));
+  body.querySelectorAll('button[data-pw]').forEach(b => b.addEventListener('click', onResetPw));
+}
+
+async function loadSessions() {
+  const res = await api('GET', '/api/admin/sessions');
+  if (!res.ok) { msg('Failed to load sessions (HTTP ' + res.status + ')', 'error'); return; }
+  const sessions = await res.json();
+  const body = document.getElementById('sessions-body');
+  body.innerHTML = '';
+  if (sessions.length === 0) { body.innerHTML = '<tr><td colspan="3" style="color:var(--text-muted)">No active sessions.</td></tr>'; return; }
+  sessions.forEach(s => {
+    const u = usersById[s.user_id];
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td>' + esc(u ? u.username : s.user_id) + '</td>' +
+      '<td><code>' + esc(fmtTime(s.expires_at)) + '</code></td>' +
+      '<td style="text-align:right"><button class="btn btn-danger" data-rev="' + esc(s.id) + '">Revoke</button></td>';
+    body.appendChild(tr);
+  });
+  body.querySelectorAll('button[data-rev]').forEach(b => b.addEventListener('click', onRevoke));
+}
+
+async function onRoleChange(e) {
+  const id = e.target.getAttribute('data-role');
+  const role = e.target.value;
+  const res = await api('PUT', '/api/admin/users/' + id, { role });
+  if (res.ok) { msg('Role updated.', 'success'); await loadUsers(); }
+  else { const t = await res.text(); msg('Update failed: ' + t, 'error'); await loadUsers(); }
+}
+async function onDelete(e) {
+  const id = e.target.getAttribute('data-del');
+  const u = usersById[id];
+  if (!confirm('Delete user "' + (u ? u.username : id) + '"? Their sessions will be revoked.')) return;
+  const res = await api('DELETE', '/api/admin/users/' + id);
+  if (res.status === 204) { msg('User deleted.', 'success'); await loadUsers(); await loadSessions(); }
+  else { const t = await res.text(); msg('Delete failed: ' + t, 'error'); }
+}
+async function onResetPw(e) {
+  const id = e.target.getAttribute('data-pw');
+  const pw = prompt('New password for "' + (usersById[id] ? usersById[id].username : id) + '":');
+  if (!pw) return;
+  const res = await api('PUT', '/api/admin/users/' + id, { password: pw });
+  if (res.ok) { msg('Password reset.', 'success'); await loadUsers(); }
+  else { const t = await res.text(); msg('Reset failed: ' + t, 'error'); }
+}
+async function onRevoke(e) {
+  const id = e.target.getAttribute('data-rev');
+  const res = await api('DELETE', '/api/admin/sessions/' + encodeURIComponent(id));
+  if (res.status === 204) { msg('Session revoked.', 'success'); await loadSessions(); }
+  else { const t = await res.text(); msg('Revoke failed: ' + t, 'error'); }
+}
+
+document.getElementById('nu-create').addEventListener('click', async function() {
+  const username = document.getElementById('nu-username').value.trim();
+  const email = document.getElementById('nu-email').value.trim();
+  const password = document.getElementById('nu-password').value;
+  const role = document.getElementById('nu-role').value;
+  if (!username) { msg('Username is required.', 'error'); return; }
+  const payload = { username, role };
+  if (email) payload.email = email;
+  if (password) payload.password = password;
+  const res = await api('POST', '/api/admin/users', payload);
+  if (res.status === 201) {
+    msg('User created.', 'success');
+    document.getElementById('nu-username').value = '';
+    document.getElementById('nu-email').value = '';
+    document.getElementById('nu-password').value = '';
+    await loadUsers();
+  } else { const t = await res.text(); msg('Create failed: ' + t, 'error'); }
+});
+
+document.getElementById('logout-btn').addEventListener('click', async function() {
+  try { await fetch('/auth/session', { method: 'DELETE', headers: authHeaders() }); } catch(e) {}
+  sessionStorage.removeItem('portal_token');
+  window.location.href = '/browse/';
+});
+
+gate();
+</script>
+</body>
+</html>
